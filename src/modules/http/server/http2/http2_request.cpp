@@ -9,7 +9,6 @@
 #include "http2_request.h"
 
 #include "../http_server_private.h"
-#include "http2_stream.h"
 
 namespace http
 {
@@ -44,7 +43,7 @@ namespace http
 				}
 
 				std::vector<hpack::HeaderField> header_fields;
-				auto result = _hpack_decoder->Decode(data, header_fields, HttpStream::MAX_HEADER_LIST_SIZE);
+				auto result = _hpack_decoder->Decode(data, header_fields, MAX_HEADER_LIST_SIZE, &_header_list_too_large);
 				if (result == false)
 				{
 					logte("Failed to decode header data");
@@ -62,6 +61,11 @@ namespace http
 				PostHeaderParsedProcess();
 
 				return data->GetLength();
+			}
+
+			bool Http2Request::IsHeaderListTooLarge() const
+			{
+				return _header_list_too_large;
 			}
 
 			StatusCode Http2Request::GetHeaderParingStatus() const

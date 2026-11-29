@@ -40,19 +40,20 @@
 namespace
 {
 	using http::prot::h2::Http2Frame;
-	using Frame							= std::pair<uint8_t, std::pair<uint8_t, std::string>>;	// type, (flags, payload)
+	using Frame							 = std::pair<uint8_t, std::pair<uint8_t, std::string>>;	 // type, (flags, payload)
 
-	constexpr uint8_t TYPE_DATA			= 0x0;
-	constexpr uint8_t TYPE_HEADERS		= 0x1;
-	constexpr uint8_t TYPE_RST_STREAM	= 0x3;
-	constexpr uint8_t TYPE_SETTINGS		= 0x4;
-	constexpr uint8_t TYPE_GOAWAY		= 0x7;
-	constexpr uint8_t TYPE_CONTINUATION = 0x9;
-	constexpr uint8_t FLAG_END_STREAM	= 0x1;
-	constexpr uint8_t FLAG_END_HEADERS	= 0x4;
-	constexpr size_t BODY_LIMIT			= http::svr::DefaultInterceptor::DEFAULT_MAX_REQUEST_BODY_SIZE;
-	constexpr size_t HEADER_LIST_LIMIT	= http::svr::h2::HttpStream::MAX_HEADER_LIST_SIZE;
-	constexpr size_t MAX_FRAME_PAYLOAD	= http::prot::h2::Http2Frame::MAX_FRAME_PAYLOAD_SIZE;
+	constexpr uint8_t TYPE_DATA			 = 0x00;
+	constexpr uint8_t TYPE_HEADERS		 = 0x01;
+	constexpr uint8_t TYPE_RST_STREAM	 = 0x03;
+	constexpr uint8_t TYPE_WINDOW_UPDATE = 0x08;
+	constexpr uint8_t TYPE_SETTINGS		 = 0x04;
+	constexpr uint8_t TYPE_GOAWAY		 = 0x07;
+	constexpr uint8_t TYPE_CONTINUATION	 = 0x09;
+	constexpr uint8_t FLAG_END_STREAM	 = 0x01;
+	constexpr uint8_t FLAG_END_HEADERS	 = 0x04;
+	constexpr size_t BODY_LIMIT			 = http::svr::DefaultInterceptor::DEFAULT_MAX_REQUEST_BODY_SIZE;
+	constexpr size_t HEADER_LIST_LIMIT	 = http::svr::h2::Http2Request::MAX_HEADER_LIST_SIZE;
+	constexpr size_t MAX_FRAME_PAYLOAD	 = http::prot::h2::Http2Frame::MAX_FRAME_PAYLOAD_SIZE;
 
 	uint16_t FindFreePort()
 	{
@@ -290,9 +291,14 @@ namespace
 				}
 
 				reply.frames.push_back({static_cast<uint8_t>(header[3]), {static_cast<uint8_t>(header[4]), payload}});
-				if ((static_cast<uint8_t>(header[3]) == TYPE_HEADERS) && (reply.status == 0))
+				if (static_cast<uint8_t>(header[3]) == TYPE_HEADERS)
 				{
-					reply.status = DecodeStatus(payload);
+					// Every `HEADERS` frame is decoded so that the decoder keeps up with the server's dynamic table
+					const auto status = DecodeStatus(payload);
+					if (reply.status == 0)
+					{
+						reply.status = status;
+					}
 				}
 				if (stop(reply))
 				{
@@ -390,8 +396,8 @@ namespace
 
 		void TearDown() override
 		{
-			// The server logs the local address of a disconnected client, which `Stop()` resets, so the pending
-			// disconnect callbacks of the test clients are given time to finish first.
+			// The server logs the local address of a disconnected client, which `Stop()` resets,
+			// so the pending disconnect callbacks of the test clients are given time to finish first.
 			std::this_thread::sleep_for(std::chrono::milliseconds(300));
 
 			if (_server != nullptr)
@@ -492,8 +498,8 @@ TEST_F(Http2LimitTest, ConnectionSurvivesRejectedStream)
 	EXPECT_EQ(_handler_calls.load(), 1u);
 }
 
-// A header block built from `HEADERS` plus `CONTINUATION` frames that outgrows the advertised
-// `SETTINGS_MAX_HEADER_LIST_SIZE` closes the connection before the whole block is sent.
+// A header block built from `HEADERS` plus `CONTINUATION` frames can outgrow `SETTINGS_MAX_HEADER_LIST_SIZE`.
+// The connection is then closed before the whole block is sent.
 TEST_F(Http2LimitTest, ClosesConnectionOnHeaderBlockOverLimit)
 {
 	Http2Client client;
@@ -539,7 +545,7 @@ TEST_F(Http2LimitTest, ClosesConnectionOnDecodedHeaderListOverLimit)
 
 	const auto reply = client.Receive(Never);
 	EXPECT_TRUE(reply.closed);
-	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::CompressionError));
+	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::EnhanceYourCalm));
 	EXPECT_EQ(_handler_calls.load(), 1u);
 }
 
@@ -572,4 +578,113 @@ TEST_F(Http2LimitTest, ClosesConnectionOnTooManyConcurrentStreams)
 	const auto reply = client.Receive(Never);
 	EXPECT_TRUE(reply.closed);
 	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::EnhanceYourCalm));
+}
+
+// A literal field with an empty value is valid HPACK (RFC 7541 5.2).
+TEST_F(Http2LimitTest, AcceptsEmptyHeaderValue)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	const auto fields = RequestFields("GET") + LiteralField("x-empty", "");
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, fields)));
+
+	EXPECT_EQ(client.Receive(HasStatus).Status(), 200);
+}
+
+// A dynamic table size update to 0 clears the table and is valid (RFC 7541 6.3).
+TEST_F(Http2LimitTest, AcceptsDynamicTableSizeUpdateToZero)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	const auto fields = std::string(1, '\x20') + RequestFields("GET");
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, fields)));
+
+	EXPECT_EQ(client.Receive(HasStatus).Status(), 200);
+}
+
+// The advertised `SETTINGS_HEADER_TABLE_SIZE` is 65536: that size is accepted and one byte more is a compression error.
+TEST_F(Http2LimitTest, ChecksDynamicTableSizeUpdateAgainstAdvertisedSize)
+{
+	{
+		Http2Client client;
+		ASSERT_TRUE(client.Connect(_port));
+
+		// 0b001 11111, then 65536 - 31 = 65505 as an HPACK integer continuation
+		const auto fields = std::string("\x3F\xE1\xFF\x03", 4) + RequestFields("GET");
+		ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, fields)));
+		EXPECT_EQ(client.Receive(HasStatus).Status(), 200);
+	}
+
+	{
+		Http2Client client;
+		ASSERT_TRUE(client.Connect(_port));
+
+		const auto fields = std::string("\x3F\xE2\xFF\x03", 4) + RequestFields("GET");
+		ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, fields)));
+
+		const auto reply = client.Receive(Never);
+		EXPECT_TRUE(reply.closed);
+		EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::CompressionError));
+	}
+}
+
+// Frames of streams that are already closed do not take a slot of the concurrent stream limit.
+TEST_F(Http2LimitTest, IgnoresFramesOfClosedStreams)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, RequestFields("GET"))));
+	EXPECT_EQ(client.Receive(HasStatus).Status(), 200);
+
+	const std::string window_update("\x00\x00\x00\x01", 4);
+	const std::string rst_stream("\x00\x00\x00\x08", 4);
+	for (uint32_t i = 0; i < http::svr::h2::HttpStream::MAX_CONCURRENT_STREAMS * 2; i++)
+	{
+		// Each id gets only one frame, so no frame of a stream that was just opened can release it
+		ASSERT_TRUE(client.Send(MakeFrame(((i % 2) == 0) ? TYPE_WINDOW_UPDATE : TYPE_RST_STREAM, 0, 3 + i * 2, ((i % 2) == 0) ? window_update : rst_stream)));
+	}
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1001, RequestFields("GET"))));
+	const auto reply = client.Receive(HasStatus);
+	EXPECT_FALSE(reply.closed);
+	EXPECT_EQ(reply.Status(), 200);
+}
+
+// Rejected uploads and streams the peer resets leave the stream map, so they never reach the stream limit.
+TEST_F(Http2LimitTest, ReleasesRejectedAndResetStreams)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	const auto too_large = RequestFields("POST") + LiteralField("content-length", std::to_string(BODY_LIMIT + 1));
+	const auto small	 = RequestFields("POST") + LiteralField("content-length", "10");
+	const std::string rst_stream("\x00\x00\x00\x08", 4);
+
+	uint32_t stream_id = 1;
+	for (uint32_t i = 0; i < http::svr::h2::HttpStream::MAX_CONCURRENT_STREAMS + 20; i++, stream_id += 2)
+	{
+		ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, stream_id, too_large)));
+	}
+	for (uint32_t i = 0; i < http::svr::h2::HttpStream::MAX_CONCURRENT_STREAMS + 20; i++, stream_id += 2)
+	{
+		ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, stream_id, small)));
+		ASSERT_TRUE(client.Send(MakeFrame(TYPE_RST_STREAM, 0, stream_id, rst_stream)));
+	}
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, stream_id, RequestFields("GET"))));
+
+	// The last `HEADERS` frame of the reply belongs to the GET
+	const auto reply = client.Receive([](const Reply &reply) {
+		size_t count = 0;
+		for (const auto &frame : reply.frames)
+		{
+			count += (frame.first == TYPE_HEADERS) ? 1 : 0;
+		}
+		return count >= http::svr::h2::HttpStream::MAX_CONCURRENT_STREAMS + 20 + 1;
+	});
+	EXPECT_FALSE(reply.closed);
+	EXPECT_EQ(_handler_calls.load(), 1u);
 }

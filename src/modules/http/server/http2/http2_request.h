@@ -21,6 +21,10 @@ namespace http
 			class Http2Request : public HttpRequest
 			{
 			public:
+				// The largest header list, in bytes, advertised in `SETTINGS`
+				// and enforced on the encoded header block and the decoded list
+				static constexpr size_t MAX_HEADER_LIST_SIZE = 262144;
+
 				// Constructor
 				Http2Request(const std::shared_ptr<ov::ClientSocket> &client_socket, const std::shared_ptr<hpack::Decoder> &hpack_decoder);
 
@@ -42,7 +46,12 @@ namespace http
 
 				ov::String ToString() const override;
 
+				// Whether the last header block failed because its decoded list exceeded `MAX_HEADER_LIST_SIZE`
+				bool IsHeaderListTooLarge() const;
+
 			private:
+				bool _header_list_too_large = false;
+
 				std::shared_ptr<hpack::Decoder> _hpack_decoder;
 
 				// https://www.rfc-editor.org/rfc/rfc7230#section-3.2

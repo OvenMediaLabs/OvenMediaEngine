@@ -100,8 +100,28 @@ namespace http
 			return true;
 		}
 
+		void HttpConnection::CloseAfterDraining()
+		{
+			_drain_start = std::chrono::steady_clock::now();
+		}
+
+		bool HttpConnection::IsDraining() const
+		{
+			return _drain_start.load() != std::chrono::steady_clock::time_point{};
+		}
+
 		void HttpConnection::CheckTimeout()
 		{
+			if (IsDraining())
+			{
+				if (ov::Clock::GetElapsedMiliSecondsFromNow(_drain_start.load()) >= DRAIN_TIMEOUT_MS)
+				{
+					Close(PhysicalPortDisconnectReason::Disconnect);
+				}
+
+				return;
+			}
+
 			// Check timeout
 			auto current = std::chrono::steady_clock::now();
 			auto elapsed_time_from_last_sent = std::chrono::duration_cast<std::chrono::milliseconds>(current - _client_socket->GetLastSentTime()).count();
@@ -309,6 +329,11 @@ namespace http
 				return;
 			}
 
+			if (IsDraining())
+			{
+				return;
+			}
+
 			auto process_data = data->Clone();
 			while (process_data->GetLength() > 0)
 			{
@@ -354,6 +379,12 @@ namespace http
 			}
 
 			auto processed_data_length = _http_transaction->OnRequestPacketReceived(data);
+			if (IsDraining())
+			{
+				_http_transaction.reset();
+				return data->GetLength();
+			}
+
 			if (processed_data_length <= 0)
 			{
 				// Error
@@ -506,6 +537,27 @@ namespace http
 				{
 					stream = stream_it->second;
 				}
+				else if (_http2_frame->GetType() != Http2Frame::Type::Headers)
+				{
+					// Only `HEADERS` opens a stream. Any other frame of a stream that is closed or was never opened is discarded,
+					// but the `DATA` payload still counts against the connection flow control window.
+					std::shared_ptr<h2::HttpStream> control_stream;
+					const auto control_it = _http_stream_map.find(0);
+					if (control_it != _http_stream_map.end())
+					{
+						control_stream = control_it->second;
+					}
+					lock.unlock();
+
+					if ((_http2_frame->GetType() == Http2Frame::Type::Data) && (control_stream != nullptr) && (_http2_frame->GetLength() > 0))
+					{
+						control_stream->SendWindowUpdate(0, _http2_frame->GetLength());
+					}
+
+					_http2_frame.reset();
+
+					return consumed_bytes;
+				}
 				else
 				{
 					// The control stream (id 0) does not count
@@ -527,7 +579,7 @@ namespace http
 
 				_http2_frame.reset();
 
-				if (_closed)
+				if (_closed == true)
 				{
 					return -1;
 				}
@@ -572,7 +624,7 @@ namespace http
 			logtt("Initialize HTTP/2 connection");
 
 			_hpack_encoder = std::make_shared<hpack::Encoder>();
-			_hpack_decoder = std::make_shared<hpack::Decoder>();
+			_hpack_decoder = std::make_shared<hpack::Decoder>(MAX_HEADER_TABLE_SIZE);
 
 			// Control Stream (stream id : 0) is always open
 			std::unique_lock<std::mutex> lock(_http_stream_map_guard);

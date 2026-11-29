@@ -60,7 +60,11 @@ namespace http
 				{
 					// The HPACK dynamic table is shared by the connection, so it cannot be trusted after a failed decode
 					SetStatus(Status::Error);
-					GetConnection()->CloseWithGoAway(Http2Frame::ErrorCode::CompressionError, _stream_id);
+					GetConnection()->CloseWithGoAway(
+						_request->IsHeaderListTooLarge()
+							? Http2Frame::ErrorCode::EnhanceYourCalm
+							: Http2Frame::ErrorCode::CompressionError,
+						_stream_id);
 					return false;
 				}
 				else if (appended == 0)
@@ -88,9 +92,10 @@ namespace http
 
 				const auto end_stream = _headers_frame->IS_HTTP2_FRAME_FLAG_ON(Http2HeadersFrame::Flags::EndStream);
 
-				if (IsRequestBodyTooLarge(std::max<int64_t>(0, ov::Converter::ToInt64(GetRequest()->GetHeader("content-length")))))
+				if (IsRequestBodyTooLarge(std::max<int64_t>(0, ov::Converter::ToInt64(_request->GetHeader("content-length")))))
 				{
-					return RejectBody(end_stream);
+					RejectBody(end_stream);
+					return true;
 				}
 
 				if (end_stream)
@@ -118,10 +123,10 @@ namespace http
 			bool HttpStream::AppendHeaderBlock(const std::shared_ptr<const ov::Data> &fragment)
 			{
 				const auto fragment_size = (fragment == nullptr) ? 0 : fragment->GetLength();
-				if (_header_block->GetLength() + fragment_size > MAX_HEADER_LIST_SIZE)
+				if (_header_block->GetLength() + fragment_size > Http2Request::MAX_HEADER_LIST_SIZE)
 				{
 					// The rest of the block cannot be skipped without breaking the HPACK state shared by the connection
-					logtw("%s : The header block is too large (limit: %zu bytes)", GetConnection()->ToString().CStr(), MAX_HEADER_LIST_SIZE);
+					logtw("%s : The header block is too large (limit: %zu bytes)", GetConnection()->ToString().CStr(), Http2Request::MAX_HEADER_LIST_SIZE);
 					SetStatus(Status::Error);
 					GetConnection()->CloseWithGoAway(Http2Frame::ErrorCode::EnhanceYourCalm, _stream_id);
 					return false;
@@ -169,7 +174,7 @@ namespace http
 				settings_frame->SetParameter(Http2SettingsFrame::Parameters::HeaderTableSize, MAX_HEADER_TABLE_SIZE); 
 				settings_frame->SetParameter(Http2SettingsFrame::Parameters::MaxConcurrentStreams, MAX_CONCURRENT_STREAMS);
 				settings_frame->SetParameter(Http2SettingsFrame::Parameters::InitialWindowSize, 6291456);
-				settings_frame->SetParameter(Http2SettingsFrame::Parameters::MaxHeaderListSize, MAX_HEADER_LIST_SIZE);
+				settings_frame->SetParameter(Http2SettingsFrame::Parameters::MaxHeaderListSize, Http2Request::MAX_HEADER_LIST_SIZE);
 
 				auto result = _response->Send(settings_frame);
 
@@ -305,21 +310,11 @@ namespace http
 					}
 				}
 
-				if (_is_body_rejected)
-				{
-					// The stream stays in the connection until the peer finishes it, so that late frames are not taken as a new stream
-					if (end_stream)
-					{
-						Release();
-					}
-
-					return true;
-				}
-
 				_received_data_size += frame->GetData()->GetLength();
 				if (IsRequestBodyTooLarge(_received_data_size))
 				{
-					return RejectBody(end_stream);
+					RejectBody(end_stream);
+					return true;
 				}
 
 				OnDataReceived(frame->GetData());
@@ -331,22 +326,20 @@ namespace http
 				return true;
 			}
 
-			bool HttpStream::RejectBody(bool end_stream)
+			void HttpStream::RejectBody(bool end_stream)
 			{
 				RejectRequestBodyTooLarge();
-				_is_body_rejected = true;
 
-				// Asks the peer to stop sending the body (RFC 9113 8.1)
-				auto rst_stream_frame = std::make_shared<Http2RstStreamFrame>(_stream_id);
-				rst_stream_frame->SetErrorCode(0);
-				_response->Send(rst_stream_frame);
-
-				if (end_stream)
+				// Asks the peer to stop sending the body (RFC 9113 8.1), which is pointless once the peer has ended the stream
+				if (end_stream == false)
 				{
-					Release();
+					auto rst_stream_frame = std::make_shared<Http2RstStreamFrame>(_stream_id);
+					rst_stream_frame->SetErrorCode(static_cast<uint32_t>(Http2Frame::ErrorCode::NoError));
+					_response->Send(rst_stream_frame);
 				}
 
-				return true;
+				// Frames of this stream that are still in flight are discarded by the connection as frames of an unknown stream
+				Release();
 			}
 
 			void HttpStream::SendWindowUpdate(uint32_t stream_id, uint32_t increment)
@@ -367,13 +360,14 @@ namespace http
 			{
 				logtt("%s", frame->ToString().CStr());
 
-				if (_is_body_rejected)
+				SetStatus(HttpExchange::Status::Error);
+
+				// The peer closed the stream, so nothing else will be exchanged on it. The control stream stays.
+				if (_stream_id != 0)
 				{
 					Release();
-					return true;
 				}
 
-				SetStatus(HttpExchange::Status::Error);
 				return true;
 			}
 

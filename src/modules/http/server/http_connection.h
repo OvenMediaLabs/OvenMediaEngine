@@ -32,11 +32,19 @@ namespace http
 
 		class HttpConnection : public ov::EnableSharedFromThis<HttpConnection>
 		{
+		private:
+			// How long `CloseAfterDraining()` keeps discarding the data of the peer before the connection is closed
+			static constexpr int64_t DRAIN_TIMEOUT_MS = 3000;
+
 		public:
 			HttpConnection(const std::shared_ptr<HttpServer> &server, const std::shared_ptr<ov::ClientSocket> &client_socket);
 			
 			void OnDataReceived(const std::shared_ptr<const ov::Data> &data);
 			void Close(PhysicalPortDisconnectReason reason);
+			// Used after answering a request whose body the peer may still be sending, such as with a `413`.
+			// Closing at once would reset the connection and the peer could lose the response,
+			// so the data the peer keeps sending is discarded and the connection is closed after `DRAIN_TIMEOUT_MS`.
+			void CloseAfterDraining();
 			// Sends `GOAWAY`, then closes the connection. `rejected_stream_id` is not reported as processed.
 			void CloseWithGoAway(prot::h2::Http2Frame::ErrorCode error_code, uint32_t rejected_stream_id = 0);
 
@@ -94,8 +102,14 @@ namespace http
 			void InitializeHttp2Connection();
 
 			void CheckTimeout();
+			// Whether the connection is draining, which lasts from `CloseAfterDraining()` until the connection is closed.
+			// The data received in this state is discarded.
+			bool IsDraining() const;
 
-			uint32_t _id = 0;
+			uint32_t _id							  = 0;
+
+			// When `CloseAfterDraining()` started the draining state, which is the epoch if the connection is not draining
+			std::atomic<std::chrono::steady_clock::time_point> _drain_start{};
 
 			// User Data
 			std::any _user_data;

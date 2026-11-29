@@ -183,3 +183,10 @@ TEST_F(HttpRequestBodyLimitTest, RejectsDeclaredContentLengthOverLimit)
 	EXPECT_EQ(Post(16 * 1024 * 1024, 0), 413);
 	EXPECT_EQ(_handler_body_size.load(), 0u);
 }
+
+// The client keeps sending the declared body while the server answers, and still reads the `413` instead of a reset.
+TEST_F(HttpRequestBodyLimitTest, DeliversRejectionWhileBodyIsStillSent)
+{
+	EXPECT_EQ(Post(4 * BODY_LIMIT, 4 * BODY_LIMIT), 413);
+	EXPECT_EQ(_handler_body_size.load(), 0u);
+}

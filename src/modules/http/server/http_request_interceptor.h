@@ -71,7 +71,8 @@ namespace http
 			/// Is it cacheable?
 			virtual bool IsCacheable() const = 0;
 
-			/// The largest request body this interceptor accepts, in bytes. A request that exceeds it is answered with `413` and its body is discarded.
+			/// The largest request body this interceptor accepts, in bytes.
+			/// A request that exceeds it is answered with `413` and its body is discarded.
 			///
 			/// @return 0 means unlimited
 			virtual size_t GetMaxRequestBodySize() const

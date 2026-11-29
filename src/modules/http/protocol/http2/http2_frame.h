@@ -69,12 +69,20 @@ namespace http
 				// Error codes of `RST_STREAM` and `GOAWAY` (RFC 9113 7)
 				enum class ErrorCode : uint32_t
 				{
-					NoError			 = 0x0,
-					ProtocolError	 = 0x1,
-					InternalError	 = 0x2,
-					FrameSizeError	 = 0x6,
-					CompressionError = 0x9,
-					EnhanceYourCalm	 = 0xB,
+					NoError			   = 0x00,
+					ProtocolError	   = 0x01,
+					InternalError	   = 0x02,
+					FlowControlError   = 0x03,
+					SettingsTimeout	   = 0x04,
+					StreamClosed	   = 0x05,
+					FrameSizeError	   = 0x06,
+					RefusedStream	   = 0x07,
+					Cancel			   = 0x08,
+					CompressionError   = 0x09,
+					ConnectError	   = 0x0A,
+					EnhanceYourCalm	   = 0x0B,
+					InadequateSecurity = 0x0C,
+					Http11Required	   = 0x0D,
 				};
 
 				Http2Frame();

@@ -133,10 +133,13 @@ namespace http
 						// The body is not read at all when the declared length already exceeds the limit
 						if (IsRequestBodyTooLarge(_request->GetContentLength()))
 						{
+							GetResponse()->SetHeader("Connection", "Close");
 							RejectRequestBodyTooLarge();
 							Release();
-							SetStatus(Status::Error);
-							return -1;
+
+							// The client may still be sending the body, which would reset the connection and lose the `413`
+							GetConnection()->CloseAfterDraining();
+							return data->GetLength();
 						}
 
 						// Check if the request is completed
