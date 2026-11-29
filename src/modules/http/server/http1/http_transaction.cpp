@@ -137,7 +137,7 @@ namespace http
 							RejectRequestBodyTooLarge();
 							Release();
 
-							// The client may still be sending the body, which would reset the connection and lose the `413`
+							// The peer may still be sending the body, so the connection drains before it closes
 							GetConnection()->CloseAfterDraining();
 							return data->GetLength();
 						}

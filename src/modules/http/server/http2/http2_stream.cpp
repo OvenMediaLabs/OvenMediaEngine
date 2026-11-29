@@ -195,8 +195,7 @@ namespace http
 
 			bool HttpStream::AppendHeaderBlock(const std::shared_ptr<const ov::Data> &fragment)
 			{
-				const auto fragment_size = (fragment == nullptr) ? 0 : fragment->GetLength();
-				if (_header_block->GetLength() + fragment_size > Http2Request::MAX_HEADER_LIST_SIZE)
+				if (_header_block->GetLength() + fragment->GetLength() > Http2Request::MAX_HEADER_LIST_SIZE)
 				{
 					// The rest of the block cannot be skipped without breaking the HPACK state shared by the connection
 					logtw("%s : The header block is too large (limit: %zu bytes)", GetConnection()->ToString().CStr(), Http2Request::MAX_HEADER_LIST_SIZE);
@@ -204,10 +203,7 @@ namespace http
 					return false;
 				}
 
-				if (fragment != nullptr)
-				{
-					_header_block->Append(fragment);
-				}
+				_header_block->Append(fragment);
 
 				return true;
 			}

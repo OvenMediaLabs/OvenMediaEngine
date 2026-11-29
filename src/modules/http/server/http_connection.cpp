@@ -162,7 +162,13 @@ namespace http
 
 					// Lock
 					std::unique_lock<std::mutex> lock(_http_stream_map_guard);
-					_http_stream_map.erase(http2_stream->GetStreamId());
+
+					// The id may already belong to another stream, as an exchange can be released after its stream was reset
+					const auto stream_it = _http_stream_map.find(http2_stream->GetStreamId());
+					if ((stream_it != _http_stream_map.end()) && (stream_it->second == http2_stream))
+					{
+						_http_stream_map.erase(stream_it);
+					}
 					break;
 				}
 				case ConnectionType::Http10:
@@ -576,7 +582,6 @@ namespace http
 
 					// Only `HEADERS` opens a stream. Any other frame of a stream that is closed or was never opened is discarded,
 					// but the `DATA` payload still counts against the connection flow control window.
-
 					const auto control_stream = GetControlStream();
 					if ((_http2_frame->GetType() == Http2Frame::Type::Data) && (control_stream != nullptr) && (_http2_frame->GetLength() > 0))
 					{
@@ -589,7 +594,7 @@ namespace http
 				}
 				else
 				{
-					// The control stream (id 0) does not count. A stream over the limit is refused once its header block is decoded,
+					// A stream over the limit is refused once its header block is decoded,
 					// so the connection is closed only when streams that stay open pile up, such as unfinished header blocks.
 					if (_http_stream_map.size() > h2::HttpStream::MAX_CONCURRENT_STREAMS * 2)
 					{
@@ -611,6 +616,7 @@ namespace http
 					{
 						_last_client_stream_id = _http2_frame->GetStreamId();
 
+						// The map also holds the control stream (id 0), so `>` limits the other streams to the count
 						if (_http_stream_map.size() > h2::HttpStream::MAX_CONCURRENT_STREAMS)
 						{
 							logtw("%s : Too many concurrent streams, refusing stream %u (limit: %u)", ToString().CStr(), _last_client_stream_id, h2::HttpStream::MAX_CONCURRENT_STREAMS);
@@ -647,9 +653,7 @@ namespace http
 
 		void HttpConnection::CloseWithGoAway(Http2Frame::ErrorCode error_code, uint32_t rejected_stream_id)
 		{
-			// The highest stream id that may have been processed, which is every stream the peer has opened.
-			// The rejected stream is left out only when it is the newest one, as the server may have acted on newer streams otherwise.
-			// A stream that was already dispatched is passed as `0`, as the server may have acted on it.
+			// The last processed stream id is the newest stream the peer has opened, or the one before it when that newest stream is the rejected one.
 			const auto rejected_is_newest = (rejected_stream_id != 0) && (rejected_stream_id == _last_client_stream_id);
 			const auto last_stream_id	  = rejected_is_newest ? (rejected_stream_id - 1) : _last_client_stream_id;
 

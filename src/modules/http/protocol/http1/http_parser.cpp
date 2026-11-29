@@ -155,8 +155,7 @@ namespace http
 
 				if ((status_code == StatusCode::OK) && _has_content_length)
 				{
-					// Without a valid length the message framing is unknown (RFC 9112 6.3), even when the value only overflows 64 bits,
-					// so the message is rejected instead of being read as one without a body
+					// An invalid length, or one that overflows 64 bits, leaves the message framing unknown (RFC 9112 6.3)
 					uint64_t content_length = 0;
 					if (ParseContentLength(*content_length_header, content_length) == false)
 					{

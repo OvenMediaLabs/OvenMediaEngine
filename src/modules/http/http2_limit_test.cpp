@@ -52,6 +52,7 @@ namespace
 	constexpr uint8_t FLAG_END_STREAM	 = 0x01;
 	constexpr uint8_t FLAG_END_HEADERS	 = 0x04;
 	constexpr uint8_t FLAG_PADDED		 = 0x08;
+	constexpr uint8_t FLAG_PRIORITY		 = 0x20;
 	constexpr size_t BODY_LIMIT			 = http::svr::DefaultInterceptor::DEFAULT_MAX_REQUEST_BODY_SIZE;
 	constexpr size_t HEADER_LIST_LIMIT	 = http::svr::h2::Http2Request::MAX_HEADER_LIST_SIZE;
 	constexpr size_t MAX_FRAME_PAYLOAD	 = http::prot::h2::Http2Frame::MAX_FRAME_PAYLOAD_SIZE;
@@ -453,7 +454,11 @@ namespace
 			interceptor->Register(http::Method::Post, R"(.+)", handler);
 			interceptor->Register(http::Method::Get, R"(.+)", handler);
 			// A deferred request is answered later by another thread, so its stream stays open
-			interceptor->Register(http::Method::Put, R"(.+)", [this](const std::shared_ptr<http::svr::HttpExchange> &) -> http::svr::NextHandler {
+			interceptor->Register(http::Method::Put, R"(.+)", [this](const std::shared_ptr<http::svr::HttpExchange> &exchange) -> http::svr::NextHandler {
+				{
+					std::lock_guard lock(_deferred_exchange_guard);
+					_deferred_exchange = exchange;
+				}
 				_deferred_calls++;
 				return http::svr::NextHandler::DoNotCallAndDoNotResponse;
 			});
@@ -462,6 +467,11 @@ namespace
 
 		void TearDown() override
 		{
+			{
+				std::lock_guard lock(_deferred_exchange_guard);
+				_deferred_exchange.reset();
+			}
+
 			http_test::StopServer(_server);
 			std::filesystem::remove_all(_directory);
 		}
@@ -498,6 +508,9 @@ namespace
 		std::atomic<size_t> _handler_body_size{0};
 		std::atomic<size_t> _handler_calls{0};
 		std::atomic<size_t> _deferred_calls{0};
+		// The exchange of the last deferred request, which a publisher releases later
+		std::mutex _deferred_exchange_guard;
+		std::shared_ptr<http::svr::HttpExchange> _deferred_exchange;
 	};
 }  // namespace
 
@@ -923,7 +936,8 @@ TEST_F(Http2LimitTest, ClosesConnectionOnMalformedHeadersFrame)
 	Http2Client client;
 	ASSERT_TRUE(client.Connect(_port));
 
-	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, "")));
+	// The payload is the pad length octet alone, and it claims 5 octets of padding
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM | FLAG_PADDED, 1, std::string("\x05", 1))));
 
 	const auto reply = client.Receive(Never);
 	EXPECT_TRUE(reply.closed);
@@ -1051,5 +1065,113 @@ TEST_F(Http2LimitTest, RejectsConflictingContentLength)
 		EXPECT_TRUE(reply.Has(TYPE_RST_STREAM)) << second;
 	}
 
+	EXPECT_EQ(_handler_calls.load(), 0u);
+}
+
+// An empty `DATA` frame that only carries `END_STREAM` ends the request.
+TEST_F(Http2LimitTest, AcceptsEmptyDataFrameThatEndsStream)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, RequestFields("POST"))));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_DATA, FLAG_END_STREAM, 1, "")));
+
+	const auto reply = client.Receive(HasStatus);
+	EXPECT_FALSE(reply.closed);
+	EXPECT_EQ(reply.Status(), 200);
+	EXPECT_EQ(_handler_calls.load(), 1u);
+}
+
+// A header block may end with an empty `CONTINUATION` frame.
+TEST_F(Http2LimitTest, AcceptsEmptyContinuationFrameThatEndsHeaderBlock)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_STREAM, 1, RequestFields("GET"))));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_CONTINUATION, FLAG_END_HEADERS, 1, "")));
+
+	const auto reply = client.Receive(HasStatus);
+	EXPECT_FALSE(reply.closed);
+	EXPECT_EQ(reply.Status(), 200);
+}
+
+// A `HEADERS` frame with an empty header block is legal at the frame level, so it does not close the connection.
+TEST_F(Http2LimitTest, KeepsConnectionOnEmptyHeadersFrame)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, "")));
+	ASSERT_TRUE(client.Send(Ping()));
+
+	const auto reply = client.Receive(HasPingAck);
+	EXPECT_FALSE(reply.closed);
+	EXPECT_TRUE(reply.HasPingAck());
+}
+
+// An exchange that is released after its stream was reset must not remove a later stream that reuses the id.
+TEST_F(Http2LimitTest, ReleaseOfResetStreamKeepsStreamWithSameId)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, RequestFields("PUT"))));
+	ASSERT_TRUE(client.Send(Ping()));
+	EXPECT_TRUE(client.Receive(HasPingAck).HasPingAck());
+	ASSERT_EQ(_deferred_calls.load(), 1u);
+
+	// The reset releases the stream, but the publisher still holds the exchange
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_RST_STREAM, 0, 1, std::string("\x00\x00\x00\x08", 4))));
+
+	// Late `HEADERS` with the same id open an unfinished header block of a stream that is only decoded and dropped
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, 0, 1, RequestFields("GET"))));
+	ASSERT_TRUE(client.Send(Ping()));
+	ASSERT_TRUE(client.Receive(HasPingAck).HasPingAck());
+
+	std::shared_ptr<http::svr::HttpExchange> exchange;
+	{
+		std::lock_guard lock(_deferred_exchange_guard);
+		exchange = _deferred_exchange;
+	}
+	ASSERT_NE(exchange, nullptr);
+	exchange->Release();
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_CONTINUATION, FLAG_END_HEADERS, 1, "")));
+	ASSERT_TRUE(client.Send(Ping()));
+
+	const auto reply = client.Receive(HasPingAck);
+	EXPECT_FALSE(reply.closed);
+	EXPECT_TRUE(reply.HasPingAck());
+}
+
+// A padded `HEADERS` or `DATA` frame needs its pad length octet, and a `HEADERS` frame with the `PRIORITY` flag needs 5 more octets.
+TEST_F(Http2LimitTest, ClosesConnectionOnFrameShorterThanItsFlagsRequire)
+{
+	for (const auto type : {TYPE_HEADERS, TYPE_DATA})
+	{
+		Http2Client client;
+		ASSERT_TRUE(client.Connect(_port));
+
+		if (type == TYPE_DATA)
+		{
+			ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, RequestFields("POST") + LiteralField("content-length", "4"))));
+		}
+
+		ASSERT_TRUE(client.Send(MakeFrame(type, FLAG_PADDED, 1, "")));
+
+		const auto reply = client.Receive(Never);
+		EXPECT_TRUE(reply.closed) << static_cast<int>(type);
+		EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::ProtocolError)) << static_cast<int>(type);
+	}
+
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_PRIORITY, 1, "")));
+
+	const auto reply = client.Receive(Never);
+	EXPECT_TRUE(reply.closed);
+	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::ProtocolError));
 	EXPECT_EQ(_handler_calls.load(), 0u);
 }

@@ -69,7 +69,8 @@ namespace http
 				void CloseConnection(Http2Frame::ErrorCode error_code);
 				// The HPACK state of the connection cannot be trusted after a failed decode, so the connection is closed
 				void CloseOnHeaderDecodeFailure(bool list_size_exceeded);
-				// A frame that cannot be parsed is a connection error, and a lost `HEADERS`/`CONTINUATION` fragment also breaks the HPACK state
+				// A `DATA`, `HEADERS` or `CONTINUATION` frame that cannot be parsed is a connection error,
+				// and a lost `HEADERS`/`CONTINUATION` fragment also breaks the HPACK state
 				bool CloseOnMalformedFrame(const std::shared_ptr<Http2Frame> &frame);
 				// Appends a `HEADERS`/`CONTINUATION` fragment, closing the connection if the header block exceeds the limit
 				bool AppendHeaderBlock(const std::shared_ptr<const ov::Data> &fragment);

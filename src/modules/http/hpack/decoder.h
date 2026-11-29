@@ -22,7 +22,7 @@ namespace http
 		{
 		public:
 			// `max_dynamic_table_size` is the largest dynamic table size the peer may announce,
-			// which is the last `SETTINGS_HEADER_TABLE_SIZE` this decoder side advertised (the default is no limit)
+			// which is the `SETTINGS_HEADER_TABLE_SIZE` this side advertised (the default is no limit)
 			explicit Decoder(size_t max_dynamic_table_size = std::numeric_limits<size_t>::max());
 
 			// Fails when the decoded header list exceeds `max_list_size` bytes (0 means unlimited).
