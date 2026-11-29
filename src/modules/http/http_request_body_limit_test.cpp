@@ -21,6 +21,7 @@
 #include <memory>
 #include <string>
 
+#include "http_server_test_util.h"
 #include "server/http_default_interceptor.h"
 #include "server/http_exchange.h"
 #include "server/http_request.h"
@@ -103,10 +104,7 @@ namespace
 
 		void TearDown() override
 		{
-			if (_server != nullptr)
-			{
-				_server->Stop();
-			}
+			http_test::StopServer(_server);
 		}
 
 		// Sends a POST whose `Content-Length` is `declared`, writes up to `send` body bytes, and returns the status code

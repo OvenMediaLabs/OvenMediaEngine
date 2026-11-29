@@ -555,8 +555,8 @@ namespace http
 				}
 				else
 				{
-					// The control stream (id 0) does not count. A stream over the limit is refused after its header block is
-					// decoded, so the connection is closed only when refused streams pile up.
+					// The control stream (id 0) does not count. A stream over the limit is refused once its header block is decoded,
+					// so the connection is closed only when streams that stay open pile up, such as unfinished header blocks.
 					if (_http_stream_map.size() > h2::HttpStream::MAX_CONCURRENT_STREAMS * 2)
 					{
 						logtw("%s : Too many concurrent streams (limit: %u)", ToString().CStr(), h2::HttpStream::MAX_CONCURRENT_STREAMS);
@@ -569,8 +569,8 @@ namespace http
 
 					if (_http2_frame->GetStreamId() <= _last_client_stream_id)
 					{
-						// A new stream id must be greater than every id the peer has used (RFC 9113 5.1.1), so this one
-						// belongs to a stream that is already closed, such as trailers sent after a rejection
+						// A new stream id must be greater than every id the peer has used (RFC 9113 5.1.1),
+						// so this one belongs to a stream that is already closed, such as trailers sent after a rejection
 						stream->SetDisposition(h2::HttpStream::Disposition::Ignore);
 					}
 					else
@@ -613,19 +613,10 @@ namespace http
 
 		void HttpConnection::CloseWithGoAway(Http2Frame::ErrorCode error_code, uint32_t rejected_stream_id)
 		{
-			uint32_t last_stream_id = 0;
-
-			{
-				std::lock_guard<std::mutex> lock(_http_stream_map_guard);
-
-				for (const auto &[stream_id, stream] : _http_stream_map)
-				{
-					if ((stream_id != rejected_stream_id) && (stream_id > last_stream_id))
-					{
-						last_stream_id = stream_id;
-					}
-				}
-			}
+			// The highest stream id that may have been processed, which is every stream the peer has opened.
+			// The rejected stream is left out only when it is the newest one, as the peer may have acted on newer streams otherwise.
+			const auto rejected_is_newest = (rejected_stream_id != 0) && (rejected_stream_id == _last_client_stream_id);
+			const auto last_stream_id	  = rejected_is_newest ? (rejected_stream_id - 1) : _last_client_stream_id;
 
 			const auto control_stream = GetControlStream();
 			if (control_stream != nullptr)

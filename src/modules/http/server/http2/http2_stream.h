@@ -39,7 +39,7 @@ namespace http
 					Ignore,
 				};
 
-				friend class HttpConnection;
+				friend class svr::HttpConnection;
 
 				HttpStream(const std::shared_ptr<HttpConnection> &connection, uint32_t stream_id);
 				virtual ~HttpStream() = default;
@@ -51,12 +51,14 @@ namespace http
 				// Get Stream ID
 				uint32_t GetStreamId() const;
 				bool OnFrameReceived(const std::shared_ptr<Http2Frame> &frame);
+
+			private:
 				// Sends `GOAWAY` on the connection control stream
 				bool SendGoAway(Http2Frame::ErrorCode error_code, uint32_t last_stream_id);
 				void SendWindowUpdate(uint32_t stream_id, uint32_t increment);
+				void SendRstStream(Http2Frame::ErrorCode error_code);
 				void SetDisposition(Disposition disposition);
 
-			private:
 				// Send Settings frame and Window_Update frame
 				bool SendInitialControlMessage();
 
@@ -64,10 +66,18 @@ namespace http
 				bool OnEndStream();
 				// Decodes the header block only to keep the HPACK state of the connection, and drops the fields
 				bool DecodeAndDiscardHeaderBlock();
+				// The HPACK state of the connection cannot be trusted after a failed decode, so the connection is closed
+				void CloseOnHeaderDecodeFailure(bool list_size_exceeded);
+				// The same applies when a `HEADERS` or `CONTINUATION` frame cannot be parsed, as its header block is lost
+				bool CloseOnMalformedHeaderBlockFrame(const std::shared_ptr<Http2Frame> &frame);
 				// Appends a `HEADERS`/`CONTINUATION` fragment, closing the connection if the header block exceeds the limit
 				bool AppendHeaderBlock(const std::shared_ptr<const ov::Data> &fragment);
-				// Answers `413`, sends `RST_STREAM` unless the peer has already ended the stream, and releases the stream
+				// Answers `413` and resets the stream
 				void RejectBody(bool end_stream);
+				// Answers `400` and resets the stream
+				void RejectBadRequest(bool end_stream);
+				// Sends `RST_STREAM` unless the peer has already ended the stream, and releases the stream
+				void ResetAndRelease(bool end_stream);
 				
 				// Data frame received
 				bool OnDataFrameReceived(const std::shared_ptr<const Http2DataFrame> &frame);

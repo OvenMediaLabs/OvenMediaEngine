@@ -6,7 +6,6 @@
 //  Copyright (c) 2021 AirenSoft. All rights reserved.
 //
 //==============================================================================
-#include <charconv>
 #include "http_parser.h"
 
 #include "../http_protocol_private.h"
@@ -156,17 +155,12 @@ namespace http
 
 				if ((status_code == StatusCode::OK) && _has_content_length)
 				{
-					// The message framing is unknown without a valid length (RFC 9112 6.3), which also happens for a value
-					// that does not fit in 64 bits, so the message is rejected instead of being read as one without a body
-					const auto value		= content_length_header->Trim();
-					const auto begin		= value.CStr();
-					const auto end			= begin + value.GetLength();
-
+					// Without a valid length the message framing is unknown (RFC 9112 6.3), even when the value only overflows 64 bits,
+					// so the message is rejected instead of being read as one without a body
 					uint64_t content_length = 0;
-					const auto result		= std::from_chars(begin, end, content_length);
-					if (value.IsEmpty() || (result.ec != std::errc()) || (result.ptr != end))
+					if (ParseContentLength(*content_length_header, content_length) == false)
 					{
-						logtw("Invalid Content-Length: %s", value.CStr());
+						logtw("Invalid Content-Length: %s", content_length_header->CStr());
 						return StatusCode::BadRequest;
 					}
 

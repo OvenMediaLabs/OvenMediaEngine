@@ -18,17 +18,16 @@
 #include <unistd.h>
 
 #include <atomic>
-#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "hpack/decoder.h"
+#include "http_server_test_util.h"
 #include "protocol/http2/http2_frame.h"
 #include "server/http2/http2_stream.h"
 #include "server/http_default_interceptor.h"
@@ -136,7 +135,16 @@ namespace
 	std::string RequestFields(const std::string &method)
 	{
 		std::string out;
-		out.push_back(method == "POST" ? '\x83' : '\x82');
+		if ((method == "GET") || (method == "POST"))
+		{
+			out.push_back(method == "POST" ? '\x83' : '\x82');
+		}
+		else
+		{
+			// Literal without indexing, indexed name (:method = 2)
+			out.push_back('\x02');
+			AppendString(out, method);
+		}
 		out.push_back('\x87');
 		out.push_back('\x84');
 		out.push_back('\x01');
@@ -228,6 +236,20 @@ namespace
 				{
 					const auto *payload = reinterpret_cast<const uint8_t *>(frame.second.second.data());
 					return (static_cast<int64_t>(payload[4]) << 24) | (payload[5] << 16) | (payload[6] << 8) | payload[7];
+				}
+			}
+			return -1;
+		}
+
+		// Last stream id of the first `GOAWAY` frame, -1 if there is none
+		int64_t GoAwayLastStreamId() const
+		{
+			for (const auto &frame : frames)
+			{
+				if ((frame.first == TYPE_GOAWAY) && (frame.second.second.size() >= 8))
+				{
+					const auto *payload = reinterpret_cast<const uint8_t *>(frame.second.second.data());
+					return (static_cast<int64_t>(payload[0] & 0x7F) << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3];
 				}
 			}
 			return -1;
@@ -429,19 +451,17 @@ namespace
 			};
 			interceptor->Register(http::Method::Post, R"(.+)", handler);
 			interceptor->Register(http::Method::Get, R"(.+)", handler);
+			// A deferred request is answered later by another thread, so its stream stays open
+			interceptor->Register(http::Method::Put, R"(.+)", [this](const std::shared_ptr<http::svr::HttpExchange> &) -> http::svr::NextHandler {
+				_deferred_calls++;
+				return http::svr::NextHandler::DoNotCallAndDoNotResponse;
+			});
 			ASSERT_TRUE(_server->AddInterceptor(interceptor));
 		}
 
 		void TearDown() override
 		{
-			// The server logs the local address of a disconnected client, which `Stop()` resets,
-			// so the pending disconnect callbacks of the test clients are given time to finish first.
-			std::this_thread::sleep_for(std::chrono::milliseconds(300));
-
-			if (_server != nullptr)
-			{
-				_server->Stop();
-			}
+			http_test::StopServer(_server);
 			std::filesystem::remove_all(_directory);
 		}
 
@@ -476,6 +496,7 @@ namespace
 		std::shared_ptr<http::svr::HttpsServer> _server;
 		std::atomic<size_t> _handler_body_size{0};
 		std::atomic<size_t> _handler_calls{0};
+		std::atomic<size_t> _deferred_calls{0};
 	};
 }  // namespace
 
@@ -837,4 +858,100 @@ TEST_F(Http2LimitTest, ReleasesRejectedAndResetStreams)
 	});
 	EXPECT_FALSE(reply.closed);
 	EXPECT_EQ(_handler_calls.load(), 1u);
+}
+
+// A request whose answer is deferred keeps its stream open, and a stray trailer block or payload must not complete it again.
+TEST_F(Http2LimitTest, DoesNotCompleteDeferredRequestTwice)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, RequestFields("PUT"))));
+	ASSERT_TRUE(client.Send(Ping()));
+	EXPECT_TRUE(client.Receive(HasPingAck).HasPingAck());
+	EXPECT_EQ(_deferred_calls.load(), 1u);
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, IndexedLiteralField("x-trailer", "1"))));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_DATA, FLAG_END_STREAM, 1, "abcd")));
+	ASSERT_TRUE(client.Send(Ping()));
+
+	const auto reply = client.Receive(HasPingAck);
+	EXPECT_FALSE(reply.closed);
+	EXPECT_EQ(_deferred_calls.load(), 1u);
+}
+
+// The `GOAWAY` of a connection level error reports the highest stream the peer has opened.
+TEST_F(Http2LimitTest, GoAwayReportsHighestOpenedStream)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 5, RequestFields("GET"))));
+	EXPECT_EQ(client.Receive(HasStatus).Status(), 200);
+
+	const auto frame = MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 7, std::string(MAX_FRAME_PAYLOAD + 1, 'A'));
+	client.Send(frame.substr(0, 9));
+
+	const auto reply = client.Receive(Never);
+	EXPECT_TRUE(reply.closed);
+	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::FrameSizeError));
+	EXPECT_EQ(reply.GoAwayLastStreamId(), 5);
+}
+
+// A `content-length` that is not a decimal number leaves the length of the body unknown.
+TEST_F(Http2LimitTest, RejectsInvalidContentLength)
+{
+	for (const auto *value : {"abc", "-1", "18446744073709551616"})
+	{
+		Http2Client client;
+		ASSERT_TRUE(client.Connect(_port));
+
+		ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, RequestFields("POST") + LiteralField("content-length", value))));
+
+		const auto reply = client.Receive(HasStatusAndRst);
+		EXPECT_EQ(reply.Status(), 400) << value;
+		EXPECT_TRUE(reply.Has(TYPE_RST_STREAM)) << value;
+	}
+
+	EXPECT_EQ(_handler_calls.load(), 0u);
+}
+
+// A `HEADERS` frame that cannot be parsed loses its header block, so the connection cannot go on.
+TEST_F(Http2LimitTest, ClosesConnectionOnMalformedHeadersFrame)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, "")));
+
+	const auto reply = client.Receive(Never);
+	EXPECT_TRUE(reply.closed);
+	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::ProtocolError));
+}
+
+// When the failing stream is not the newest one, the `GOAWAY` still reports the streams opened after it.
+TEST_F(Http2LimitTest, GoAwayKeepsNewerStreamsOfOlderFailingStream)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	// Stream 1 keeps its header block open, and stream 3 is handled completely meanwhile
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, 0, 1, RequestFields("GET"))));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, RequestFields("GET"))));
+	EXPECT_EQ(client.Receive(HasStatus).Status(), 200);
+
+	// The header block of stream 1 outgrows the limit
+	const std::string fragment(MAX_FRAME_PAYLOAD, 'A');
+	for (size_t sent = 0; sent <= HEADER_LIST_LIMIT; sent += fragment.size())
+	{
+		if (client.Send(MakeFrame(TYPE_CONTINUATION, 0, 1, fragment)) == false)
+		{
+			break;
+		}
+	}
+
+	const auto reply = client.Receive(Never);
+	EXPECT_TRUE(reply.closed);
+	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::EnhanceYourCalm));
+	EXPECT_EQ(reply.GoAwayLastStreamId(), 3);
 }

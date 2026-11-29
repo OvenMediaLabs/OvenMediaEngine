@@ -29,12 +29,6 @@ namespace http
 
 			ssize_t Http2Request::AppendHeaderData(const std::shared_ptr<const ov::Data> &data)
 			{
-				if (GetHeaderParingStatus() == StatusCode::OK)
-				{
-					// Already parsed
-					return 0;
-				}
-
 				if (_hpack_decoder == nullptr)
 				{
 					logte("Http2Request::AppendHeaderData() - Http2Request::_hpack_decoder is nullptr");

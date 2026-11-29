@@ -43,8 +43,8 @@ namespace http
 			void Close(PhysicalPortDisconnectReason reason);
 			// Used after answering a request whose body the peer may still be sending, such as with a `413`.
 			// Closing at once would reset the connection and the peer could lose the response,
-			// so the data the peer keeps sending is discarded and the connection is closed
-			// at the first timeout check after `DRAIN_TIMEOUT_MS`.
+			// so the data the peer keeps sending is discarded,
+			// and the connection is closed at the first timeout check after `DRAIN_TIMEOUT_MS`.
 			void CloseAfterDraining();
 			// Sends `GOAWAY`, then closes the connection. `rejected_stream_id` is not reported as processed.
 			void CloseWithGoAway(prot::h2::Http2Frame::ErrorCode error_code, uint32_t rejected_stream_id = 0);
@@ -96,13 +96,13 @@ namespace http
 
 			bool AddStream(const std::shared_ptr<HttpExchange> &exchange);
 			std::shared_ptr<HttpExchange> FindHttpStream(uint32_t stream_id);
-			// Returns the stream with id 0, which carries the connection level frames
-			std::shared_ptr<h2::HttpStream> GetControlStream();
 			bool DeleteHttpStream(uint32_t stream_id);
 
 			bool UpgradeToWebSocket(const std::shared_ptr<HttpExchange> &exchange);
 
 			void InitializeHttp2Connection();
+			// Returns the stream with id 0, which carries the connection level frames
+			std::shared_ptr<h2::HttpStream> GetControlStream();
 
 			void CheckTimeout();
 			// Whether the connection is draining, which lasts from `CloseAfterDraining()` until the connection is closed.

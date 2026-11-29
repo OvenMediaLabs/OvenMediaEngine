@@ -279,12 +279,17 @@ namespace http
 
 		void HttpExchange::RejectRequestBodyTooLarge()
 		{
-			logtw("The request body is too large (limit: %zu bytes): %s", _interceptor->GetMaxRequestBodySize(), GetRequest()->ToString().CStr());
+			logtw("The request body is too large (limit: %zu bytes): %s %s", _interceptor->GetMaxRequestBodySize(), StringFromMethod(GetRequest()->GetMethod()).CStr(), GetRequest()->GetUri().CStr());
 
+			RejectRequest(StatusCode::ContentTooLarge);
+		}
+
+		void HttpExchange::RejectRequest(StatusCode status_code)
+		{
 			SetupCorsHeaders();
 
 			auto response = GetResponse();
-			response->SetStatusCode(StatusCode::ContentTooLarge);
+			response->SetStatusCode(status_code);
 			response->Response();
 		}
 
@@ -310,7 +315,7 @@ namespace http
 		{
 			if (_interceptor == nullptr)
 			{
-				logte("Cannot find interceptor for %s", GetRequest()->ToString().CStr());
+				logte("Cannot find interceptor for %s %s", StringFromMethod(GetRequest()->GetMethod()).CStr(), GetRequest()->GetUri().CStr());
 				GetResponse()->SetStatusCode(StatusCode::NotFound);
 				GetResponse()->Response();
 				Release();

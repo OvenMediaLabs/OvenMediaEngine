@@ -12,6 +12,7 @@
 #include <base/ovlibrary/ovlibrary.h>
 #include <base/ovsocket/ovsocket.h>
 
+#include <charconv>
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -458,6 +459,16 @@ namespace http
 		}
 
 		return http::StatusCode::InternalServerError;
+	}
+
+	// Parses the value of a `Content-Length` field, which must be a decimal number that fits in 64 bits (RFC 9110 8.6)
+	inline bool ParseContentLength(const ov::String &value, uint64_t &length)
+	{
+		const auto begin  = value.CStr();
+		const auto end	  = begin + value.GetLength();
+		const auto result = std::from_chars(begin, end, length);
+
+		return (result.ec == std::errc()) && (result.ptr == end);
 	}
 
 	namespace svr
