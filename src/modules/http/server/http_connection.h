@@ -47,7 +47,8 @@ namespace http
 			// and the connection is closed at the first timeout check after `DRAIN_TIMEOUT_MS`.
 			void CloseAfterDraining();
 			// Sends `GOAWAY`, then closes the connection.
-			// `rejected_stream_id` is left out of the processed streams only when it is the newest one the peer has opened.
+			// `rejected_stream_id` is left out of the processed streams only when it is the newest one the peer has opened,
+			// so a caller passes `0` for a stream that was already dispatched.
 			void CloseWithGoAway(prot::h2::Http2Frame::ErrorCode error_code, uint32_t rejected_stream_id = 0);
 
 			void OnExchangeCompleted(const std::shared_ptr<HttpExchange> &exchange);

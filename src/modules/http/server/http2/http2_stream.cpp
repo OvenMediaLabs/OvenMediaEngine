@@ -116,6 +116,13 @@ namespace http
 
 				const auto end_stream = _headers_frame->IS_HTTP2_FRAME_FLAG_ON(Http2HeadersFrame::Flags::EndStream);
 
+				if (_request->HasConflictingContentLength())
+				{
+					logtw("Conflicting content-length");
+					RejectBadRequest(end_stream);
+					return true;
+				}
+
 				if (_request->IsHeaderExists("content-length"))
 				{
 					const auto content_length_header = _request->GetHeader("content-length");
@@ -166,8 +173,11 @@ namespace http
 
 			void HttpStream::CloseConnection(Http2Frame::ErrorCode error_code)
 			{
+				// A stream that was already dispatched may have been acted on, so it must not be reported as unprocessed
+				const auto dispatched = (GetStatus() != Status::None) && (GetStatus() != Status::Init);
+
 				SetStatus(Status::Error);
-				GetConnection()->CloseWithGoAway(error_code, _stream_id);
+				GetConnection()->CloseWithGoAway(error_code, dispatched ? 0 : _stream_id);
 			}
 
 			void HttpStream::CloseOnHeaderDecodeFailure(bool list_size_exceeded)
@@ -175,9 +185,9 @@ namespace http
 				CloseConnection(list_size_exceeded ? Http2Frame::ErrorCode::EnhanceYourCalm : Http2Frame::ErrorCode::CompressionError);
 			}
 
-			bool HttpStream::CloseOnMalformedHeaderBlockFrame(const std::shared_ptr<Http2Frame> &frame)
+			bool HttpStream::CloseOnMalformedFrame(const std::shared_ptr<Http2Frame> &frame)
 			{
-				logte("Failed to parse a header block frame : %s", frame->ToString().CStr());
+				logte("Failed to parse a frame : %s", frame->ToString().CStr());
 				CloseConnection(Http2Frame::ErrorCode::ProtocolError);
 
 				return false;
@@ -265,7 +275,11 @@ namespace http
 				{
 					case Http2Frame::Type::Data:
 					{
-						PARSE_HTTP2_FRAME_AS("Data", parsed_frame, frame, Http2DataFrame)
+						parsed_frame = frame->GetFrameAs<Http2DataFrame>();
+						if (parsed_frame == nullptr)
+						{
+							return CloseOnMalformedFrame(frame);
+						}
 						result = OnDataFrameReceived(std::static_pointer_cast<const Http2DataFrame>(parsed_frame));
 						break;
 					}
@@ -274,7 +288,7 @@ namespace http
 						parsed_frame = frame->GetFrameAs<Http2HeadersFrame>();
 						if (parsed_frame == nullptr)
 						{
-							return CloseOnMalformedHeaderBlockFrame(frame);
+							return CloseOnMalformedFrame(frame);
 						}
 						result = OnHeadersFrameReceived(std::static_pointer_cast<const Http2HeadersFrame>(parsed_frame));
 						break;
@@ -325,7 +339,7 @@ namespace http
 						parsed_frame = frame->GetFrameAs<Http2ContinuationFrame>();
 						if (parsed_frame == nullptr)
 						{
-							return CloseOnMalformedHeaderBlockFrame(frame);
+							return CloseOnMalformedFrame(frame);
 						}
 						result = OnContinuationFrameReceived(std::static_pointer_cast<const Http2ContinuationFrame>(parsed_frame));
 						break;

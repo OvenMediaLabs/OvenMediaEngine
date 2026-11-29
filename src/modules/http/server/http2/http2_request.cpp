@@ -47,7 +47,22 @@ namespace http
 
 				for (const auto &header_field : header_fields)
 				{
-					_headers.emplace(header_field.GetName().Trim(), header_field.GetValue().Trim());
+					const auto field_name  = header_field.GetName().Trim();
+					const auto field_value = header_field.GetValue().Trim();
+
+					const auto existing	   = _headers.find(field_name);
+					if (
+						// The field has already appeared in this block
+						(existing != _headers.end()) &&
+						// and this occurrence carries a different value
+						(existing->second != field_value) &&
+						// and the field is the length of the body, the only field whose conflict makes the request unusable
+						(field_name.UpperCaseString() == "CONTENT-LENGTH"))
+					{
+						_content_length_conflicts = true;
+					}
+
+					_headers.emplace(field_name, field_value);
 				}
 
 				_parse_status = StatusCode::OK;
@@ -142,6 +157,11 @@ namespace http
 				}
 
 				return result;
+			}
+
+			bool Http2Request::HasConflictingContentLength() const
+			{
+				return _content_length_conflicts;
 			}
 
 			bool Http2Request::IsHeaderListTooLarge() const

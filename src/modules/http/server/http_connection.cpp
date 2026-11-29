@@ -649,6 +649,7 @@ namespace http
 		{
 			// The highest stream id that may have been processed, which is every stream the peer has opened.
 			// The rejected stream is left out only when it is the newest one, as the server may have acted on newer streams otherwise.
+			// A stream that was already dispatched is passed as `0`, as the server may have acted on it.
 			const auto rejected_is_newest = (rejected_stream_id != 0) && (rejected_stream_id == _last_client_stream_id);
 			const auto last_stream_id	  = rejected_is_newest ? (rejected_stream_id - 1) : _last_client_stream_id;
 

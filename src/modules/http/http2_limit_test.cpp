@@ -51,6 +51,7 @@ namespace
 	constexpr uint8_t TYPE_CONTINUATION	 = 0x09;
 	constexpr uint8_t FLAG_END_STREAM	 = 0x01;
 	constexpr uint8_t FLAG_END_HEADERS	 = 0x04;
+	constexpr uint8_t FLAG_PADDED		 = 0x08;
 	constexpr size_t BODY_LIMIT			 = http::svr::DefaultInterceptor::DEFAULT_MAX_REQUEST_BODY_SIZE;
 	constexpr size_t HEADER_LIST_LIMIT	 = http::svr::h2::Http2Request::MAX_HEADER_LIST_SIZE;
 	constexpr size_t MAX_FRAME_PAYLOAD	 = http::prot::h2::Http2Frame::MAX_FRAME_PAYLOAD_SIZE;
@@ -1001,4 +1002,54 @@ TEST_F(Http2LimitTest, ClosesConnectionOnContinuationAfterEndHeaders)
 	const auto reply = client.Receive(Never);
 	EXPECT_TRUE(reply.closed);
 	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::ProtocolError));
+}
+
+// The pad length of a `DATA` frame must fit in the payload, or the frame has no data to hand to the request.
+TEST_F(Http2LimitTest, ClosesConnectionOnDataFrameWithPaddingLargerThanPayload)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, RequestFields("POST") + LiteralField("content-length", "4"))));
+	// The payload is the pad length octet alone, and it claims 2 octets of padding
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_DATA, FLAG_PADDED, 1, std::string("\x02", 1))));
+
+	const auto reply = client.Receive(Never);
+	EXPECT_TRUE(reply.closed);
+	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::ProtocolError));
+	EXPECT_EQ(_handler_calls.load(), 0u);
+}
+
+// The server may have acted on a stream that was already dispatched, so the `GOAWAY` does not report it as unprocessed.
+TEST_F(Http2LimitTest, GoAwayKeepsDispatchedStreamOfFailingContinuation)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, RequestFields("POST") + LiteralField("content-length", "4"))));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_CONTINUATION, FLAG_END_HEADERS, 1, LiteralField("x-late", "1"))));
+
+	const auto reply = client.Receive(Never);
+	EXPECT_TRUE(reply.closed);
+	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::ProtocolError));
+	EXPECT_EQ(reply.GoAwayLastStreamId(), 1);
+}
+
+// Two different `content-length` values leave the length of the body unknown, wherever the second one is.
+TEST_F(Http2LimitTest, RejectsConflictingContentLength)
+{
+	for (const auto *second : {"abc", "5"})
+	{
+		Http2Client client;
+		ASSERT_TRUE(client.Connect(_port));
+
+		const auto fields = RequestFields("POST") + LiteralField("content-length", "0") + LiteralField("content-length", second);
+		ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, fields)));
+
+		const auto reply = client.Receive(HasStatusAndRst);
+		EXPECT_EQ(reply.Status(), 400) << second;
+		EXPECT_TRUE(reply.Has(TYPE_RST_STREAM)) << second;
+	}
+
+	EXPECT_EQ(_handler_calls.load(), 0u);
 }

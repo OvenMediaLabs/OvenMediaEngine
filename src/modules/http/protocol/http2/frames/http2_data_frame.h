@@ -161,6 +161,11 @@ namespace http
 						data_block_size --;
 
 						// Remove Padding
+						if (data_block_size < _pad_length)
+						{
+							return false;
+						}
+
 						data_block_size -= _pad_length;
 					}
 

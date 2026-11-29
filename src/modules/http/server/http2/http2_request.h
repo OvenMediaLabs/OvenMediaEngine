@@ -46,11 +46,14 @@ namespace http
 
 				ov::String ToString() const override;
 
+				// Whether the header block carried `content-length` more than once with different values
+				bool HasConflictingContentLength() const;
 				// Whether the last header block failed because its decoded list exceeded `MAX_HEADER_LIST_SIZE`
 				bool IsHeaderListTooLarge() const;
 
 			private:
-				bool _header_list_too_large = false;
+				bool _header_list_too_large	   = false;
+				bool _content_length_conflicts = false;
 
 				std::shared_ptr<hpack::Decoder> _hpack_decoder;
 
