@@ -78,9 +78,10 @@ RtmpChunkParser::ParseResult RtmpChunkParser::Parse(const std::shared_ptr<const 
 
 				_pending_message_map[current_chunk_stream_id] = _current_message;
 
-				if (_pending_message_map.size() > 10)
+				if (_pending_message_map.size() > RTMP_MAX_PENDING_MESSAGE_COUNT)
 				{
-					logaw("Too many pending RTMP messages: %zu", _pending_message_map.size());
+					logae("Too many pending RTMP messages: %zu (max: %zu)", _pending_message_map.size(), RTMP_MAX_PENDING_MESSAGE_COUNT);
+					return ParseResult::Error;
 				}
 
 				// Check if there was something being parsed
