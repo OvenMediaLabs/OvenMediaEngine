@@ -35,7 +35,7 @@ public:
 
 		// https://www.rfc-editor.org/rfc/rfc8656.html#section-12.5
 		// The padding is not reflected in the length field of the ChannelData message, so the actual size of a ChannelData message (including padding) is (4 + Length) rounded up to the nearest multiple of 4 (see Section 14 of [RFC8489]). Over UDP, the padding is not required but MAY be included.
-		uint16_t padding_length = 0;
+		uint32_t padding_length = 0;
 		if(_data_length % 4 != 0)
 		{
 			padding_length = (((_data_length / 4) + 1) * 4) - _data_length;
@@ -72,7 +72,7 @@ public:
 		_channel_number = ByteReader<uint16_t>::ReadBigEndian(&buffer[0]);
 		_data_length = ByteReader<uint16_t>::ReadBigEndian(&buffer[2]);
 
-		uint16_t padding_length = 0;
+		uint32_t padding_length = 0;
 		if(_data_length % 4 != 0)
 		{
 			padding_length = (((_data_length / 4) + 1) * 4) - _data_length;
@@ -99,6 +99,12 @@ public:
 		_packet_buffer = packet;
 		_data = _packet_buffer->Subdata(FIXED_TURN_CHANNEL_HEADER_SIZE, _data_length);
 
+		if(_data == nullptr)
+		{
+			_last_error_code = LastErrorCode::INVALID_DATA;
+			return false;
+		}
+
 		_last_error_code = SUCCESS;
 
 		return true;
@@ -114,6 +120,12 @@ public:
 		_packet_buffer = packet.Clone();
 		_data = _packet_buffer->Subdata(FIXED_TURN_CHANNEL_HEADER_SIZE, _data_length);
 
+		if(_data == nullptr)
+		{
+			_last_error_code = LastErrorCode::INVALID_DATA;
+			return false;
+		}
+
 		_last_error_code = SUCCESS;
 		return true;
 	}
@@ -123,7 +135,7 @@ public:
 		return _last_error_code;
 	}
 
-	uint16_t GetPacketLength()
+	uint32_t GetPacketLength()
 	{
 		return _packet_length;
 	}
@@ -150,7 +162,7 @@ public:
 private:
 	uint16_t	_channel_number = 0;
 	uint16_t	_data_length = 0;
-	uint16_t	_packet_length = 0; // FIXED_HEADER + _data_length + padding () (multiple of 4)
+	uint32_t	_packet_length = 0; // FIXED_HEADER + _data_length + padding () (multiple of 4)
 	std::shared_ptr<const ov::Data>	_data = nullptr;
 	std::shared_ptr<const ov::Data>	_packet_buffer = nullptr;
 
