@@ -73,7 +73,8 @@ namespace modules::rtmp
 
 					_pending_message_map[current_chunk_stream_id] = _current_message;
 
-					if (_pending_message_map.size() > RTMP_MAX_PENDING_MESSAGE_COUNT)
+					if ((_pending_message_map.size() > RTMP_MAX_PENDING_MESSAGE_COUNT) &&
+						(_pending_message_map.find(new_chunk_stream_id) == _pending_message_map.end()))
 					{
 						logte("Too many pending RTMP messages: %zu (max: %zu)", _pending_message_map.size(), RTMP_MAX_PENDING_MESSAGE_COUNT);
 						return ParseResult::Error;
