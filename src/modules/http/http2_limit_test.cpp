@@ -955,3 +955,22 @@ TEST_F(Http2LimitTest, GoAwayKeepsNewerStreamsOfOlderFailingStream)
 	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::EnhanceYourCalm));
 	EXPECT_EQ(reply.GoAwayLastStreamId(), 3);
 }
+
+// Frames that belong to a stream are a protocol error on the control stream (id 0), which must not run a request.
+TEST_F(Http2LimitTest, ClosesConnectionOnStreamFrameOfControlStream)
+{
+	for (const auto type : {TYPE_HEADERS, TYPE_DATA, TYPE_RST_STREAM})
+	{
+		Http2Client client;
+		ASSERT_TRUE(client.Connect(_port));
+
+		const auto payload = (type == TYPE_HEADERS) ? RequestFields("GET") : std::string("\x00\x00\x00\x08", 4);
+		ASSERT_TRUE(client.Send(MakeFrame(type, FLAG_END_HEADERS | FLAG_END_STREAM, 0, payload)));
+
+		const auto reply = client.Receive(Never);
+		EXPECT_TRUE(reply.closed) << static_cast<int>(type);
+		EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::ProtocolError)) << static_cast<int>(type);
+	}
+
+	EXPECT_EQ(_handler_calls.load(), 0u);
+}

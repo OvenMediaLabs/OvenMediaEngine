@@ -528,7 +528,32 @@ namespace http
 			if (_http2_frame->GetParsingState() == Http2Frame::ParsingState::Completed)
 			{
 				logtt("HTTP/2 Frame Received : %s", _http2_frame->ToString().CStr());
-				
+
+				if (_http2_frame->GetStreamId() == 0)
+				{
+					switch (_http2_frame->GetType())
+					{
+						case Http2Frame::Type::Data:
+							[[fallthrough]];
+						case Http2Frame::Type::Headers:
+							[[fallthrough]];
+						case Http2Frame::Type::Priority:
+							[[fallthrough]];
+						case Http2Frame::Type::RstStream:
+							[[fallthrough]];
+						case Http2Frame::Type::PushPromise:
+							[[fallthrough]];
+						case Http2Frame::Type::Continuation:
+							// These frames belong to a stream, and the control stream (id 0) must not be handled as a request (RFC 9113 6)
+							logtw("%s : A frame of a stream was received on the control stream", ToString().CStr());
+							CloseWithGoAway(Http2Frame::ErrorCode::ProtocolError);
+							return -1;
+
+						default:
+							break;
+					}
+				}
+
 				// lock
 				std::unique_lock<std::mutex> lock(_http_stream_map_guard);
 				std::shared_ptr<h2::HttpStream> stream;
