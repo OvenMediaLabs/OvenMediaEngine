@@ -86,6 +86,10 @@ public:
 			return false;
 		}
 
+		// `Load()` slices [`FIXED_TURN_CHANNEL_HEADER_SIZE`, `+_data_length`) out of the packet, so this must hold on success.
+		OV_ASSERT(packet.GetLength() >= (FIXED_TURN_CHANNEL_HEADER_SIZE + static_cast<size_t>(_data_length)),
+				  "packet length (%zu) must cover the header and _data_length (%u)", packet.GetLength(), static_cast<unsigned int>(_data_length));
+
 		return true;
 	}
 
@@ -162,7 +166,7 @@ public:
 private:
 	uint16_t	_channel_number = 0;
 	uint16_t	_data_length = 0;
-	uint32_t	_packet_length = 0; // FIXED_HEADER + _data_length + padding () (multiple of 4)
+	uint32_t	_packet_length = 0; // FIXED_TURN_CHANNEL_HEADER_SIZE + _data_length + padding (multiple of 4)
 	std::shared_ptr<const ov::Data>	_data = nullptr;
 	std::shared_ptr<const ov::Data>	_packet_buffer = nullptr;
 

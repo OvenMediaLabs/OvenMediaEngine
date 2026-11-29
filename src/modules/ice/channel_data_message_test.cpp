@@ -8,15 +8,27 @@
 //==============================================================================
 #include "stun/channel_data_message.h"
 
+#include <base/ovlibrary/byte_io.h>
 #include <base/ovlibrary/ovlibrary.h>
 #include <gtest/gtest.h>
 
-#include "ice_packet_identifier.h"
 #include "ice_tcp_demultiplexer.h"
 
 namespace
 {
-	// Builds [channel number (0x4000)][Length = length_field][total_size - 4 bytes of zero payload]
+	// Smallest and largest Length whose padded size (4 + Length + padding) is 65536 or more
+	constexpr uint32_t MIN_PADDED_OVERFLOW_LENGTH = 0xFFF9;
+	constexpr uint32_t MAX_LENGTH				  = 0xFFFF;
+
+	constexpr uint16_t CHANNEL_NUMBER			  = 0x4000;
+
+	// 4 + Length rounded up to a multiple of 4
+	size_t PaddedSize(uint32_t length)
+	{
+		return FIXED_TURN_CHANNEL_HEADER_SIZE + ((static_cast<size_t>(length) + 3) & ~static_cast<size_t>(3));
+	}
+
+	// [CHANNEL_NUMBER][Length = length_field][zero bytes up to total_size]
 	std::shared_ptr<ov::Data> MakeChannelData(uint16_t length_field, size_t total_size)
 	{
 		auto packet = std::make_shared<ov::Data>();
@@ -24,83 +36,141 @@ namespace
 
 		auto buffer = packet->GetWritableDataAs<uint8_t>();
 		::memset(buffer, 0, total_size);
-		buffer[0] = 0x40;
-		buffer[1] = 0x00;
-		buffer[2] = static_cast<uint8_t>(length_field >> 8);
-		buffer[3] = static_cast<uint8_t>(length_field & 0xFF);
+		ByteWriter<uint16_t>::WriteBigEndian(&buffer[0], CHANNEL_NUMBER);
+		ByteWriter<uint16_t>::WriteBigEndian(&buffer[2], length_field);
 
 		return packet;
 	}
+
+	// Runs both Load() overloads
+	bool Load(ChannelDataMessage &message, const std::shared_ptr<ov::Data> &packet, bool by_reference)
+	{
+		return by_reference ? message.Load(*packet) : message.Load(packet);
+	}
 }  // namespace
 
-// A packet whose Length field says more bytes than the datagram carries must be rejected.
-// Length 0xFFF9..0xFFFF makes (4 + Length + padding) exceed 16 bits.
-TEST(ChannelDataMessage, LoadRejectsLengthFieldLargerThanPacket)
+// A packet shorter than 4 + Length + padding is rejected, including Lengths whose padded size is 65536..65540.
+TEST(ChannelDataMessage, LoadRejectsPacketShorterThanLengthField)
 {
-	for (uint32_t length_field = 0xFFF9; length_field <= 0xFFFF; length_field++)
+	for (const bool by_reference : {false, true})
 	{
-		SCOPED_TRACE(::testing::Message() << "Length=0x" << std::hex << length_field);
-
-		auto packet = MakeChannelData(static_cast<uint16_t>(length_field), 8);
-
-		ChannelDataMessage message;
-		EXPECT_FALSE(message.Load(std::const_pointer_cast<const ov::Data>(packet)));
-		EXPECT_EQ(message.GetLastErrorCode(), ChannelDataMessage::LastErrorCode::NOT_ENOUGH_DATA);
-
-		ChannelDataMessage message_by_ref;
-		EXPECT_FALSE(message_by_ref.Load(*packet));
-	}
-}
-
-// Whenever Load() succeeds, GetData() must be usable (IcePort passes it straight to FindPacketType()).
-TEST(ChannelDataMessage, LoadSuccessImpliesNonNullData)
-{
-	for (uint32_t length_field : {0xFFF8u, 0xFFF9u, 0xFFFCu, 0xFFFDu, 0xFFFFu})
-	{
-		SCOPED_TRACE(::testing::Message() << "Length=0x" << std::hex << length_field);
-
-		auto packet = MakeChannelData(static_cast<uint16_t>(length_field), 8);
-
-		ChannelDataMessage message;
-		if (message.Load(std::const_pointer_cast<const ov::Data>(packet)))
+		for (uint32_t length_field = MIN_PADDED_OVERFLOW_LENGTH; length_field <= MAX_LENGTH; length_field++)
 		{
-			ASSERT_NE(message.GetData(), nullptr);
+			SCOPED_TRACE(::testing::Message() << "Length=0x" << std::hex << length_field << " by_reference=" << by_reference);
+
+			for (const auto total_size : {static_cast<size_t>(FIXED_TURN_CHANNEL_HEADER_SIZE), static_cast<size_t>(8), PaddedSize(length_field) - 1})
+			{
+				auto packet = MakeChannelData(static_cast<uint16_t>(length_field), total_size);
+
+				ChannelDataMessage message;
+				EXPECT_FALSE(Load(message, packet, by_reference)) << "total_size=" << total_size;
+				EXPECT_EQ(message.GetLastErrorCode(), ChannelDataMessage::LastErrorCode::NOT_ENOUGH_DATA) << "total_size=" << total_size;
+			}
 		}
 	}
 }
 
-// The largest valid message (Length 0xFFFF, padded to 65540 bytes) loads normally.
-TEST(ChannelDataMessage, LoadMaxLengthMessage)
+// A packet of exactly the padded size loads, and GetData() covers exactly Length bytes.
+TEST(ChannelDataMessage, LoadAcceptsPaddedPacketNearUint16Limit)
 {
-	auto packet = MakeChannelData(0xFFFF, 4 + 0xFFFF + 1);
+	for (const bool by_reference : {false, true})
+	{
+		for (uint32_t length_field = MIN_PADDED_OVERFLOW_LENGTH; length_field <= MAX_LENGTH; length_field++)
+		{
+			SCOPED_TRACE(::testing::Message() << "Length=0x" << std::hex << length_field << " by_reference=" << by_reference);
 
-	ChannelDataMessage message;
-	ASSERT_TRUE(message.Load(std::const_pointer_cast<const ov::Data>(packet)));
-	ASSERT_NE(message.GetData(), nullptr);
-	EXPECT_EQ(message.GetData()->GetLength(), 0xFFFFu);
-	EXPECT_EQ(message.GetPacketLength(), 65540u);
+			auto packet = MakeChannelData(static_cast<uint16_t>(length_field), PaddedSize(length_field));
+
+			ChannelDataMessage message;
+			ASSERT_TRUE(Load(message, packet, by_reference));
+			ASSERT_NE(message.GetData(), nullptr);
+			EXPECT_EQ(message.GetChannelNumber(), CHANNEL_NUMBER);
+			EXPECT_EQ(message.GetDataLength(), length_field);
+			EXPECT_EQ(message.GetData()->GetLength(), length_field);
+			EXPECT_EQ(message.GetPacketLength(), PaddedSize(length_field));
+		}
+	}
 }
 
-TEST(ChannelDataMessage, LoadNormalMessage)
+TEST(ChannelDataMessage, LoadAcceptsSmallLengths)
 {
-	auto packet = MakeChannelData(0x0010, 4 + 0x10);
+	for (const bool by_reference : {false, true})
+	{
+		for (const uint32_t length_field : {0u, 1u, 2u, 3u, 4u, 5u, 16u})
+		{
+			SCOPED_TRACE(::testing::Message() << "Length=" << length_field << " by_reference=" << by_reference);
 
-	ChannelDataMessage message;
-	ASSERT_TRUE(message.Load(std::const_pointer_cast<const ov::Data>(packet)));
-	ASSERT_NE(message.GetData(), nullptr);
-	EXPECT_EQ(message.GetData()->GetLength(), 0x10u);
-	EXPECT_EQ(message.GetPacketLength(), 20u);
+			auto packet = MakeChannelData(static_cast<uint16_t>(length_field), PaddedSize(length_field));
+
+			ChannelDataMessage message;
+			ASSERT_TRUE(Load(message, packet, by_reference));
+			ASSERT_NE(message.GetData(), nullptr);
+			EXPECT_EQ(message.GetData()->GetLength(), length_field);
+			EXPECT_EQ(message.GetPacketLength(), PaddedSize(length_field));
+		}
+	}
 }
 
-// TURN/TCP: a Length field that does not fit in 16 bits after padding must wait for more data
-// instead of emitting a 4 byte packet.
-TEST(IceTcpDemultiplexer, ChannelDataWithOversizedLengthWaitsForMoreData)
+// SetPacket() builds a header and padding that match the payload size, up to the largest Length.
+TEST(ChannelDataMessage, SetPacketNearUint16Limit)
+{
+	for (uint32_t length = 0xFFF8; length <= MAX_LENGTH; length++)
+	{
+		SCOPED_TRACE(::testing::Message() << "Length=0x" << std::hex << length);
+
+		std::vector<uint8_t> payload(length);
+		for (size_t i = 0; i < payload.size(); i++)
+		{
+			payload[i] = static_cast<uint8_t>(i * 31 + 7);
+		}
+		auto data = std::make_shared<const ov::Data>(payload.data(), payload.size());
+
+		ChannelDataMessage message;
+		ASSERT_TRUE(message.SetPacket(CHANNEL_NUMBER, data));
+
+		auto packet = message.GetPacket();
+		ASSERT_NE(packet, nullptr);
+		ASSERT_EQ(packet->GetLength(), PaddedSize(length));
+		EXPECT_EQ(message.GetPacketLength(), PaddedSize(length));
+
+		auto buffer = packet->GetDataAs<uint8_t>();
+		EXPECT_EQ(ByteReader<uint16_t>::ReadBigEndian(&buffer[0]), CHANNEL_NUMBER);
+		EXPECT_EQ(ByteReader<uint16_t>::ReadBigEndian(&buffer[2]), length);
+		EXPECT_EQ(::memcmp(&buffer[FIXED_TURN_CHANNEL_HEADER_SIZE], payload.data(), payload.size()), 0);
+	}
+}
+
+// TURN/TCP: a partial ChannelData frame is kept until the rest arrives.
+TEST(IceTcpDemultiplexer, ChannelDataWithPartialFrameWaitsForMoreData)
+{
+	for (uint32_t length_field = 0xFFFD; length_field <= MAX_LENGTH; length_field++)
+	{
+		SCOPED_TRACE(::testing::Message() << "Length=0x" << std::hex << length_field);
+
+		IceTcpDemultiplexer demultiplexer;
+		demultiplexer.SetMode(IceTcpDemultiplexer::Mode::TURN);
+
+		auto packet = MakeChannelData(static_cast<uint16_t>(length_field), PaddedSize(length_field) - 1);
+
+		EXPECT_TRUE(demultiplexer.AppendData(packet->GetData(), packet->GetLength()));
+		EXPECT_FALSE(demultiplexer.IsAvailablePacket());
+	}
+}
+
+// TURN/TCP: a complete frame is extracted whole, padding included.
+TEST(IceTcpDemultiplexer, ChannelDataWithMaxLengthIsExtracted)
 {
 	IceTcpDemultiplexer demultiplexer;
 	demultiplexer.SetMode(IceTcpDemultiplexer::Mode::TURN);
 
-	auto packet = MakeChannelData(0xFFFF, 8);
+	auto packet = MakeChannelData(MAX_LENGTH, PaddedSize(MAX_LENGTH));
 
-	EXPECT_TRUE(demultiplexer.AppendData(packet->GetData(), packet->GetLength()));
+	ASSERT_TRUE(demultiplexer.AppendData(packet->GetData(), packet->GetLength()));
+	ASSERT_TRUE(demultiplexer.IsAvailablePacket());
+
+	auto extracted = demultiplexer.PopPacket();
+	ASSERT_NE(extracted, nullptr);
+	ASSERT_NE(extracted->GetData(), nullptr);
+	EXPECT_EQ(extracted->GetData()->GetLength(), PaddedSize(MAX_LENGTH));
 	EXPECT_FALSE(demultiplexer.IsAvailablePacket());
 }
