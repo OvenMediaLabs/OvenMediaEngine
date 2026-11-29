@@ -272,3 +272,24 @@ TEST(HttpParserTest, RejectsBareCrInHeaderLine)
 	EXPECT_LT(parser.AppendData(MakeData("GET / HTTP/1.1\r\nOrigin: x\rSet-Cookie: y\r\n\r\n")), 0);
 	EXPECT_NE(parser.GetStatus(), StatusCode::OK);
 }
+
+TEST(HttpParserTest, ParsesContentLength)
+{
+	HttpRequestHeaderParser parser;
+
+	ASSERT_GT(parser.AppendData(MakeData("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 0012\r\n\r\n")), 0);
+	EXPECT_EQ(parser.GetStatus(), StatusCode::OK);
+	EXPECT_TRUE(parser.HasContentLength());
+	EXPECT_EQ(parser.GetContentLength(), 12u);
+}
+
+// A value that is not a decimal number, or does not fit in 64 bits, leaves the length of the body unknown.
+TEST(HttpParserTest, RejectsInvalidContentLength)
+{
+	for (const auto *value : {"abc", "-1", "+5", "", "5, 5", "1.5", "18446744073709551616", "99999999999999999999"})
+	{
+		HttpRequestHeaderParser parser;
+
+		EXPECT_LT(parser.AppendData(MakeData(std::string("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: ") + value + "\r\n\r\n")), 0) << value;
+	}
+}

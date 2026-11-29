@@ -22,11 +22,11 @@ namespace http
 		{
 		public:
 			// `max_dynamic_table_size` is the largest dynamic table size the peer may announce,
-			// which is the last `SETTINGS_HEADER_TABLE_SIZE` this decoder side advertised
+			// which is the last `SETTINGS_HEADER_TABLE_SIZE` this decoder side advertised (the default is no limit)
 			explicit Decoder(size_t max_dynamic_table_size = std::numeric_limits<size_t>::max());
 
 			// Fails when the decoded header list exceeds `max_list_size` bytes (0 means unlimited).
-			// `list_size_exceeded` tells that limit, and not a malformed block, was the reason.
+			// `list_size_exceeded` is set to true when that limit, not a malformed block, caused the failure.
 			bool Decode(const std::shared_ptr<const ov::Data> &data, std::vector<HeaderField> &header_fields, size_t max_list_size = 0, bool *list_size_exceeded = nullptr);
 
 		private:

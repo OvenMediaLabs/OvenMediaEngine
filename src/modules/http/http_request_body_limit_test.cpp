@@ -29,8 +29,7 @@
 
 namespace
 {
-	// Equals `DefaultInterceptor::DEFAULT_MAX_REQUEST_BODY_SIZE`
-	constexpr size_t BODY_LIMIT = 1024 * 1024;
+	constexpr size_t BODY_LIMIT = http::svr::DefaultInterceptor::DEFAULT_MAX_REQUEST_BODY_SIZE;
 
 	uint16_t FindFreePort()
 	{

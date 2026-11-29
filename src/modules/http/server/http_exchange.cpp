@@ -281,9 +281,21 @@ namespace http
 		{
 			logtw("The request body is too large (limit: %zu bytes): %s", _interceptor->GetMaxRequestBodySize(), GetRequest()->ToString().CStr());
 
+			SetupCorsHeaders();
+
 			auto response = GetResponse();
 			response->SetStatusCode(StatusCode::ContentTooLarge);
 			response->Response();
+		}
+
+		void HttpExchange::SetupCorsHeaders()
+		{
+			auto request  = GetRequest();
+			auto response = GetResponse();
+
+			http::svr::HttpServerManager::GetInstance()->GetDefaultCorsManager().SetupDefaultHttpCorsHeader(request, response, {http::Method::Options, http::Method::Head, http::Method::Get, http::Method::Post, http::Method::Put, http::Method::Patch, http::Method::Delete});
+
+			response->SetHeader("Vary", "Origin");
 		}
 
 		void HttpExchange::OnDataReceived(const std::shared_ptr<const ov::Data> &data)
@@ -316,10 +328,7 @@ namespace http
 				response->SetIfNoneMatch(if_none_match);
 			}
 
-			// Setup Default Cors Header, application specific CORS header can be overridden
-			http::svr::HttpServerManager::GetInstance()->GetDefaultCorsManager().SetupDefaultHttpCorsHeader(request, response, {http::Method::Options, http::Method::Head, http::Method::Get, http::Method::Post, http::Method::Put, http::Method::Patch, http::Method::Delete});
-
-			response->SetHeader("Vary", "Origin");
+			SetupCorsHeaders();
 
 			return _interceptor->OnRequestCompleted(GetSharedPtr());
 		}

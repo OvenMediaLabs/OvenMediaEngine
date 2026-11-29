@@ -28,6 +28,17 @@ namespace http
 				// The number of open streams per connection, advertised in `SETTINGS` and enforced on the server side
 				static constexpr uint32_t MAX_CONCURRENT_STREAMS = 100;
 
+				// What is done with the request once its header block is complete
+				enum class Disposition : uint8_t
+				{
+					// Dispatch the request to the interceptor
+					Handle,
+					// Answer `RST_STREAM` with `REFUSED_STREAM` because the concurrent stream limit is exceeded
+					Refuse,
+					// Drop the request silently, as it belongs to a stream that was already closed
+					Ignore,
+				};
+
 				friend class HttpConnection;
 
 				HttpStream(const std::shared_ptr<HttpConnection> &connection, uint32_t stream_id);
@@ -43,6 +54,7 @@ namespace http
 				// Sends `GOAWAY` on the connection control stream
 				bool SendGoAway(Http2Frame::ErrorCode error_code, uint32_t last_stream_id);
 				void SendWindowUpdate(uint32_t stream_id, uint32_t increment);
+				void SetDisposition(Disposition disposition);
 
 			private:
 				// Send Settings frame and Window_Update frame
@@ -50,6 +62,8 @@ namespace http
 
 				bool OnEndHeaders();
 				bool OnEndStream();
+				// Decodes the header block only to keep the HPACK state of the connection, and drops the fields
+				bool DecodeAndDiscardHeaderBlock();
 				// Appends a `HEADERS`/`CONTINUATION` fragment, closing the connection if the header block exceeds the limit
 				bool AppendHeaderBlock(const std::shared_ptr<const ov::Data> &fragment);
 				// Answers `413`, sends `RST_STREAM` unless the peer has already ended the stream, and releases the stream
@@ -77,6 +91,7 @@ namespace http
 				bool OnContinuationFrameReceived(const std::shared_ptr<const Http2ContinuationFrame> &frame);
 				uint32_t _stream_id = 0;
 				size_t _received_data_size = 0;
+				Disposition _disposition = Disposition::Handle;
 
 				std::shared_ptr<const Http2HeadersFrame> _headers_frame;
 				std::shared_ptr<ov::Data> _header_block = nullptr;

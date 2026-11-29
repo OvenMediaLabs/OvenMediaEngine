@@ -47,6 +47,7 @@ namespace
 	constexpr uint8_t TYPE_RST_STREAM	 = 0x03;
 	constexpr uint8_t TYPE_WINDOW_UPDATE = 0x08;
 	constexpr uint8_t TYPE_SETTINGS		 = 0x04;
+	constexpr uint8_t TYPE_PING			 = 0x06;
 	constexpr uint8_t TYPE_GOAWAY		 = 0x07;
 	constexpr uint8_t TYPE_CONTINUATION	 = 0x09;
 	constexpr uint8_t FLAG_END_STREAM	 = 0x01;
@@ -173,6 +174,43 @@ namespace
 				}
 			}
 			return false;
+		}
+
+		size_t Count(uint8_t type) const
+		{
+			size_t count = 0;
+			for (const auto &frame : frames)
+			{
+				count += (frame.first == type) ? 1 : 0;
+			}
+			return count;
+		}
+
+		// A `PING` that the client sent last is answered after every frame sent before it has been processed
+		bool HasPingAck() const
+		{
+			for (const auto &frame : frames)
+			{
+				if ((frame.first == TYPE_PING) && ((frame.second.first & 0x1) != 0))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// Error code of the first `RST_STREAM` frame, -1 if there is none
+		int64_t RstStreamError() const
+		{
+			for (const auto &frame : frames)
+			{
+				if ((frame.first == TYPE_RST_STREAM) && (frame.second.second.size() >= 4))
+				{
+					const auto *payload = reinterpret_cast<const uint8_t *>(frame.second.second.data());
+					return (static_cast<int64_t>(payload[0]) << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3];
+				}
+			}
+			return -1;
 		}
 
 		// :status of the first `HEADERS` frame, 0 if there is none
@@ -417,6 +455,17 @@ namespace
 			return reply.Has(TYPE_HEADERS);
 		}
 
+		static bool HasPingAck(const Reply &reply)
+		{
+			return reply.HasPingAck();
+		}
+
+		// Sends a `PING`, which the server answers only after it has handled every frame sent before
+		static std::string Ping()
+		{
+			return MakeFrame(TYPE_PING, 0, 0, std::string(8, 'p'));
+		}
+
 		static bool Never(const Reply &)
 		{
 			return false;
@@ -564,20 +613,121 @@ TEST_F(Http2LimitTest, ClosesConnectionOnFrameLargerThanMaxFrameSize)
 }
 
 // Streams that are never finished stay open, so the 101st one is over the advertised `SETTINGS_MAX_CONCURRENT_STREAMS`.
-TEST_F(Http2LimitTest, ClosesConnectionOnTooManyConcurrentStreams)
+// It is refused without closing the connection, and a slot becomes free again when the peer cancels a stream.
+TEST_F(Http2LimitTest, RefusesStreamOverConcurrentLimit)
 {
 	Http2Client client;
 	ASSERT_TRUE(client.Connect(_port));
 
-	const auto fields = RequestFields("POST") + LiteralField("content-length", "10");
-	for (uint32_t i = 0; i <= http::svr::h2::HttpStream::MAX_CONCURRENT_STREAMS; i++)
+	const auto fields  = RequestFields("POST") + LiteralField("content-length", "10");
+	uint32_t stream_id = 1;
+	for (uint32_t i = 0; i < http::svr::h2::HttpStream::MAX_CONCURRENT_STREAMS; i++, stream_id += 2)
 	{
-		ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1 + i * 2, fields)));
+		ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, stream_id, fields)));
+	}
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, stream_id, RequestFields("GET"))));
+	ASSERT_TRUE(client.Send(Ping()));
+
+	const auto refused = client.Receive(HasPingAck);
+	EXPECT_FALSE(refused.closed);
+	EXPECT_EQ(refused.RstStreamError(), static_cast<int64_t>(Http2Frame::ErrorCode::RefusedStream));
+	EXPECT_FALSE(refused.Has(TYPE_HEADERS));
+	EXPECT_EQ(_handler_calls.load(), 0u);
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_RST_STREAM, 0, 1, std::string("\x00\x00\x00\x08", 4))));
+	stream_id += 2;
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, stream_id, RequestFields("GET"))));
+	ASSERT_TRUE(client.Send(Ping()));
+
+	const auto served = client.Receive(HasPingAck);
+	EXPECT_FALSE(served.closed);
+	EXPECT_EQ(served.Status(), 200);
+}
+
+// Header blocks that never end keep their streams in the map, so refused streams cannot pile up without bound.
+TEST_F(Http2LimitTest, ClosesConnectionWhenRefusedStreamsPileUp)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	const auto fields  = RequestFields("POST") + LiteralField("content-length", "10");
+	uint32_t stream_id = 1;
+	for (uint32_t i = 0; i < http::svr::h2::HttpStream::MAX_CONCURRENT_STREAMS; i++, stream_id += 2)
+	{
+		ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, stream_id, fields)));
+	}
+	for (uint32_t i = 0; i <= http::svr::h2::HttpStream::MAX_CONCURRENT_STREAMS; i++, stream_id += 2)
+	{
+		if (client.Send(MakeFrame(TYPE_HEADERS, 0, stream_id, RequestFields("GET"))) == false)
+		{
+			break;
+		}
 	}
 
 	const auto reply = client.Receive(Never);
 	EXPECT_TRUE(reply.closed);
 	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::EnhanceYourCalm));
+}
+
+// Trailers that arrive after the stream was rejected are decoded for the HPACK state and then dropped.
+TEST_F(Http2LimitTest, IgnoresTrailersAfterRejection)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	const auto too_large = RequestFields("POST") + LiteralField("content-length", std::to_string(BODY_LIMIT + 1));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, too_large)));
+	EXPECT_EQ(client.Receive(HasStatusAndRst).Status(), 413);
+
+	// The trailer adds a dynamic table entry that the next request refers to as index 62
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, IndexedLiteralField("x-trailer", "1"))));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, RequestFields("GET") + std::string(1, '\xBE'))));
+	ASSERT_TRUE(client.Send(Ping()));
+
+	const auto reply = client.Receive(HasPingAck);
+	EXPECT_FALSE(reply.closed);
+	EXPECT_EQ(reply.Count(TYPE_HEADERS), 1u);
+	EXPECT_EQ(reply.Status(), 200);
+	EXPECT_EQ(_handler_calls.load(), 1u);
+}
+
+// Request trailers on a live stream end the request and keep the HPACK state of the connection.
+TEST_F(Http2LimitTest, AcceptsRequestTrailers)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, RequestFields("POST") + LiteralField("content-length", "4"))));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_DATA, 0, 1, "abcd")));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, IndexedLiteralField("x-trailer", "1"))));
+	EXPECT_EQ(client.Receive(HasStatus).Status(), 200);
+	EXPECT_EQ(_handler_body_size.load(), 4u);
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, RequestFields("GET") + std::string(1, '\xBE'))));
+	const auto reply = client.Receive(HasStatus);
+	EXPECT_FALSE(reply.closed);
+	EXPECT_EQ(reply.Status(), 200);
+	EXPECT_EQ(_handler_calls.load(), 2u);
+}
+
+// A stream id that is not greater than every id used before belongs to a closed stream and is not handled again.
+TEST_F(Http2LimitTest, IgnoresStreamIdsThatDoNotIncrease)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 5, RequestFields("GET"))));
+	EXPECT_EQ(client.Receive(HasStatus).Status(), 200);
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, RequestFields("GET"))));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 7, RequestFields("GET"))));
+	ASSERT_TRUE(client.Send(Ping()));
+
+	const auto reply = client.Receive(HasPingAck);
+	EXPECT_FALSE(reply.closed);
+	EXPECT_EQ(reply.Count(TYPE_HEADERS), 1u);
+	EXPECT_EQ(_handler_calls.load(), 2u);
 }
 
 // A literal field with an empty value is valid HPACK (RFC 7541 5.2).

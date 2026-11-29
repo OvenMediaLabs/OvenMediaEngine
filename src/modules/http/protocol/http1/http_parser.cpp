@@ -6,6 +6,7 @@
 //  Copyright (c) 2021 AirenSoft. All rights reserved.
 //
 //==============================================================================
+#include <charconv>
 #include "http_parser.h"
 
 #include "../http_protocol_private.h"
@@ -149,16 +150,28 @@ namespace http
 					logtt("\t>> %s: %s", pair.first.CStr(), pair.second.CStr());
 				});
 
-				_has_content_length = IsHeaderExists("CONTENT-LENGTH");
-				auto content_length = ov::Converter::ToInt64(GetHeader("CONTENT-LENGTH", "0"));
+				const auto content_length_header = GetHeader("CONTENT-LENGTH");
+				_has_content_length				 = content_length_header.has_value();
+				_content_length					 = 0;
 
-				if (content_length < 0)
+				if ((status_code == StatusCode::OK) && _has_content_length)
 				{
-					logtw("Invalid Content-Length: %s", GetHeader("CONTENT-LENGTH").value_or("N/A").CStr());
-					content_length = 0;
-				}
+					// The message framing is unknown without a valid length (RFC 9112 6.3), which also happens for a value
+					// that does not fit in 64 bits, so the message is rejected instead of being read as one without a body
+					const auto value		= content_length_header->Trim();
+					const auto begin		= value.CStr();
+					const auto end			= begin + value.GetLength();
 
-				_content_length = static_cast<size_t>(content_length);
+					uint64_t content_length = 0;
+					const auto result		= std::from_chars(begin, end, content_length);
+					if (value.IsEmpty() || (result.ec != std::errc()) || (result.ptr != end))
+					{
+						logtw("Invalid Content-Length: %s", value.CStr());
+						return StatusCode::BadRequest;
+					}
+
+					_content_length = static_cast<size_t>(content_length);
+				}
 
 				return status_code;
 			}

@@ -63,11 +63,6 @@ namespace http
 				return data->GetLength();
 			}
 
-			bool Http2Request::IsHeaderListTooLarge() const
-			{
-				return _header_list_too_large;
-			}
-
 			StatusCode Http2Request::GetHeaderParingStatus() const
 			{
 				return _parse_status;
@@ -153,6 +148,11 @@ namespace http
 				}
 
 				return result;
+			}
+
+			bool Http2Request::IsHeaderListTooLarge() const
+			{
+				return _header_list_too_large;
 			}
 		}  // namespace h2
 	}	   // namespace svr

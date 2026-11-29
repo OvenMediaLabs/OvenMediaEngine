@@ -54,8 +54,38 @@ namespace http
 
 			bool HttpStream::OnEndHeaders()
 			{
+				if (_disposition != Disposition::Handle)
+				{
+					if (DecodeAndDiscardHeaderBlock() == false)
+					{
+						return false;
+					}
+
+					if (_disposition == Disposition::Refuse)
+					{
+						auto rst_stream_frame = std::make_shared<Http2RstStreamFrame>(_stream_id);
+						rst_stream_frame->SetErrorCode(static_cast<uint32_t>(Http2Frame::ErrorCode::RefusedStream));
+						_response->Send(rst_stream_frame);
+					}
+
+					Release();
+					return true;
+				}
+
+				if (_request->GetHeaderParingStatus() == StatusCode::OK)
+				{
+					// The request headers are already parsed, so this block holds the trailers
+					if (DecodeAndDiscardHeaderBlock() == false)
+					{
+						return false;
+					}
+
+					return _headers_frame->IS_HTTP2_FRAME_FLAG_ON(Http2HeadersFrame::Flags::EndStream) ? OnEndStream() : true;
+				}
+
 				// Header Completed
 				const auto appended = _request->AppendHeaderData(_header_block);
+				_header_block.reset();
 				if (appended < 0)
 				{
 					// The HPACK dynamic table is shared by the connection, so it cannot be trusted after a failed decode
@@ -109,6 +139,24 @@ namespace http
 				}
 
 				return true;
+			}
+
+			bool HttpStream::DecodeAndDiscardHeaderBlock()
+			{
+				std::vector<hpack::HeaderField> header_fields;
+				bool list_size_exceeded = false;
+
+				const auto decoded = GetConnection()->GetHpackDecoder()->Decode(_header_block, header_fields, Http2Request::MAX_HEADER_LIST_SIZE, &list_size_exceeded);
+				_header_block.reset();
+
+				if (decoded == false)
+				{
+					// The HPACK dynamic table is shared by the connection, so it cannot be trusted after a failed decode
+					SetStatus(Status::Error);
+					GetConnection()->CloseWithGoAway(list_size_exceeded ? Http2Frame::ErrorCode::EnhanceYourCalm : Http2Frame::ErrorCode::CompressionError, _stream_id);
+				}
+
+				return decoded;
 			}
 
 			bool HttpStream::SendGoAway(Http2Frame::ErrorCode error_code, uint32_t last_stream_id)
@@ -338,8 +386,13 @@ namespace http
 					_response->Send(rst_stream_frame);
 				}
 
-				// Frames of this stream that are still in flight are discarded by the connection as frames of an unknown stream
+				// Late frames other than `HEADERS` of this stream are discarded by the connection as frames of an unknown stream
 				Release();
+			}
+
+			void HttpStream::SetDisposition(Disposition disposition)
+			{
+				_disposition = disposition;
 			}
 
 			void HttpStream::SendWindowUpdate(uint32_t stream_id, uint32_t increment)

@@ -99,6 +99,8 @@ namespace http
 			bool IsRequestBodyTooLarge(size_t size) const;
 			// Answers `413` without releasing the exchange
 			void RejectRequestBodyTooLarge();
+			// Sets the default `CORS` headers and `Vary`, which an application specific interceptor can override
+			void SetupCorsHeaders();
 			void OnDataReceived(const std::shared_ptr<const ov::Data> &data);
 			InterceptorResult OnRequestCompleted();
 

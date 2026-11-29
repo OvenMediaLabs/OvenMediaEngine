@@ -520,7 +520,7 @@ namespace http
 			consumed_bytes = _http2_frame->AppendData(data);
 			if (consumed_bytes < 0)
 			{
-				// The only parse failure of a frame header is a payload larger than the advertised frame size
+				// The only parse failure of a frame header is a payload larger than the initial `SETTINGS_MAX_FRAME_SIZE`
 				CloseWithGoAway(Http2Frame::ErrorCode::FrameSizeError);
 				return -1;
 			}
@@ -541,14 +541,9 @@ namespace http
 				{
 					// Only `HEADERS` opens a stream. Any other frame of a stream that is closed or was never opened is discarded,
 					// but the `DATA` payload still counts against the connection flow control window.
-					std::shared_ptr<h2::HttpStream> control_stream;
-					const auto control_it = _http_stream_map.find(0);
-					if (control_it != _http_stream_map.end())
-					{
-						control_stream = control_it->second;
-					}
 					lock.unlock();
 
+					const auto control_stream = GetControlStream();
 					if ((_http2_frame->GetType() == Http2Frame::Type::Data) && (control_stream != nullptr) && (_http2_frame->GetLength() > 0))
 					{
 						control_stream->SendWindowUpdate(0, _http2_frame->GetLength());
@@ -560,8 +555,9 @@ namespace http
 				}
 				else
 				{
-					// The control stream (id 0) does not count
-					if (_http_stream_map.size() > h2::HttpStream::MAX_CONCURRENT_STREAMS)
+					// The control stream (id 0) does not count. A stream over the limit is refused after its header block is
+					// decoded, so the connection is closed only when refused streams pile up.
+					if (_http_stream_map.size() > h2::HttpStream::MAX_CONCURRENT_STREAMS * 2)
 					{
 						logtw("%s : Too many concurrent streams (limit: %u)", ToString().CStr(), h2::HttpStream::MAX_CONCURRENT_STREAMS);
 						lock.unlock();
@@ -570,6 +566,24 @@ namespace http
 					}
 
 					stream = std::make_shared<h2::HttpStream>(GetSharedPtr(), _http2_frame->GetStreamId());
+
+					if (_http2_frame->GetStreamId() <= _last_client_stream_id)
+					{
+						// A new stream id must be greater than every id the peer has used (RFC 9113 5.1.1), so this one
+						// belongs to a stream that is already closed, such as trailers sent after a rejection
+						stream->SetDisposition(h2::HttpStream::Disposition::Ignore);
+					}
+					else
+					{
+						_last_client_stream_id = _http2_frame->GetStreamId();
+
+						if (_http_stream_map.size() > h2::HttpStream::MAX_CONCURRENT_STREAMS)
+						{
+							logtw("%s : Too many concurrent streams, refusing stream %u (limit: %u)", ToString().CStr(), _last_client_stream_id, h2::HttpStream::MAX_CONCURRENT_STREAMS);
+							stream->SetDisposition(h2::HttpStream::Disposition::Refuse);
+						}
+					}
+
 					_http_stream_map.emplace(_http2_frame->GetStreamId(), stream);
 					logtt("%s : Streams [%zu]", ToString().CStr(), _http_stream_map.size());
 				}
@@ -588,9 +602,17 @@ namespace http
 			return consumed_bytes;
 		}
 
+		std::shared_ptr<h2::HttpStream> HttpConnection::GetControlStream()
+		{
+			std::lock_guard<std::mutex> lock(_http_stream_map_guard);
+
+			const auto control_it = _http_stream_map.find(0);
+
+			return (control_it != _http_stream_map.end()) ? control_it->second : nullptr;
+		}
+
 		void HttpConnection::CloseWithGoAway(Http2Frame::ErrorCode error_code, uint32_t rejected_stream_id)
 		{
-			std::shared_ptr<h2::HttpStream> control_stream;
 			uint32_t last_stream_id = 0;
 
 			{
@@ -603,14 +625,9 @@ namespace http
 						last_stream_id = stream_id;
 					}
 				}
-
-				auto control_it = _http_stream_map.find(0);
-				if (control_it != _http_stream_map.end())
-				{
-					control_stream = control_it->second;
-				}
 			}
 
+			const auto control_stream = GetControlStream();
 			if (control_stream != nullptr)
 			{
 				control_stream->SendGoAway(error_code, last_stream_id);

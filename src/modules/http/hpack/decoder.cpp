@@ -32,9 +32,9 @@ namespace http
 			auto reader = std::make_shared<BitReader>(data->GetDataAs<uint8_t>(), data->GetLength());
 
 			// RFC 9113 6.5.2: the header list size is the sum of the entry sizes (RFC 7541 4.1) of the decoded fields.
-			// Each representation adds at most one field, so only the field added since the last call is counted.
-			size_t counted_fields = header_fields.size();
-			size_t list_size = 0;
+			// Each representation adds at most one field, so only the field added since the previous check is counted.
+			size_t counted_fields  = header_fields.size();
+			size_t list_size	   = 0;
 			auto exceeds_list_size = [&]() {
 				if (header_fields.size() > counted_fields)
 				{
@@ -333,7 +333,13 @@ namespace http
 			// | H |    String Length (7+)     |
 			// +---+---------------------------+
 			// |  String Data (Length octets)  |
-   			// +-------------------------------+
+			// +-------------------------------+
+
+			if (reader->BytesRemained() == 0)
+			{
+				// The block ends before the length octet that every string has, even an empty one
+				return false;
+			}
 
 			// read H
 			// Huffman Encoded String

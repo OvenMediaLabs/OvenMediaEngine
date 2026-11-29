@@ -137,3 +137,25 @@ TEST(HpackDecoder, HeaderListOverLimitIsReported)
 	EXPECT_TRUE(decoder.Decode(HeaderBlock(block).data, header_fields, 200, &exceeded));
 	EXPECT_FALSE(exceeded);
 }
+
+TEST(HpackDecoder, BlockEndingBeforeStringLengthIsRejected)
+{
+	// Literal without indexing, indexed name (:authority = 1), and the block ends before the value
+	const std::vector<uint8_t> block = {0x01};
+
+	http::hpack::Decoder decoder;
+	std::vector<http::hpack::HeaderField> header_fields;
+
+	EXPECT_FALSE(decoder.Decode(HeaderBlock(block).data, header_fields));
+}
+
+TEST(HpackDecoder, BlockEndingBeforeLiteralNameIsRejected)
+{
+	// Literal with incremental indexing, new name, and the block ends before the name
+	const std::vector<uint8_t> block = {0x40};
+
+	http::hpack::Decoder decoder;
+	std::vector<http::hpack::HeaderField> header_fields;
+
+	EXPECT_FALSE(decoder.Decode(HeaderBlock(block).data, header_fields));
+}
