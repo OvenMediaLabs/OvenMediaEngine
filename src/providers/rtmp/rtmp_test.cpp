@@ -123,22 +123,22 @@ namespace
 		};
 	}
 
-	// Type 0 chunk with a 2-byte basic header (chunk stream ID 64..319) that declares the maximum message length
-	// but carries only the first chunk of the payload, so the message stays pending.
-	std::vector<uint8_t> MakeUnfinishedLargeType0Chunk(uint32_t chunk_stream_id)
+	// Type 0 chunk with a 2-byte basic header (chunk stream ID 64..319) that declares a message longer than
+	// the chunk size but carries only the first chunk of the payload, so the message stays pending.
+	std::vector<uint8_t> MakeUnfinishedType0Chunk(uint32_t chunk_stream_id)
 	{
 		std::vector<uint8_t> chunk = {
 			// Basic header: format type 0, chunk stream ID field 0 (2-byte form), chunk stream ID - 64
 			0x00,
 			static_cast<uint8_t>(chunk_stream_id - 64U),
-			// Message header: timestamp (3 bytes), message length 0xFFFFFF (3 bytes),
+			// Message header: timestamp (3 bytes), message length 256 (3 bytes),
 			// type ID (1 byte), stream ID (4 bytes, little-endian)
 			0x00,
 			0x00,
 			0x00,
-			0xFF,
-			0xFF,
-			0xFF,
+			0x00,
+			0x01,
+			0x00,
 			static_cast<uint8_t>(ov::ToUnderlyingType(RtmpMessageTypeID::Amf0Command)),
 			0x01,
 			0x00,
@@ -150,18 +150,22 @@ namespace
 		return chunk;
 	}
 
-	// Starts one pending message per chunk stream ID and returns how many were parsed before the first rejection.
+	// Starts one message per chunk stream ID and returns how many were parsed before the first result other than
+	// `Parsed`, which is stored in `rejected_result`.
 	template <typename Parser>
-	size_t CountParsedUntilRejected(Parser &parser)
+	size_t CountParsedUntilRejected(Parser &parser, typename Parser::ParseResult *rejected_result)
 	{
 		constexpr size_t MAX_ATTEMPTS = RTMP_MAX_PENDING_MESSAGE_COUNT + 2;
+		static_assert(MAX_ATTEMPTS <= 256, "chunk stream IDs must stay in the 2-byte basic header range (64..319)");
 
 		for (size_t i = 0; i < MAX_ATTEMPTS; i++)
 		{
 			size_t bytes_used = 0;
+			const auto result = parser.Parse(ToData(MakeUnfinishedType0Chunk(PENDING_TEST_FIRST_CHUNK_STREAM_ID + i)), &bytes_used);
 
-			if (parser.Parse(ToData(MakeUnfinishedLargeType0Chunk(PENDING_TEST_FIRST_CHUNK_STREAM_ID + i)), &bytes_used) != Parser::ParseResult::Parsed)
+			if (result != Parser::ParseResult::Parsed)
 			{
+				*rejected_result = result;
 				return i;
 			}
 		}
@@ -178,8 +182,8 @@ namespace
 		return chunk;
 	}
 
-	// Starts one pending message more than the limit allows to be pending (the last one is the current message),
-	// then continues the first pending message.
+	// Starts RTMP_MAX_PENDING_MESSAGE_COUNT + 1 messages, which leaves the maximum number of pending messages
+	// plus the current one, then continues the first pending message.
 	template <typename Parser>
 	typename Parser::ParseResult ParseResumeAtLimit(Parser &parser)
 	{
@@ -187,7 +191,7 @@ namespace
 
 		for (size_t i = 0; i <= RTMP_MAX_PENDING_MESSAGE_COUNT; i++)
 		{
-			EXPECT_EQ(parser.Parse(ToData(MakeUnfinishedLargeType0Chunk(PENDING_TEST_FIRST_CHUNK_STREAM_ID + i)), &bytes_used), Parser::ParseResult::Parsed);
+			EXPECT_EQ(parser.Parse(ToData(MakeUnfinishedType0Chunk(PENDING_TEST_FIRST_CHUNK_STREAM_ID + i)), &bytes_used), Parser::ParseResult::Parsed);
 		}
 
 		return parser.Parse(ToData(MakeContinuationChunk(PENDING_TEST_FIRST_CHUNK_STREAM_ID)), &bytes_used);
@@ -880,7 +884,10 @@ namespace
 		RtmpChunkParser parser(PENDING_TEST_CHUNK_SIZE);
 		parser.UpdateNamePath(info::NamePath(TEST_APP_STREAM_NAME));
 
-		EXPECT_EQ(CountParsedUntilRejected(parser), RTMP_MAX_PENDING_MESSAGE_COUNT + 1);
+		auto rejected_result = RtmpChunkParser::ParseResult::Parsed;
+
+		EXPECT_EQ(CountParsedUntilRejected(parser, &rejected_result), RTMP_MAX_PENDING_MESSAGE_COUNT + 1);
+		EXPECT_EQ(rejected_result, RtmpChunkParser::ParseResult::Error);
 	}
 
 	TEST(RtmpChunkParserV2, AcceptsPendingMessagesUpToLimitThenRejects)
@@ -888,7 +895,10 @@ namespace
 		modules::rtmp::ChunkParser parser(PENDING_TEST_CHUNK_SIZE);
 		parser.UpdateNamePath(info::NamePath(TEST_APP_STREAM_NAME));
 
-		EXPECT_EQ(CountParsedUntilRejected(parser), RTMP_MAX_PENDING_MESSAGE_COUNT + 1);
+		auto rejected_result = modules::rtmp::ChunkParser::ParseResult::Parsed;
+
+		EXPECT_EQ(CountParsedUntilRejected(parser, &rejected_result), RTMP_MAX_PENDING_MESSAGE_COUNT + 1);
+		EXPECT_EQ(rejected_result, modules::rtmp::ChunkParser::ParseResult::Error);
 	}
 
 	TEST(RtmpChunkParser, ResumesPendingMessageAtLimit)
