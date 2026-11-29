@@ -16,9 +16,13 @@
 
 namespace
 {
+	// AMF0 type marker of a number value.
 	constexpr uint8_t AMF_NUMBER	 = 0x00;
+	// AMF0 type marker of an anonymous object.
 	constexpr uint8_t AMF_OBJECT	 = 0x03;
+	// AMF0 type marker of an ECMA array.
 	constexpr uint8_t AMF_ECMA_ARRAY = 0x08;
+	// AMF0 type marker that terminates an object or ECMA array.
 	constexpr uint8_t AMF_OBJECT_END = 0x09;
 
 	template <typename Tarray>
