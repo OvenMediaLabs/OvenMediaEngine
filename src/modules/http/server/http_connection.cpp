@@ -564,9 +564,18 @@ namespace http
 				}
 				else if (_http2_frame->GetType() != Http2Frame::Type::Headers)
 				{
+					lock.unlock();
+
+					if (_http2_frame->GetType() == Http2Frame::Type::Continuation)
+					{
+						// The header block of the frame is lost, so the HPACK state of the connection cannot be trusted
+						logtw("%s : A CONTINUATION frame was received for a stream without an open header block", ToString().CStr());
+						CloseWithGoAway(Http2Frame::ErrorCode::ProtocolError);
+						return -1;
+					}
+
 					// Only `HEADERS` opens a stream. Any other frame of a stream that is closed or was never opened is discarded,
 					// but the `DATA` payload still counts against the connection flow control window.
-					lock.unlock();
 
 					const auto control_stream = GetControlStream();
 					if ((_http2_frame->GetType() == Http2Frame::Type::Data) && (control_stream != nullptr) && (_http2_frame->GetLength() > 0))
@@ -639,7 +648,7 @@ namespace http
 		void HttpConnection::CloseWithGoAway(Http2Frame::ErrorCode error_code, uint32_t rejected_stream_id)
 		{
 			// The highest stream id that may have been processed, which is every stream the peer has opened.
-			// The rejected stream is left out only when it is the newest one, as the peer may have acted on newer streams otherwise.
+			// The rejected stream is left out only when it is the newest one, as the server may have acted on newer streams otherwise.
 			const auto rejected_is_newest = (rejected_stream_id != 0) && (rejected_stream_id == _last_client_stream_id);
 			const auto last_stream_id	  = rejected_is_newest ? (rejected_stream_id - 1) : _last_client_stream_id;
 

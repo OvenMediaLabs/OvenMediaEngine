@@ -303,10 +303,10 @@ namespace http
 
 			value = 0;
 			uint64_t shift = 0;
-			do 
+			while (true)
 			{
 				uint8_t b;
-				if (shift > MAX_SHIFT || reader->ReadBytes(b) == false)
+				if ((shift > MAX_SHIFT) || (reader->ReadBytes(b) == false))
 				{
 					// The integer is longer than `MAX_SHIFT` allows, or the block ends before its last byte
 					return false;
@@ -319,10 +319,7 @@ namespace http
 				{
 					return true;
 				}
-
-			} while(reader->BytesRemained() > 0);
-
-			return false;
+			}
 		}
 
 		bool Decoder::ReadString(const std::shared_ptr<BitReader> &reader, ov::String &value)

@@ -974,3 +974,31 @@ TEST_F(Http2LimitTest, ClosesConnectionOnStreamFrameOfControlStream)
 
 	EXPECT_EQ(_handler_calls.load(), 0u);
 }
+
+// The fragment of a `CONTINUATION` frame without an open header block is lost, and so is the `HPACK` state.
+TEST_F(Http2LimitTest, ClosesConnectionOnContinuationWithoutHeaderBlock)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	// Unknown stream
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_CONTINUATION, FLAG_END_HEADERS, 1, RequestFields("GET"))));
+
+	const auto reply = client.Receive(Never);
+	EXPECT_TRUE(reply.closed);
+	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::ProtocolError));
+}
+
+TEST_F(Http2LimitTest, ClosesConnectionOnContinuationAfterEndHeaders)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	// The request of stream 1 stays open, so its header block has already ended
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, RequestFields("POST") + LiteralField("content-length", "4"))));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_CONTINUATION, FLAG_END_HEADERS, 1, LiteralField("x-late", "1"))));
+
+	const auto reply = client.Receive(Never);
+	EXPECT_TRUE(reply.closed);
+	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::ProtocolError));
+}

@@ -293,3 +293,14 @@ TEST(HttpParserTest, RejectsInvalidContentLength)
 		EXPECT_LT(parser.AppendData(MakeData(std::string("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: ") + value + "\r\n\r\n")), 0) << value;
 	}
 }
+
+// Two different lengths leave the length of the body unknown, while the same length repeated is harmless.
+TEST(HttpParserTest, RejectsConflictingContentLength)
+{
+	HttpRequestHeaderParser conflicting;
+	EXPECT_LT(conflicting.AppendData(MakeData("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\ncontent-length: 6\r\n\r\n")), 0);
+
+	HttpRequestHeaderParser repeated;
+	EXPECT_GT(repeated.AppendData(MakeData("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\n")), 0);
+	EXPECT_EQ(repeated.GetContentLength(), 5u);
+}

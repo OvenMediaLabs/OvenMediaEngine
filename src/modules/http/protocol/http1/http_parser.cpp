@@ -38,10 +38,10 @@ namespace http
 				_header_string.Append(data->GetDataAs<char>(), data->GetLength());
 
 				// Only the newly appended part (plus the bytes that may hold the front of a split terminator) needs to be searched
-				const ssize_t search_start = std::max<ssize_t>(0, previous_length - (new_lines_length - 1));
-				const auto *header_begin   = _header_string.CStr();
-				const auto *found		   = static_cast<const char *>(::memmem(header_begin + search_start, _header_string.GetLength() - search_start, new_lines, new_lines_length));
-				ssize_t newline_position   = (found != nullptr) ? (found - header_begin) : -1;
+				const ssize_t search_start	   = std::max<ssize_t>(0, previous_length - (new_lines_length - 1));
+				const auto *header_begin	   = _header_string.CStr();
+				const auto *found			   = static_cast<const char *>(::memmem(header_begin + search_start, _header_string.GetLength() - search_start, new_lines, new_lines_length));
+				const ssize_t newline_position = (found != nullptr) ? (found - header_begin) : -1;
 
 				// The header ends at the terminator, or at the end of the buffer if it has not arrived yet
 				const ssize_t header_end   = (newline_position >= 0) ? newline_position : static_cast<ssize_t>(_header_string.GetLength());
@@ -204,11 +204,25 @@ namespace http
 					return StatusCode::BadRequest;
 				}
 
-				ov::String field_name = line.Left(static_cast<size_t>(colon_index));
 				// Eliminate OWS(optional white space) to simplify processing
+				ov::String field_name  = line.Left(static_cast<size_t>(colon_index)).Trim();
 				ov::String field_value = line.Substring(colon_index + 1).Trim();
 
-				_headers[field_name.Trim()] = field_value.Trim();
+				// Two different lengths leave the message framing unknown (RFC 9112 6.3), and repeating the same length is harmless
+				const auto existing	   = _headers.find(field_name);
+				if (
+					// The field has already appeared in this message
+					(existing != _headers.end()) &&
+					// and this occurrence carries a different value
+					(existing->second != field_value) &&
+					// and the field is the length of the body, whose conflict is the only one that breaks the message framing
+					(field_name.UpperCaseString() == "CONTENT-LENGTH"))
+				{
+					logtw("Conflicting Content-Length: %s, %s", existing->second.CStr(), field_value.CStr());
+					return StatusCode::BadRequest;
+				}
+
+				_headers[field_name] = field_value;
 
 				return StatusCode::OK;
 			}

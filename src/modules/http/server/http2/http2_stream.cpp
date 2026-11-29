@@ -118,10 +118,12 @@ namespace http
 
 				if (_request->IsHeaderExists("content-length"))
 				{
+					const auto content_length_header = _request->GetHeader("content-length");
+
 					uint64_t content_length = 0;
-					if (ParseContentLength(_request->GetHeader("content-length"), content_length) == false)
+					if (ParseContentLength(content_length_header, content_length) == false)
 					{
-						logtw("Invalid content-length: %s", _request->GetHeader("content-length").CStr());
+						logtw("Invalid content-length: %s", content_length_header.CStr());
 						RejectBadRequest(end_stream);
 						return true;
 					}
@@ -162,21 +164,23 @@ namespace http
 				return decoded;
 			}
 
-			bool HttpStream::CloseOnMalformedHeaderBlockFrame(const std::shared_ptr<Http2Frame> &frame)
+			void HttpStream::CloseConnection(Http2Frame::ErrorCode error_code)
 			{
-				// The header block carried by the frame is lost, so the HPACK state of the connection cannot be trusted
-				logte("Failed to parse a header block frame : %s", frame->ToString().CStr());
-
 				SetStatus(Status::Error);
-				GetConnection()->CloseWithGoAway(Http2Frame::ErrorCode::ProtocolError, _stream_id);
-
-				return false;
+				GetConnection()->CloseWithGoAway(error_code, _stream_id);
 			}
 
 			void HttpStream::CloseOnHeaderDecodeFailure(bool list_size_exceeded)
 			{
-				SetStatus(Status::Error);
-				GetConnection()->CloseWithGoAway(list_size_exceeded ? Http2Frame::ErrorCode::EnhanceYourCalm : Http2Frame::ErrorCode::CompressionError, _stream_id);
+				CloseConnection(list_size_exceeded ? Http2Frame::ErrorCode::EnhanceYourCalm : Http2Frame::ErrorCode::CompressionError);
+			}
+
+			bool HttpStream::CloseOnMalformedHeaderBlockFrame(const std::shared_ptr<Http2Frame> &frame)
+			{
+				logte("Failed to parse a header block frame : %s", frame->ToString().CStr());
+				CloseConnection(Http2Frame::ErrorCode::ProtocolError);
+
+				return false;
 			}
 
 			bool HttpStream::AppendHeaderBlock(const std::shared_ptr<const ov::Data> &fragment)
@@ -186,8 +190,7 @@ namespace http
 				{
 					// The rest of the block cannot be skipped without breaking the HPACK state shared by the connection
 					logtw("%s : The header block is too large (limit: %zu bytes)", GetConnection()->ToString().CStr(), Http2Request::MAX_HEADER_LIST_SIZE);
-					SetStatus(Status::Error);
-					GetConnection()->CloseWithGoAway(Http2Frame::ErrorCode::EnhanceYourCalm, _stream_id);
+					CloseConnection(Http2Frame::ErrorCode::EnhanceYourCalm);
 					return false;
 				}
 
@@ -431,13 +434,13 @@ namespace http
 				_response->Send(window_update_frame);
 			}
 
-			bool HttpStream::SendGoAway(Http2Frame::ErrorCode error_code, uint32_t last_stream_id)
+			void HttpStream::SendGoAway(Http2Frame::ErrorCode error_code, uint32_t last_stream_id)
 			{
 				auto goaway_frame = std::make_shared<Http2GoAwayFrame>();
 				goaway_frame->SetLastStreamId(last_stream_id);
 				goaway_frame->SetErrorCode(static_cast<uint32_t>(error_code));
 
-				return _response->Send(goaway_frame);
+				_response->Send(goaway_frame);
 			}
 
 			void HttpStream::SendRstStream(Http2Frame::ErrorCode error_code)
@@ -464,11 +467,8 @@ namespace http
 
 				SetStatus(HttpExchange::Status::Error);
 
-				// The peer closed the stream, so nothing else will be exchanged on it. The control stream stays.
-				if (_stream_id != 0)
-				{
-					Release();
-				}
+				// The peer closed the stream, so nothing else will be exchanged on it
+				Release();
 
 				return true;
 			}
@@ -531,7 +531,9 @@ namespace http
 			{
 				if (_header_block == nullptr)
 				{
-					// It must be created by headers frame
+					// It must be created by headers frame, and the fragment of a frame without one cannot be decoded
+					logtw("A CONTINUATION frame was received without an open header block");
+					CloseConnection(Http2Frame::ErrorCode::ProtocolError);
 					return false;
 				}
 

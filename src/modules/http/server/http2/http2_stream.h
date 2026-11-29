@@ -53,19 +53,20 @@ namespace http
 				bool OnFrameReceived(const std::shared_ptr<Http2Frame> &frame);
 
 			private:
-				// Sends `GOAWAY` on the connection control stream
-				bool SendGoAway(Http2Frame::ErrorCode error_code, uint32_t last_stream_id);
-				void SendWindowUpdate(uint32_t stream_id, uint32_t increment);
-				void SendRstStream(Http2Frame::ErrorCode error_code);
-				void SetDisposition(Disposition disposition);
-
 				// Send Settings frame and Window_Update frame
 				bool SendInitialControlMessage();
+				void SendWindowUpdate(uint32_t stream_id, uint32_t increment);
+				// Sends `GOAWAY` on the connection control stream
+				void SendGoAway(Http2Frame::ErrorCode error_code, uint32_t last_stream_id);
+				void SendRstStream(Http2Frame::ErrorCode error_code);
+				void SetDisposition(Disposition disposition);
 
 				bool OnEndHeaders();
 				bool OnEndStream();
 				// Decodes the header block only to keep the HPACK state of the connection, and drops the fields
 				bool DecodeAndDiscardHeaderBlock();
+				// Fails the stream and closes the connection with `GOAWAY`
+				void CloseConnection(Http2Frame::ErrorCode error_code);
 				// The HPACK state of the connection cannot be trusted after a failed decode, so the connection is closed
 				void CloseOnHeaderDecodeFailure(bool list_size_exceeded);
 				// The same applies when a `HEADERS` or `CONTINUATION` frame cannot be parsed, as its header block is lost
