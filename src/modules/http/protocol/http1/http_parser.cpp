@@ -36,7 +36,38 @@ namespace http
 
 				// ov::String is binary-safe
 				_header_string.Append(data->GetDataAs<char>(), data->GetLength());
-				ssize_t newline_position = _header_string.IndexOf(&(new_lines[0]));
+
+				// Only the newly appended part (plus the bytes that may hold the front of a split terminator) needs to be searched
+				const ssize_t search_start = std::max<ssize_t>(0, previous_length - (new_lines_length - 1));
+				const auto *header_begin   = _header_string.CStr();
+				const auto *found		   = static_cast<const char *>(::memmem(header_begin + search_start, _header_string.GetLength() - search_start, new_lines, new_lines_length));
+				ssize_t newline_position   = (found != nullptr) ? (found - header_begin) : -1;
+
+				// The header ends at the terminator, or at the end of the buffer if it has not arrived yet
+				const ssize_t header_end   = (newline_position >= 0) ? newline_position : static_cast<ssize_t>(_header_string.GetLength());
+				// The trailing bytes may be the front of a split terminator, so they do not count toward the size
+				const ssize_t counted_size = (newline_position >= 0) ? newline_position : std::max<ssize_t>(0, header_end - (new_lines_length - 1));
+
+				if (counted_size > static_cast<ssize_t>(MAX_HEADER_SIZE))
+				{
+					logtw("HTTP header is too large (limit: %zu bytes)", MAX_HEADER_SIZE);
+					_parse_status = StatusCode::BadRequest;
+					return -1L;
+				}
+
+				// Reject control characters in the header part (the payload after the terminator may be binary).
+				// `CR` and `LF` are allowed here and checked for bare occurrences in `ParseMessage()`
+				for (ssize_t index = previous_length; index < header_end; index++)
+				{
+					const auto character = static_cast<unsigned char>(header_begin[index]);
+
+					if (((character < 0x20) && (character != '\t') && (character != '\r') && (character != '\n')) || (character == 0x7F))
+					{
+						logtw("Invalid character found in the HTTP header");
+						_parse_status = StatusCode::BadRequest;
+						return -1L;
+					}
+				}
 
 				if (newline_position >= 0)
 				{
@@ -59,37 +90,6 @@ namespace http
 						_parse_status = StatusCode::BadRequest;
 					}
 				}
-				else
-				{
-					// Need more data
-
-					// Check if data consists of non-binary data
-					auto data_to_check = data->GetDataAs<char>();
-					auto remained = data->GetLength();
-
-					while (remained > 0)
-					{
-						char character = *data_to_check;
-
-						// isprint(): 32 <= character <= 126
-						// isspace(): 9 <= character <= 13
-						// reference: https://en.cppreference.com/w/cpp/string/byte/isprint
-						if (::isprint(character) || ::isspace(character))
-						{
-							character++;
-							remained--;
-
-							continue;
-						}
-						else
-						{
-							// Binary data found
-							used_length = -1;
-							_parse_status = StatusCode::BadRequest;
-							break;
-						}
-					}
-				}
 
 				return used_length;
 			}
@@ -107,6 +107,23 @@ namespace http
 
 				// Tokenize by "\r\n"
 				std::vector<ov::String> tokens = _header_string.Split("\r\n");
+
+				// tokens[0] is the first line, the others are header fields
+				if (tokens.size() > (MAX_HEADER_COUNT + 1))
+				{
+					logtw("Too many HTTP header fields: %zu (limit: %zu)", tokens.size() - 1, MAX_HEADER_COUNT);
+					return StatusCode::BadRequest;
+				}
+
+				// A line must not contain a bare `CR` or `LF`
+				for (const ov::String &token : tokens)
+				{
+					if ((token.IndexOf('\r') >= 0) || (token.IndexOf('\n') >= 0))
+					{
+						logtw("Bare CR or LF found in the HTTP header");
+						return StatusCode::BadRequest;
+					}
+				}
 
 				StatusCode status_code;
 

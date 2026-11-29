@@ -94,6 +94,11 @@ namespace http
 			void SetKeepAlive(bool keep_alive);
 
 			void OnRequestPrepared();
+
+			// Whether a request body of `size` bytes exceeds the limit of the interceptor found for this request
+			bool IsRequestBodyTooLarge(size_t size) const;
+			// Answers `413` without releasing the exchange
+			void RejectRequestBodyTooLarge();
 			void OnDataReceived(const std::shared_ptr<const ov::Data> &data);
 			InterceptorResult OnRequestCompleted();
 

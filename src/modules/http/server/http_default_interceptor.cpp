@@ -11,9 +11,6 @@
 #include "./http_server_private.h"
 #include "http_exchange.h"
 
-// Currently, OME does not handle requests larger than 1 MB
-#define MAX_HTTP_REQUEST_SIZE (1024LL * 1024LL)
-
 namespace http
 {
 	namespace svr
@@ -71,6 +68,11 @@ namespace http
 		bool DefaultInterceptor::IsCacheable() const
 		{
 			return true;
+		}
+
+		size_t DefaultInterceptor::GetMaxRequestBodySize() const
+		{
+			return DEFAULT_MAX_REQUEST_BODY_SIZE;
 		}
 
 		bool DefaultInterceptor::OnRequestPrepared(const std::shared_ptr<HttpExchange> &exchange)

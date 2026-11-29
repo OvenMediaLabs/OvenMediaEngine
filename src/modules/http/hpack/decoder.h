@@ -20,7 +20,8 @@ namespace http
 		class Decoder
 		{
 		public:
-			bool Decode(const std::shared_ptr<const ov::Data> &data, std::vector<HeaderField> &header_fields);
+			// Fails when the decoded header list exceeds `max_list_size` bytes (0 means unlimited)
+			bool Decode(const std::shared_ptr<const ov::Data> &data, std::vector<HeaderField> &header_fields, size_t max_list_size = 0);
 
 		private:
 			bool DecodeIndexedHeaderField(const std::shared_ptr<BitReader> &reader, std::vector<HeaderField> &header_fields) OV_REQUIRES(_decoder_lock);

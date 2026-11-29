@@ -114,6 +114,12 @@ namespace http
 				// Parse Length
 				_length = (header_data[0] << 16) | (header_data[1] << 8) | header_data[2];
 
+				if (_length > MAX_FRAME_PAYLOAD_SIZE)
+				{
+					// The payload exceeds the frame size this server accepts (`FRAME_SIZE_ERROR`)
+					return false;
+				}
+
 				// Parse Type
 				_type = static_cast<Type>(header_data[3]);
 

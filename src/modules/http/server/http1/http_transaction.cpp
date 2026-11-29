@@ -130,6 +130,15 @@ namespace http
 						// Notify to interceptor
 						OnRequestPrepared();
 
+						// The body is not read at all when the declared length already exceeds the limit
+						if (IsRequestBodyTooLarge(_request->GetContentLength()))
+						{
+							RejectRequestBodyTooLarge();
+							Release();
+							SetStatus(Status::Error);
+							return -1;
+						}
+
 						// Check if the request is completed
 						// If Content-length is 0, it means that the request is completed.
 						if (_request->GetContentLength() == 0)

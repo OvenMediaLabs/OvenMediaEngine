@@ -1,0 +1,575 @@
+//==============================================================================
+//
+//  OvenMediaEngine
+//
+//  Created by Hyunjun Jang
+//  Copyright (c) 2026 OvenMediaLabs. All rights reserved.
+//
+//==============================================================================
+#include <arpa/inet.h>
+#include <base/info/certificate.h>
+#include <config/config.h>
+#include <config/config_manager.h>
+#include <gtest/gtest.h>
+#include <netinet/in.h>
+#include <openssl/ssl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "hpack/decoder.h"
+#include "protocol/http2/http2_frame.h"
+#include "server/http2/http2_stream.h"
+#include "server/http_default_interceptor.h"
+#include "server/http_exchange.h"
+#include "server/http_request.h"
+#include "server/http_response.h"
+#include "server/https_server.h"
+
+namespace
+{
+	using http::prot::h2::Http2Frame;
+	using Frame							= std::pair<uint8_t, std::pair<uint8_t, std::string>>;	// type, (flags, payload)
+
+	constexpr uint8_t TYPE_DATA			= 0x0;
+	constexpr uint8_t TYPE_HEADERS		= 0x1;
+	constexpr uint8_t TYPE_RST_STREAM	= 0x3;
+	constexpr uint8_t TYPE_SETTINGS		= 0x4;
+	constexpr uint8_t TYPE_GOAWAY		= 0x7;
+	constexpr uint8_t TYPE_CONTINUATION = 0x9;
+	constexpr uint8_t FLAG_END_STREAM	= 0x1;
+	constexpr uint8_t FLAG_END_HEADERS	= 0x4;
+	constexpr size_t BODY_LIMIT			= http::svr::DefaultInterceptor::DEFAULT_MAX_REQUEST_BODY_SIZE;
+	constexpr size_t HEADER_LIST_LIMIT	= http::svr::h2::HttpStream::MAX_HEADER_LIST_SIZE;
+	constexpr size_t MAX_FRAME_PAYLOAD	= http::prot::h2::Http2Frame::MAX_FRAME_PAYLOAD_SIZE;
+
+	uint16_t FindFreePort()
+	{
+		const auto fd = ::socket(AF_INET, SOCK_STREAM, 0);
+		sockaddr_in address{};
+		address.sin_family				  = AF_INET;
+		address.sin_addr.s_addr			  = htonl(INADDR_LOOPBACK);
+		address.sin_port				  = 0;
+		[[maybe_unused]] const auto bound = ::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address));
+		socklen_t length				  = sizeof(address);
+		::getsockname(fd, reinterpret_cast<sockaddr *>(&address), &length);
+		::close(fd);
+
+		return ntohs(address.sin_port);
+	}
+
+	// Every HTTP response reads the server config, so a minimal Server.xml has to be loaded first
+	bool LoadServerConfig(const std::string &directory)
+	{
+		{
+			std::ofstream out(std::filesystem::path(directory) / "Server.xml");
+			out << "<Server version=\"8\">"
+				<< "<Name>test</Name><Type>origin</Type><IP>*</IP><Bind></Bind>"
+				<< "</Server>";
+		}
+
+		try
+		{
+			cfg::ConfigManager::GetInstance()->LoadConfigs(directory.c_str());
+			return cfg::ConfigManager::GetInstance()->GetServer() != nullptr;
+		}
+		catch (const cfg::ConfigError &)
+		{
+			return false;
+		}
+	}
+
+	// HPACK string literal without Huffman coding (RFC 7541 5.2)
+	void AppendString(std::string &out, const std::string &value)
+	{
+		if (value.size() < 127)
+		{
+			out.push_back(static_cast<char>(value.size()));
+		}
+		else
+		{
+			out.push_back(127);
+			auto rest = value.size() - 127;
+			while (rest >= 128)
+			{
+				out.push_back(static_cast<char>((rest & 0x7F) | 0x80));
+				rest >>= 7;
+			}
+			out.push_back(static_cast<char>(rest));
+		}
+
+		out += value;
+	}
+
+	// Literal field without indexing, new name
+	std::string LiteralField(const std::string &name, const std::string &value)
+	{
+		std::string out(1, '\x00');
+		AppendString(out, name);
+		AppendString(out, value);
+		return out;
+	}
+
+	// Literal field with incremental indexing, new name: the field becomes dynamic table index 62
+	std::string IndexedLiteralField(const std::string &name, const std::string &value)
+	{
+		std::string out(1, '\x40');
+		AppendString(out, name);
+		AppendString(out, value);
+		return out;
+	}
+
+	// :method, :scheme https, :path /, :authority
+	std::string RequestFields(const std::string &method)
+	{
+		std::string out;
+		out.push_back(method == "POST" ? '\x83' : '\x82');
+		out.push_back('\x87');
+		out.push_back('\x84');
+		out.push_back('\x01');
+		AppendString(out, "localhost");
+		return out;
+	}
+
+	std::string MakeFrame(uint8_t type, uint8_t flags, uint32_t stream_id, const std::string &payload)
+	{
+		std::string out;
+		out.push_back(static_cast<char>((payload.size() >> 16) & 0xFF));
+		out.push_back(static_cast<char>((payload.size() >> 8) & 0xFF));
+		out.push_back(static_cast<char>(payload.size() & 0xFF));
+		out.push_back(static_cast<char>(type));
+		out.push_back(static_cast<char>(flags));
+		out.push_back(static_cast<char>((stream_id >> 24) & 0x7F));
+		out.push_back(static_cast<char>((stream_id >> 16) & 0xFF));
+		out.push_back(static_cast<char>((stream_id >> 8) & 0xFF));
+		out.push_back(static_cast<char>(stream_id & 0xFF));
+		return out + payload;
+	}
+
+	struct Reply
+	{
+		std::vector<Frame> frames;
+		bool closed = false;
+
+		bool Has(uint8_t type) const
+		{
+			for (const auto &frame : frames)
+			{
+				if (frame.first == type)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// :status of the first `HEADERS` frame, 0 if there is none
+		int Status() const
+		{
+			return status;
+		}
+
+		// Error code of the first `GOAWAY` frame, -1 if there is none
+		int64_t GoAwayError() const
+		{
+			for (const auto &frame : frames)
+			{
+				if ((frame.first == TYPE_GOAWAY) && (frame.second.second.size() >= 8))
+				{
+					const auto *payload = reinterpret_cast<const uint8_t *>(frame.second.second.data());
+					return (static_cast<int64_t>(payload[4]) << 24) | (payload[5] << 16) | (payload[6] << 8) | payload[7];
+				}
+			}
+			return -1;
+		}
+
+		int status = 0;
+	};
+
+	class Http2Client
+	{
+	public:
+		~Http2Client()
+		{
+			if (_ssl != nullptr)
+			{
+				SSL_free(_ssl);
+			}
+			if (_context != nullptr)
+			{
+				SSL_CTX_free(_context);
+			}
+			if (_fd >= 0)
+			{
+				::close(_fd);
+			}
+		}
+
+		bool Connect(uint16_t port)
+		{
+			_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+			sockaddr_in address{};
+			address.sin_family		= AF_INET;
+			address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			address.sin_port		= htons(port);
+
+			timeval timeout{.tv_sec = 3, .tv_usec = 0};
+			::setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+			::setsockopt(_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+			if (::connect(_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0)
+			{
+				return false;
+			}
+
+			_context = SSL_CTX_new(TLS_client_method());
+			SSL_CTX_set_alpn_protos(_context, reinterpret_cast<const unsigned char *>("\x02h2"), 3);
+			_ssl = SSL_new(_context);
+			SSL_set_tlsext_host_name(_ssl, "localhost");
+			SSL_set_fd(_ssl, _fd);
+			if (SSL_connect(_ssl) != 1)
+			{
+				return false;
+			}
+
+			const unsigned char *protocol = nullptr;
+			unsigned int length			  = 0;
+			SSL_get0_alpn_selected(_ssl, &protocol, &length);
+			if ((length != 2) || (std::string(reinterpret_cast<const char *>(protocol), length) != "h2"))
+			{
+				return false;
+			}
+
+			return Send("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + MakeFrame(TYPE_SETTINGS, 0, 0, ""));
+		}
+
+		bool Send(const std::string &data)
+		{
+			for (size_t sent = 0; sent < data.size();)
+			{
+				const auto result = SSL_write(_ssl, data.data() + sent, static_cast<int>(data.size() - sent));
+				if (result <= 0)
+				{
+					return false;
+				}
+				sent += result;
+			}
+			return true;
+		}
+
+		// Reads frames until the connection is closed, the read times out, or `stop` accepts a received frame
+		Reply Receive(const std::function<bool(const Reply &)> &stop)
+		{
+			Reply reply;
+			while (true)
+			{
+				std::string header(9, '\0');
+				if (ReadExact(header) == false)
+				{
+					reply.closed = _eof;
+					return reply;
+				}
+
+				const size_t length = (static_cast<uint8_t>(header[0]) << 16) | (static_cast<uint8_t>(header[1]) << 8) | static_cast<uint8_t>(header[2]);
+				std::string payload(length, '\0');
+				if (ReadExact(payload) == false)
+				{
+					reply.closed = _eof;
+					return reply;
+				}
+
+				reply.frames.push_back({static_cast<uint8_t>(header[3]), {static_cast<uint8_t>(header[4]), payload}});
+				if ((static_cast<uint8_t>(header[3]) == TYPE_HEADERS) && (reply.status == 0))
+				{
+					reply.status = DecodeStatus(payload);
+				}
+				if (stop(reply))
+				{
+					return reply;
+				}
+			}
+		}
+
+	private:
+		// The server's HPACK encoder keeps a dynamic table per connection, so one decoder serves all responses
+		int DecodeStatus(const std::string &payload)
+		{
+			std::vector<http::hpack::HeaderField> fields;
+			if (_decoder.Decode(std::make_shared<ov::Data>(payload.data(), payload.size()), fields) == false)
+			{
+				return -1;
+			}
+
+			for (const auto &field : fields)
+			{
+				if (field.GetName() == ":status")
+				{
+					return std::atoi(field.GetValue().CStr());
+				}
+			}
+
+			return 0;
+		}
+
+		bool ReadExact(std::string &buffer)
+		{
+			for (size_t received = 0; received < buffer.size();)
+			{
+				const auto result = SSL_read(_ssl, buffer.data() + received, static_cast<int>(buffer.size() - received));
+				if (result <= 0)
+				{
+					// A timeout leaves the connection open, anything else (FIN, RST, TLS alert) is a close
+					const auto error = SSL_get_error(_ssl, result);
+					_eof			 = (error != SSL_ERROR_WANT_READ) && (error != SSL_ERROR_WANT_WRITE) && (errno != EAGAIN);
+					return false;
+				}
+				received += result;
+			}
+			return true;
+		}
+
+		int _fd			  = -1;
+		SSL_CTX *_context = nullptr;
+		SSL *_ssl		  = nullptr;
+		bool _eof		  = false;
+		http::hpack::Decoder _decoder;
+	};
+
+	class Http2LimitTest : public ::testing::Test
+	{
+	protected:
+		void SetUp() override
+		{
+			char directory[] = "/tmp/ome_http2_limit_test_XXXXXX";
+			ASSERT_NE(::mkdtemp(directory), nullptr);
+			_directory = directory;
+
+			ASSERT_TRUE(LoadServerConfig(_directory));
+
+			const auto command = "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -keyout " + _directory + "/key.pem -out " + _directory + "/cert.pem 2>/dev/null";
+			ASSERT_EQ(std::system(command.c_str()), 0);
+
+			Json::Value tls_json;
+			tls_json["certPath"] = _directory + "/cert.pem";
+			tls_json["keyPath"]	 = _directory + "/key.pem";
+			cfg::cmn::Tls tls;
+			tls.SetItemName(cfg::ItemName("TLS"));
+			tls.FromJson(tls_json);
+
+			auto certificate = info::Certificate::CreateCertificate("test", {"*"}, tls);
+			ASSERT_NE(certificate, nullptr);
+
+			_port	= FindFreePort();
+			_server = std::make_shared<http::svr::HttpsServer>("Http2LimitTest", "Http2LimitTest");
+			ASSERT_EQ(_server->InsertCertificate(certificate), nullptr);
+			ASSERT_TRUE(_server->Start(ov::SocketAddress::CreateAndGetFirst("127.0.0.1", _port), 1, true));
+
+			auto interceptor = std::make_shared<http::svr::DefaultInterceptor>();
+			auto handler	 = [this](const std::shared_ptr<http::svr::HttpExchange> &exchange) -> http::svr::NextHandler {
+				const auto body = exchange->GetRequest()->GetRequestBody();
+				_handler_body_size.store((body != nullptr) ? body->GetLength() : 0);
+				_handler_calls++;
+				exchange->GetResponse()->SetStatusCode(http::StatusCode::OK);
+				return http::svr::NextHandler::DoNotCall;
+			};
+			interceptor->Register(http::Method::Post, R"(.+)", handler);
+			interceptor->Register(http::Method::Get, R"(.+)", handler);
+			ASSERT_TRUE(_server->AddInterceptor(interceptor));
+		}
+
+		void TearDown() override
+		{
+			// The server logs the local address of a disconnected client, which `Stop()` resets, so the pending
+			// disconnect callbacks of the test clients are given time to finish first.
+			std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+			if (_server != nullptr)
+			{
+				_server->Stop();
+			}
+			std::filesystem::remove_all(_directory);
+		}
+
+		static bool HasStatusAndRst(const Reply &reply)
+		{
+			return reply.Has(TYPE_HEADERS) && reply.Has(TYPE_RST_STREAM);
+		}
+
+		static bool HasStatus(const Reply &reply)
+		{
+			return reply.Has(TYPE_HEADERS);
+		}
+
+		static bool Never(const Reply &)
+		{
+			return false;
+		}
+
+		std::string _directory;
+		uint16_t _port = 0;
+		std::shared_ptr<http::svr::HttpsServer> _server;
+		std::atomic<size_t> _handler_body_size{0};
+		std::atomic<size_t> _handler_calls{0};
+	};
+}  // namespace
+
+TEST_F(Http2LimitTest, AcceptsBodyWithinLimit)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	const auto fields = RequestFields("POST") + LiteralField("content-length", "1024");
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, fields)));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_DATA, FLAG_END_STREAM, 1, std::string(1024, 'A'))));
+
+	const auto reply = client.Receive(HasStatus);
+	EXPECT_EQ(reply.Status(), 200);
+	EXPECT_EQ(_handler_body_size.load(), 1024u);
+}
+
+// The declared `Content-Length` alone is enough to answer `413` and reset the stream, without waiting for the body.
+TEST_F(Http2LimitTest, RejectsDeclaredContentLengthOverLimit)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	const auto fields = RequestFields("POST") + LiteralField("content-length", std::to_string(BODY_LIMIT + 1));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, fields)));
+
+	const auto reply = client.Receive(HasStatusAndRst);
+	EXPECT_EQ(reply.Status(), 413);
+	EXPECT_TRUE(reply.Has(TYPE_RST_STREAM));
+	EXPECT_EQ(_handler_calls.load(), 0u);
+}
+
+// No `Content-Length`: the limit is enforced on the `DATA` frames received so far.
+TEST_F(Http2LimitTest, RejectsDataOverLimitWithoutContentLength)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, RequestFields("POST"))));
+
+	const std::string chunk(MAX_FRAME_PAYLOAD, 'A');
+	for (size_t sent = 0; sent <= BODY_LIMIT; sent += chunk.size())
+	{
+		if (client.Send(MakeFrame(TYPE_DATA, 0, 1, chunk)) == false)
+		{
+			break;
+		}
+	}
+
+	const auto reply = client.Receive(HasStatusAndRst);
+	EXPECT_EQ(reply.Status(), 413);
+	EXPECT_TRUE(reply.Has(TYPE_RST_STREAM));
+	EXPECT_EQ(_handler_calls.load(), 0u);
+}
+
+// After the rejection the same connection keeps serving new streams.
+TEST_F(Http2LimitTest, ConnectionSurvivesRejectedStream)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	const auto too_large = RequestFields("POST") + LiteralField("content-length", std::to_string(BODY_LIMIT + 1));
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, too_large)));
+	EXPECT_EQ(client.Receive(HasStatusAndRst).Status(), 413);
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, RequestFields("GET"))));
+	const auto reply = client.Receive(HasStatus);
+	EXPECT_EQ(reply.Status(), 200);
+	EXPECT_EQ(_handler_calls.load(), 1u);
+}
+
+// A header block built from `HEADERS` plus `CONTINUATION` frames that outgrows the advertised
+// `SETTINGS_MAX_HEADER_LIST_SIZE` closes the connection before the whole block is sent.
+TEST_F(Http2LimitTest, ClosesConnectionOnHeaderBlockOverLimit)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, 0, 1, RequestFields("GET"))));
+
+	// Each fragment is one literal field of almost a full frame
+	const auto fragment = LiteralField("x-a", std::string(MAX_FRAME_PAYLOAD - 100, 'A'));
+	size_t sent			= 0;
+	bool send_failed	= false;
+	for (; sent <= HEADER_LIST_LIMIT * 4; sent += fragment.size())
+	{
+		if (client.Send(MakeFrame(TYPE_CONTINUATION, 0, 1, fragment)) == false)
+		{
+			send_failed = true;
+			break;
+		}
+	}
+
+	const auto reply = client.Receive(Never);
+	EXPECT_TRUE(reply.closed || send_failed);
+	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::EnhanceYourCalm));
+	EXPECT_FALSE(reply.Has(TYPE_HEADERS));
+	EXPECT_EQ(_handler_calls.load(), 0u);
+}
+
+// A small block that expands past the limit through the dynamic table is rejected on the decoded size.
+TEST_F(Http2LimitTest, ClosesConnectionOnDecodedHeaderListOverLimit)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	// A 4000 byte field in the dynamic table (default table size 4096) referenced by one byte each
+	const std::string big_value(4000, 'B');
+	auto first = RequestFields("GET") + IndexedLiteralField("x-big", big_value);
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, first)));
+	EXPECT_EQ(client.Receive(HasStatus).Status(), 200);
+
+	const size_t references = HEADER_LIST_LIMIT / 4000 + 8;
+	auto second				= RequestFields("GET") + std::string(references, '\xBE');  // index 62
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, second)));
+
+	const auto reply = client.Receive(Never);
+	EXPECT_TRUE(reply.closed);
+	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::CompressionError));
+	EXPECT_EQ(_handler_calls.load(), 1u);
+}
+
+TEST_F(Http2LimitTest, ClosesConnectionOnFrameLargerThanMaxFrameSize)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	// Only the header of a frame that declares one byte more than the default `SETTINGS_MAX_FRAME_SIZE` is needed
+	const auto frame = MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, std::string(MAX_FRAME_PAYLOAD + 1, 'A'));
+	client.Send(frame.substr(0, 9));
+
+	const auto reply = client.Receive(Never);
+	EXPECT_TRUE(reply.closed);
+	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::FrameSizeError));
+}
+
+// Streams that are never finished stay open, so the 101st one is over the advertised `SETTINGS_MAX_CONCURRENT_STREAMS`.
+TEST_F(Http2LimitTest, ClosesConnectionOnTooManyConcurrentStreams)
+{
+	Http2Client client;
+	ASSERT_TRUE(client.Connect(_port));
+
+	const auto fields = RequestFields("POST") + LiteralField("content-length", "10");
+	for (uint32_t i = 0; i <= http::svr::h2::HttpStream::MAX_CONCURRENT_STREAMS; i++)
+	{
+		ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1 + i * 2, fields)));
+	}
+
+	const auto reply = client.Receive(Never);
+	EXPECT_TRUE(reply.closed);
+	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::EnhanceYourCalm));
+}

@@ -25,6 +25,12 @@ namespace http
 			class HttpStream : public HttpExchange
 			{
 			public:
+				// The number of open streams per connection, advertised in `SETTINGS` and enforced on the server side
+				static constexpr uint32_t MAX_CONCURRENT_STREAMS = 100;
+
+				// The largest header list, in bytes, advertised in `SETTINGS` and enforced on the encoded header block and the decoded list
+				static constexpr size_t MAX_HEADER_LIST_SIZE = 262144;
+
 				friend class HttpConnection;
 
 				HttpStream(const std::shared_ptr<HttpConnection> &connection, uint32_t stream_id);
@@ -37,6 +43,8 @@ namespace http
 				// Get Stream ID
 				uint32_t GetStreamId() const;
 				bool OnFrameReceived(const std::shared_ptr<Http2Frame> &frame);
+				// Sends `GOAWAY` on the connection control stream
+				bool SendGoAway(Http2Frame::ErrorCode error_code, uint32_t last_stream_id);
 
 			private:
 				// Send Settings frame and Window_Update frame
@@ -45,6 +53,10 @@ namespace http
 
 				bool OnEndHeaders();
 				bool OnEndStream();
+				// Appends a `HEADERS`/`CONTINUATION` fragment, closing the connection if the header block exceeds the limit
+				bool AppendHeaderBlock(const std::shared_ptr<const ov::Data> &fragment);
+				// Answers `413` and discards the rest of the request
+				bool RejectBody(bool end_stream);
 				
 				// Data frame received
 				bool OnDataFrameReceived(const std::shared_ptr<const Http2DataFrame> &frame);
@@ -67,6 +79,8 @@ namespace http
 				// Continuation frame received
 				bool OnContinuationFrameReceived(const std::shared_ptr<const Http2ContinuationFrame> &frame);
 				uint32_t _stream_id = 0;
+				size_t _received_data_size = 0;
+				bool _is_body_rejected = false;
 
 				std::shared_ptr<const Http2HeadersFrame> _headers_frame;
 				std::shared_ptr<ov::Data> _header_block = nullptr;

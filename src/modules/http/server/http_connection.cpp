@@ -489,7 +489,8 @@ namespace http
 			consumed_bytes = _http2_frame->AppendData(data);
 			if (consumed_bytes < 0)
 			{
-				Close(PhysicalPortDisconnectReason::Error);
+				// The only parse failure of a frame header is a payload larger than the advertised frame size
+				CloseWithGoAway(Http2Frame::ErrorCode::FrameSizeError);
 				return -1;
 			}
 
@@ -507,6 +508,15 @@ namespace http
 				}
 				else
 				{
+					// The control stream (id 0) does not count
+					if (_http_stream_map.size() > h2::HttpStream::MAX_CONCURRENT_STREAMS)
+					{
+						logtw("%s : Too many concurrent streams (limit: %u)", ToString().CStr(), h2::HttpStream::MAX_CONCURRENT_STREAMS);
+						lock.unlock();
+						CloseWithGoAway(Http2Frame::ErrorCode::EnhanceYourCalm);
+						return -1;
+					}
+
 					stream = std::make_shared<h2::HttpStream>(GetSharedPtr(), _http2_frame->GetStreamId());
 					_http_stream_map.emplace(_http2_frame->GetStreamId(), stream);
 					logtt("%s : Streams [%zu]", ToString().CStr(), _http_stream_map.size());
@@ -516,9 +526,45 @@ namespace http
 				stream->OnFrameReceived(_http2_frame);
 
 				_http2_frame.reset();
+
+				if (_closed)
+				{
+					return -1;
+				}
 			}
 
 			return consumed_bytes;
+		}
+
+		void HttpConnection::CloseWithGoAway(Http2Frame::ErrorCode error_code, uint32_t rejected_stream_id)
+		{
+			std::shared_ptr<h2::HttpStream> control_stream;
+			uint32_t last_stream_id = 0;
+
+			{
+				std::lock_guard<std::mutex> lock(_http_stream_map_guard);
+
+				for (const auto &[stream_id, stream] : _http_stream_map)
+				{
+					if ((stream_id != rejected_stream_id) && (stream_id > last_stream_id))
+					{
+						last_stream_id = stream_id;
+					}
+				}
+
+				auto control_it = _http_stream_map.find(0);
+				if (control_it != _http_stream_map.end())
+				{
+					control_stream = control_it->second;
+				}
+			}
+
+			if (control_stream != nullptr)
+			{
+				control_stream->SendGoAway(error_code, last_stream_id);
+			}
+
+			Close(PhysicalPortDisconnectReason::Error);
 		}
 
 		void HttpConnection::InitializeHttp2Connection()

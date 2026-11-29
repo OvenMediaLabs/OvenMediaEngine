@@ -37,6 +37,8 @@ namespace http
 			
 			void OnDataReceived(const std::shared_ptr<const ov::Data> &data);
 			void Close(PhysicalPortDisconnectReason reason);
+			// Sends `GOAWAY`, then closes the connection. `rejected_stream_id` is not reported as processed.
+			void CloseWithGoAway(prot::h2::Http2Frame::ErrorCode error_code, uint32_t rejected_stream_id = 0);
 
 			void OnExchangeCompleted(const std::shared_ptr<HttpExchange> &exchange);
 

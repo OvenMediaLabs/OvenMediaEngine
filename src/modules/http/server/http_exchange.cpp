@@ -265,6 +265,27 @@ namespace http
 			}
 		}
 
+		bool HttpExchange::IsRequestBodyTooLarge(size_t size) const
+		{
+			if (_interceptor == nullptr)
+			{
+				return false;
+			}
+
+			const auto max_size = _interceptor->GetMaxRequestBodySize();
+
+			return (max_size > 0) && (size > max_size);
+		}
+
+		void HttpExchange::RejectRequestBodyTooLarge()
+		{
+			logtw("The request body is too large (limit: %zu bytes): %s", _interceptor->GetMaxRequestBodySize(), GetRequest()->ToString().CStr());
+
+			auto response = GetResponse();
+			response->SetStatusCode(StatusCode::ContentTooLarge);
+			response->Response();
+		}
+
 		void HttpExchange::OnDataReceived(const std::shared_ptr<const ov::Data> &data)
 		{
 			if (_interceptor != nullptr)

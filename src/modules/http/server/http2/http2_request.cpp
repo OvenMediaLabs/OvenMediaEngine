@@ -9,6 +9,7 @@
 #include "http2_request.h"
 
 #include "../http_server_private.h"
+#include "http2_stream.h"
 
 namespace http
 {
@@ -43,7 +44,7 @@ namespace http
 				}
 
 				std::vector<hpack::HeaderField> header_fields;
-				auto result = _hpack_decoder->Decode(data, header_fields);
+				auto result = _hpack_decoder->Decode(data, header_fields, HttpStream::MAX_HEADER_LIST_SIZE);
 				if (result == false)
 				{
 					logte("Failed to decode header data");

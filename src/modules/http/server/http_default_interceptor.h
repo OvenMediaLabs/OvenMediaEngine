@@ -39,6 +39,10 @@ namespace http
 		class DefaultInterceptor : public RequestInterceptor
 		{
 		public:
+			// The largest request body, in bytes, that this interceptor accepts
+			static constexpr size_t DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024;
+
+		public:
 			DefaultInterceptor() = default;
 			DefaultInterceptor(const ov::String &pattern_prefix);
 
@@ -93,6 +97,7 @@ namespace http
 			virtual void OnClosed(const std::shared_ptr<HttpConnection> &stream, PhysicalPortDisconnectReason reason) override;
 			virtual void OnRepeat(const std::shared_ptr<HttpConnection> &connection) override;
 			virtual bool IsCacheable() const override;
+			virtual size_t GetMaxRequestBodySize() const override;
 			
 		protected:
 			struct RequestInfo
