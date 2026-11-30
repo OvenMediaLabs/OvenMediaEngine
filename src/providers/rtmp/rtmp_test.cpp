@@ -5,16 +5,20 @@
 #include "../../modules/rtmp_v2/chunk/rtmp_chunk_parser.h"
 #undef private
 
-#include "../../modules/rtmp/rtmp_private.h"
-#include "../../modules/rtmp/rtmp_chunk_parser_helper.h"
-
 #include <vector>
+
+// `rtmp_private.h` should be included before `rtmp_chunk_parser_helper.h` because it contains `OV_LOG_TAG`.
+#include "../../modules/rtmp/rtmp_private.h"
+// ====
+#include "../../modules/rtmp/rtmp_chunk_parser_helper.h"
 
 namespace
 {
-	constexpr const char *TEST_APP_STREAM_NAME = "dummy/stream";
+	constexpr const char *TEST_APP_STREAM_NAME					= "dummy/stream";
 	constexpr uint32_t SIGNED_EXTENDED_TIMESTAMP_DELTA_SIGN_BIT = 0x80000000U;
-	constexpr int64_t MAX_NEGATIVE_EXTENDED_TIMESTAMP_DELTA_MS = 10 * 1000;
+	constexpr int64_t MAX_NEGATIVE_EXTENDED_TIMESTAMP_DELTA_MS	= 10 * 1000;
+	constexpr size_t PENDING_TEST_CHUNK_SIZE					= 2U;
+	constexpr uint32_t PENDING_TEST_FIRST_CHUNK_STREAM_ID		= 64U;
 
 	std::shared_ptr<const ov::Data> ToData(const std::vector<uint8_t> &bytes)
 	{
@@ -117,6 +121,80 @@ namespace
 			static_cast<uint8_t>((extended_timestamp_delta >> 8) & 0xFF),
 			static_cast<uint8_t>(extended_timestamp_delta & 0xFF),
 		};
+	}
+
+	// Type 0 chunk with a 2-byte basic header (chunk stream ID 64..319) that declares a message longer than
+	// the chunk size but carries only the first chunk of the payload, so the message stays pending.
+	std::vector<uint8_t> MakeUnfinishedType0Chunk(uint32_t chunk_stream_id)
+	{
+		std::vector<uint8_t> chunk = {
+			// Basic header: format type 0, chunk stream ID field 0 (2-byte form), chunk stream ID - 64
+			0x00,
+			static_cast<uint8_t>(chunk_stream_id - 64U),
+			// Message header: timestamp (3 bytes), message length 256 (3 bytes),
+			// type ID (1 byte), stream ID (4 bytes, little-endian)
+			0x00,
+			0x00,
+			0x00,
+			0x00,
+			0x01,
+			0x00,
+			static_cast<uint8_t>(ov::ToUnderlyingType(RtmpMessageTypeID::Amf0Command)),
+			0x01,
+			0x00,
+			0x00,
+			0x00,
+		};
+
+		chunk.insert(chunk.end(), PENDING_TEST_CHUNK_SIZE, 0xAB);
+		return chunk;
+	}
+
+	// Starts one message per chunk stream ID and returns how many were parsed before the first result other than
+	// `Parsed`, which is stored in `rejected_result`.
+	template <typename Parser>
+	size_t CountParsedUntilRejected(Parser &parser, typename Parser::ParseResult *rejected_result)
+	{
+		constexpr size_t MAX_ATTEMPTS = RTMP_MAX_PENDING_MESSAGE_COUNT + 2;
+		static_assert(MAX_ATTEMPTS <= 256, "chunk stream IDs must stay in the 2-byte basic header range (64..319)");
+
+		for (size_t i = 0; i < MAX_ATTEMPTS; i++)
+		{
+			size_t bytes_used = 0;
+			const auto result = parser.Parse(ToData(MakeUnfinishedType0Chunk(PENDING_TEST_FIRST_CHUNK_STREAM_ID + i)), &bytes_used);
+
+			if (result != Parser::ParseResult::Parsed)
+			{
+				*rejected_result = result;
+				return i;
+			}
+		}
+
+		return MAX_ATTEMPTS;
+	}
+
+	// Type 3 chunk that continues the pending message of the given chunk stream ID (64..319).
+	std::vector<uint8_t> MakeContinuationChunk(uint32_t chunk_stream_id)
+	{
+		std::vector<uint8_t> chunk = {0xC0, static_cast<uint8_t>(chunk_stream_id - 64U)};
+
+		chunk.insert(chunk.end(), PENDING_TEST_CHUNK_SIZE, 0xCD);
+		return chunk;
+	}
+
+	// Starts RTMP_MAX_PENDING_MESSAGE_COUNT + 1 messages, which leaves the maximum number of pending messages
+	// plus the current one, then continues the first pending message.
+	template <typename Parser>
+	typename Parser::ParseResult ParseResumeAtLimit(Parser &parser)
+	{
+		size_t bytes_used = 0;
+
+		for (size_t i = 0; i <= RTMP_MAX_PENDING_MESSAGE_COUNT; i++)
+		{
+			EXPECT_EQ(parser.Parse(ToData(MakeUnfinishedType0Chunk(PENDING_TEST_FIRST_CHUNK_STREAM_ID + i)), &bytes_used), Parser::ParseResult::Parsed);
+		}
+
+		return parser.Parse(ToData(MakeContinuationChunk(PENDING_TEST_FIRST_CHUNK_STREAM_ID)), &bytes_used);
 	}
 
 	TEST(RtmpChunkParser, ResolveExtendedPositiveDeltaAsUnsigned)
@@ -799,5 +877,43 @@ namespace
 		EXPECT_EQ(resumed_message->payload->GetDataAs<uint8_t>()[1], 0x22);
 		EXPECT_EQ(resumed_message->payload->GetDataAs<uint8_t>()[2], 0x33);
 		EXPECT_EQ(resumed_message->payload->GetDataAs<uint8_t>()[3], 0x44);
+	}
+
+	TEST(RtmpChunkParser, AcceptsPendingMessagesUpToLimitThenRejects)
+	{
+		RtmpChunkParser parser(PENDING_TEST_CHUNK_SIZE);
+		parser.UpdateNamePath(info::NamePath(TEST_APP_STREAM_NAME));
+
+		auto rejected_result = RtmpChunkParser::ParseResult::Parsed;
+
+		EXPECT_EQ(CountParsedUntilRejected(parser, &rejected_result), RTMP_MAX_PENDING_MESSAGE_COUNT + 1);
+		EXPECT_EQ(rejected_result, RtmpChunkParser::ParseResult::Error);
+	}
+
+	TEST(RtmpChunkParserV2, AcceptsPendingMessagesUpToLimitThenRejects)
+	{
+		modules::rtmp::ChunkParser parser(PENDING_TEST_CHUNK_SIZE);
+		parser.UpdateNamePath(info::NamePath(TEST_APP_STREAM_NAME));
+
+		auto rejected_result = modules::rtmp::ChunkParser::ParseResult::Parsed;
+
+		EXPECT_EQ(CountParsedUntilRejected(parser, &rejected_result), RTMP_MAX_PENDING_MESSAGE_COUNT + 1);
+		EXPECT_EQ(rejected_result, modules::rtmp::ChunkParser::ParseResult::Error);
+	}
+
+	TEST(RtmpChunkParser, ResumesPendingMessageAtLimit)
+	{
+		RtmpChunkParser parser(PENDING_TEST_CHUNK_SIZE);
+		parser.UpdateNamePath(info::NamePath(TEST_APP_STREAM_NAME));
+
+		EXPECT_EQ(ParseResumeAtLimit(parser), RtmpChunkParser::ParseResult::Parsed);
+	}
+
+	TEST(RtmpChunkParserV2, ResumesPendingMessageAtLimit)
+	{
+		modules::rtmp::ChunkParser parser(PENDING_TEST_CHUNK_SIZE);
+		parser.UpdateNamePath(info::NamePath(TEST_APP_STREAM_NAME));
+
+		EXPECT_EQ(ParseResumeAtLimit(parser), modules::rtmp::ChunkParser::ParseResult::Parsed);
 	}
 }  // namespace

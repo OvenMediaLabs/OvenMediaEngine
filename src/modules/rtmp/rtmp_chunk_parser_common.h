@@ -11,6 +11,9 @@
 #include <base/info/info.h>
 #include <base/ovlibrary/queue.h>
 
+// Upper bound of pending (not current) messages held while other chunk streams are interleaved.
+inline constexpr size_t RTMP_MAX_PENDING_MESSAGE_COUNT = 128;
+
 template <typename Theader, typename Tmessage>
 class RtmpChunkParserCommon
 {
