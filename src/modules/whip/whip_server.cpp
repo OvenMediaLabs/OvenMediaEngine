@@ -13,8 +13,9 @@
 #include "whip_interceptor.h"
 #include "whip_private.h"
 
-WhipServer::WhipServer(const cfg::bind::cmm::Webrtc &webrtc_bind_cfg)
-	: _webrtc_bind_cfg(webrtc_bind_cfg)
+WhipServer::WhipServer(const cfg::bind::cmm::Webrtc &webrtc_bind_cfg, const ov::String &direction)
+	: _webrtc_bind_cfg(webrtc_bind_cfg),
+	  _direction(direction)
 {
 }
 
@@ -309,7 +310,7 @@ ov::String WhipServer::GetIceServerLinkValue(const ov::String &URL, const ov::St
 
 std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 {
-	auto interceptor = std::make_shared<WhipInterceptor>();
+	auto interceptor = std::make_shared<WhipInterceptor>(_direction);
 
 	// OPTION
 	interceptor->Register(http::Method::Options, R"([\s\S]*)", [this](const std::shared_ptr<http::svr::HttpExchange> &exchange) -> http::svr::NextHandler {
@@ -317,7 +318,7 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 		auto request = exchange->GetRequest();
 		auto response = exchange->GetResponse();
 
-		logti("WHIP Requested: %s", request->ToString().CStr());
+		logti("%s Requested: %s", _direction.UpperCaseString().CStr(), request->ToString().CStr());
 
 		auto request_url = request->GetParsedUri();
 		if (request_url == nullptr)
@@ -339,6 +340,7 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 
 		response->SetStatusCode(http::StatusCode::OK);
 		response->SetHeader("Access-Control-Allow-Private-Network", "true");
+		response->SetHeader("Accept-Post", "application/sdp");
 
 		return http::svr::NextHandler::DoNotCall;
 	});
@@ -349,7 +351,7 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 		auto request = exchange->GetRequest();
 		auto response = exchange->GetResponse();
 
-		logti("WHIP Requested: %s", request->ToString().CStr());
+		logti("%s Requested: %s", _direction.UpperCaseString().CStr(), request->ToString().CStr());
 
 		auto observer = std::atomic_load(&_observer);
 		if (observer == nullptr)
@@ -382,7 +384,7 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 			return http::svr::NextHandler::DoNotCall;
 		}
 
-		logti("WHIP SDP Offer: %s", data->ToString().CStr());
+		logti("%s SDP Offer: %s", _direction.UpperCaseString().CStr(), data->ToString().CStr());
 
 		auto offer_sdp = std::make_shared<SessionDescription>(SessionDescription::SdpType::Offer);
 		if (offer_sdp->FromString(data->ToString()) == false)
@@ -415,7 +417,7 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 			// Set SDP
 			response->SetHeader("Content-Type", "application/sdp");
 			response->SetHeader("ETag", answer._entity_tag);
-			response->SetHeader("Location", ov::String::FormatString("/%s/%s/%s?direction=whip", requested_url->App().CStr(), requested_url->Stream().CStr(), answer._session_id.CStr()));
+			response->SetHeader("Location", ov::String::FormatString("/%s/%s/%s?direction=%s", requested_url->App().CStr(), requested_url->Stream().CStr(), answer._session_id.CStr(), _direction.CStr()));
 
 			// Add ICE Server Link headers if TcpRelay is configured.
 			// Send when transport is relay/all, or TcpRelayForce=true, matching the iceServers policy.
@@ -448,7 +450,7 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 			}
 		}
 
-		logti("WHIP Response: %s", response->ToString().CStr());
+		logti("%s Response: %s", _direction.UpperCaseString().CStr(), response->ToString().CStr());
 
 		return http::svr::NextHandler::DoNotCall;
 	});
@@ -459,7 +461,7 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 		auto request = exchange->GetRequest();
 		auto response = exchange->GetResponse();
 
-		logti("WHIP Requested: %s", request->ToString().CStr());
+		logti("%s Requested: %s", _direction.UpperCaseString().CStr(), request->ToString().CStr());
 
 		auto observer = std::atomic_load(&_observer);
 		if (observer == nullptr)
@@ -511,7 +513,7 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 		auto request = exchange->GetRequest();
 		auto response = exchange->GetResponse();
 
-		logti("WHIP Requested: %s", request->ToString().CStr());
+		logti("%s Requested: %s", _direction.UpperCaseString().CStr(), request->ToString().CStr());
 
 		auto observer = std::atomic_load(&_observer);
 		if (observer == nullptr)
@@ -580,6 +582,7 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 			return http::svr::NextHandler::DoNotCall;
 		}
 
+		// TODO: trickle candidates are parsed and ignored (both directions answer 204); ICE restart is not handled
 		auto answer = observer->OnTrickleCandidate(request, session_id, if_match, patch_sdp);
 		response->SetStatusCode(answer._status_code);
 		response->SetHeader("Content-Type", "application/trickle-ice-sdpfrag");

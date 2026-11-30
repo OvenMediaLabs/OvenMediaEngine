@@ -13,6 +13,13 @@
 
 class WhipInterceptor : public http::svr::DefaultInterceptor
 {
+public:
+	// `direction` is the `?direction=` value this interceptor takes: `whip` (ingest) or `whep` (playback)
+	WhipInterceptor(const ov::String &direction)
+		: _direction(direction)
+	{
+	}
+
 protected:
 	bool IsInterceptorForRequest(const std::shared_ptr<const http::svr::HttpExchange> &exchange) override
 	{
@@ -24,12 +31,12 @@ protected:
 		}
 
 		if (request->GetMethod() == http::Method::Post ||
-			request->GetMethod() == http::Method::Delete || 
-			request->GetMethod() == http::Method::Patch || 
+			request->GetMethod() == http::Method::Delete ||
+			request->GetMethod() == http::Method::Patch ||
 			request->GetMethod() == http::Method::Options)
 		{
 			auto direction = uri->GetQueryValue("direction");
-			if (direction == "whip")
+			if (direction == _direction)
 			{
 				return true;
 			}
@@ -42,4 +49,7 @@ protected:
 	{
 		return false;
 	}
+
+private:
+	const ov::String _direction;
 };
