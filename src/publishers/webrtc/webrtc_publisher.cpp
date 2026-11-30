@@ -8,6 +8,7 @@
 //==============================================================================
 #include "webrtc_publisher.h"
 
+#include <modules/task_pool/task_pool.h>
 #include <orchestrator/orchestrator.h>
 
 #include <utility>
@@ -78,6 +79,42 @@ bool WebRtcPublisher::StartSignallingServer(const cfg::Server &server_config, co
 	return false;
 }
 
+bool WebRtcPublisher::StartWhepServer(const cfg::Server &server_config, const cfg::bind::cmm::Webrtc &webrtc_bind_config)
+{
+	auto &signalling_config = webrtc_bind_config.GetSignalling();
+
+	bool is_configured;
+	auto worker_count = signalling_config.GetWorkerCount(&is_configured);
+	worker_count	  = is_configured ? worker_count : HTTP_SERVER_USE_DEFAULT_COUNT;
+
+	bool is_port_configured;
+	auto &port_config = signalling_config.GetPort(&is_port_configured);
+	bool is_tls_port_configured;
+	auto &tls_port_config = signalling_config.GetTlsPort(&is_tls_port_configured);
+
+	if ((is_port_configured == false) && (is_tls_port_configured == false))
+	{
+		return true;
+	}
+
+	// WHEP shares the signalling port; requests are told apart by `?direction=whep`
+	auto whep_server = std::make_shared<WhipServer>(webrtc_bind_config, "whep");
+
+	if (whep_server->Start(
+			WhipObserver::GetSharedPtr(),
+			GetPublisherName(), "WhepSig",
+			server_config.GetIPList(),
+			is_port_configured, port_config.GetPort(),
+			is_tls_port_configured, tls_port_config.GetPort(),
+			worker_count))
+	{
+		_whep_server = std::move(whep_server);
+		return true;
+	}
+
+	return false;
+}
+
 bool WebRtcPublisher::StartICEPorts(const cfg::Server &server_config, const cfg::bind::cmm::Webrtc &webrtc_bind_config)
 {
 	auto ice_port = IcePortManager::GetInstance()->CreateTurnServers(
@@ -110,6 +147,7 @@ bool WebRtcPublisher::Start()
 	_tcp_relay_force = webrtc_bind_config.GetIceCandidates().IsTcpRelayForce();
 
 	if (StartSignallingServer(server_config, webrtc_bind_config) &&
+		StartWhepServer(server_config, webrtc_bind_config) &&
 		StartICEPorts(server_config, webrtc_bind_config))
 	{
 		return Publisher::Start();
@@ -120,6 +158,11 @@ bool WebRtcPublisher::Start()
 	if (_signalling_server != nullptr)
 	{
 		_signalling_server->Stop();
+	}
+
+	if (_whep_server != nullptr)
+	{
+		_whep_server->Stop();
 	}
 
 	IcePortManager::GetInstance()->Release(IcePortObserver::GetSharedPtr());
@@ -137,7 +180,17 @@ bool WebRtcPublisher::Stop()
 		_signalling_server->Stop();
 	}
 
-	return Publisher::Stop();
+	if (_whep_server != nullptr)
+	{
+		_whep_server->Stop();
+	}
+
+	auto result = Publisher::Stop();
+
+	std::lock_guard<std::mutex> lock(_whep_sessions_lock);
+	_whep_sessions.clear();
+
+	return result;
 }
 
 bool WebRtcPublisher::DisconnectSessionInternal(const std::shared_ptr<RtcSession> &session)
@@ -153,33 +206,58 @@ bool WebRtcPublisher::DisconnectSessionInternal(const std::shared_ptr<RtcSession
 	return true;
 }
 
+void WebRtcPublisher::OnSessionConnected(const std::shared_ptr<RtcStream> &stream, const std::shared_ptr<RtcSession> &session)
+{
+	MonitorInstance->OnSessionConnected(*stream, PublisherType::Webrtc);
+}
+
 bool WebRtcPublisher::OnCreateHost(const info::Host &host_info)
 {
-	if (_signalling_server != nullptr && host_info.GetCertificate() != nullptr)
+	if (host_info.GetCertificate() == nullptr)
 	{
-		return _signalling_server->InsertCertificate(host_info.GetCertificate());
+		return true;
 	}
 
-	return true;
+	bool result = true;
+
+	if (_signalling_server != nullptr)
+	{
+		result = _signalling_server->InsertCertificate(host_info.GetCertificate());
+	}
+
+	if (_whep_server != nullptr)
+	{
+		result = _whep_server->InsertCertificate(host_info.GetCertificate()) && result;
+	}
+
+	return result;
 }
 
 bool WebRtcPublisher::OnDeleteHost(const info::Host &host_info)
 {
-	if (_signalling_server != nullptr && host_info.GetCertificate() != nullptr)
+	if (host_info.GetCertificate() == nullptr)
 	{
-		return _signalling_server->RemoveCertificate(host_info.GetCertificate());
+		return true;
 	}
-	return true;
+
+	bool result = true;
+
+	if (_signalling_server != nullptr)
+	{
+		result = _signalling_server->RemoveCertificate(host_info.GetCertificate());
+	}
+
+	if (_whep_server != nullptr)
+	{
+		result = _whep_server->RemoveCertificate(host_info.GetCertificate()) && result;
+	}
+
+	return result;
 }
 
 bool WebRtcPublisher::OnUpdateCertificate(const info::Host &host_info)
 {
-	if (_signalling_server != nullptr && host_info.GetCertificate() != nullptr)
-	{
-		return _signalling_server->InsertCertificate(host_info.GetCertificate());
-	}
-
-	return true;
+	return OnCreateHost(host_info);
 }
 
 std::shared_ptr<pub::Application> WebRtcPublisher::OnCreatePublisherApplication(const info::Application &application_info)
@@ -189,7 +267,29 @@ std::shared_ptr<pub::Application> WebRtcPublisher::OnCreatePublisherApplication(
 		return nullptr;
 	}
 
-	return RtcApplication::Create(pub::Publisher::GetSharedPtrAs<pub::Publisher>(), application_info, _ice_port, _signalling_server);
+	if (_whep_server != nullptr)
+	{
+		bool is_parsed;
+		auto cross_domains = application_info.GetConfig().GetPublishers().GetWebrtcPublisher().GetCrossDomains(&is_parsed);
+		if (is_parsed == false)
+		{
+			// Players are usually on another origin, so WHEP is open to all unless configured
+			cross_domains.AllowAll();
+		}
+		_whep_server->SetCors(application_info.GetVHostAppName(), cross_domains);
+	}
+
+	// The application only holds a weak reference, since the publisher outlives it
+	std::weak_ptr<WebRtcPublisher> weak_publisher = Publisher::GetSharedPtrAs<WebRtcPublisher>();
+	auto whep_session_closer					  = [weak_publisher](const std::shared_ptr<RtcSession> &session) {
+		auto publisher = weak_publisher.lock();
+		if (publisher != nullptr)
+		{
+			publisher->DisconnectWhepSession(session, true);
+		}
+	};
+
+	return RtcApplication::Create(pub::Publisher::GetSharedPtrAs<pub::Publisher>(), application_info, _ice_port, _signalling_server, whep_session_closer);
 }
 
 bool WebRtcPublisher::OnDeletePublisherApplication(const std::shared_ptr<pub::Application> &application)
@@ -201,27 +301,19 @@ bool WebRtcPublisher::OnDeletePublisherApplication(const std::shared_ptr<pub::Ap
  * Signalling Implementation
  */
 
-// Called when receives request offer sdp from client
-std::shared_ptr<const SessionDescription> WebRtcPublisher::OnRequestOffer(const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session,
-																		  const info::VHostAppName &vhost_app_name, const ov::String &host_name, const ov::String &stream_name,
-																		  std::vector<RtcIceCandidate> *ice_candidates, bool &tcp_relay)
+WebRtcPublisher::PlaybackRequest WebRtcPublisher::AuthorizePlayback(const std::shared_ptr<const http::svr::HttpRequest> &request,
+																	const info::VHostAppName &vhost_app_name, const ov::String &host_name, const ov::String &stream_name)
 {
-	info::VHostAppName final_vhost_app_name		= vhost_app_name;
-	ov::String final_host_name					= host_name;
-	ov::String final_stream_name				= stream_name;
+	PlaybackRequest playback;
 
-	[[maybe_unused]] RequestStreamResult result = RequestStreamResult::init;
-	auto request								= ws_session->GetRequest();
-	auto remote_address							= request->GetRemote()->GetRemoteAddress();
-	auto uri									= request->GetUri();
-	auto final_url								= ov::Url::Parse(uri);
+	auto final_url = ov::Url::Parse(request->GetUri());
 	if (final_url == nullptr)
 	{
-		logte("Could not parse the url: %s", uri.CStr());
-		return nullptr;
+		logte("Could not parse the url: %s", request->GetUri().CStr());
+		playback.status_code = http::StatusCode::BadRequest;
+		playback.reason		 = "Invalid URI";
+		return playback;
 	}
-
-	ov::String final_file_name = final_url->File();
 
 	// PORT can be omitted if port is default port, but SignedPolicy requires this information.
 	if (final_url->Port() == 0)
@@ -229,44 +321,44 @@ std::shared_ptr<const SessionDescription> WebRtcPublisher::OnRequestOffer(const 
 		final_url->SetPort(request->GetRemote()->GetLocalAddress()->Port());
 	}
 
-	auto requested_url						   = final_url;
-	auto request_info						   = std::make_shared<ac::RequestInfo>(final_url, nullptr, request->GetRemote(), request);
+	playback.requested_url					   = final_url;
+	playback.vhost_app_name					   = vhost_app_name;
+	playback.host_name						   = host_name;
+	playback.stream_name					   = stream_name;
+	playback.file_name						   = final_url->File();
 
-	uint64_t session_life_time				   = 0;
+	auto request_info						   = std::make_shared<ac::RequestInfo>(final_url, nullptr, request->GetRemote(), request);
 	auto [signed_policy_result, signed_policy] = Publisher::VerifyBySignedPolicy(request_info);
 	if (signed_policy_result == AccessController::VerificationResult::Pass)
 	{
-		session_life_time = signed_policy->GetStreamExpireEpochMSec();
+		playback.session_life_time = signed_policy->GetStreamExpireEpochMSec();
 	}
 	else if (signed_policy_result == AccessController::VerificationResult::Error)
 	{
-		return nullptr;
+		playback.status_code = http::StatusCode::Unauthorized;
+		playback.reason		 = "SignedPolicy error";
+		return playback;
 	}
 	else if (signed_policy_result == AccessController::VerificationResult::Fail)
 	{
 		logtw("%s", signed_policy->GetErrMessage().CStr());
-		return nullptr;
-	}
-	else if (signed_policy_result == AccessController::VerificationResult::Off)
-	{
+		playback.status_code = http::StatusCode::Unauthorized;
+		playback.reason		 = signed_policy->GetErrMessage();
+		return playback;
 	}
 
 	// Admission Webhooks
 	auto [webhooks_result, admission_webhooks] = VerifyByAdmissionWebhooks(request_info);
-	if (webhooks_result == AccessController::VerificationResult::Off)
-	{
-		// Success
-	}
-	else if (webhooks_result == AccessController::VerificationResult::Pass)
+	if (webhooks_result == AccessController::VerificationResult::Pass)
 	{
 		// Lifetime
 		if (admission_webhooks->GetLifetime() != 0)
 		{
 			// Choice smaller value
 			auto stream_expired_msec_from_webhooks = ov::Clock::NowMSec() + admission_webhooks->GetLifetime();
-			if (session_life_time == 0 || stream_expired_msec_from_webhooks < session_life_time)
+			if (playback.session_life_time == 0 || stream_expired_msec_from_webhooks < playback.session_life_time)
 			{
-				session_life_time = stream_expired_msec_from_webhooks;
+				playback.session_life_time = stream_expired_msec_from_webhooks;
 			}
 		}
 
@@ -279,62 +371,68 @@ std::shared_ptr<const SessionDescription> WebRtcPublisher::OnRequestOffer(const 
 				final_url->SetPort(request->GetRemote()->GetLocalAddress()->Port());
 			}
 
-			final_vhost_app_name = ocst::Orchestrator::GetInstance()->ResolveApplicationNameFromDomain(final_url->Host(), final_url->App());
-			final_host_name		 = final_url->Host();
-			final_stream_name	 = final_url->Stream();
-			final_file_name		 = final_url->File();
+			playback.vhost_app_name = ocst::Orchestrator::GetInstance()->ResolveApplicationNameFromDomain(final_url->Host(), final_url->App());
+			playback.host_name		= final_url->Host();
+			playback.stream_name	= final_url->Stream();
+			playback.file_name		= final_url->File();
 		}
 	}
 	else if (webhooks_result == AccessController::VerificationResult::Error)
 	{
 		logtw("AdmissionWebhooks error : %s", final_url->ToUrlString().CStr());
-		return nullptr;
+		playback.status_code = http::StatusCode::Unauthorized;
+		playback.reason		 = "AdmissionWebhooks error";
+		return playback;
 	}
 	else if (webhooks_result == AccessController::VerificationResult::Fail)
 	{
 		logtw("AdmissionWebhooks error : %s", admission_webhooks->GetErrReason().CStr());
-		return nullptr;
+		playback.status_code = http::StatusCode::Unauthorized;
+		playback.reason		 = "AdmissionWebhooks error";
+		return playback;
 	}
 
-	auto stream = std::static_pointer_cast<RtcStream>(GetStream(final_vhost_app_name, final_stream_name));
+	playback.final_url	  = final_url;
+	playback.request_info = std::make_shared<ac::RequestInfo>(playback.requested_url, final_url, request->GetRemote(), request);
+	playback.status_code  = http::StatusCode::OK;
+
+	return playback;
+}
+
+std::shared_ptr<RtcStream> WebRtcPublisher::GetPlayableStream(const PlaybackRequest &playback)
+{
+	auto stream = std::static_pointer_cast<RtcStream>(GetStream(playback.vhost_app_name, playback.stream_name));
 	if (stream == nullptr)
 	{
-		stream = std::dynamic_pointer_cast<RtcStream>(PullStream(final_url, final_vhost_app_name, final_host_name, final_stream_name));
-		if (stream == nullptr)
-		{
-			result = RequestStreamResult::origin_failed;
-		}
-		else
+		stream = std::dynamic_pointer_cast<RtcStream>(PullStream(playback.final_url, playback.vhost_app_name, playback.host_name, playback.stream_name));
+		if (stream != nullptr)
 		{
 			logti("URL %s is requested", stream->GetMediaSource().CStr());
 		}
 	}
-	else
-	{
-		result = RequestStreamResult::local_success;
-	}
 
 	if (stream == nullptr)
 	{
-		logte("Cannot find stream (%s/%s)", final_vhost_app_name.CStr(), final_stream_name.CStr());
+		logte("Cannot find stream (%s/%s)", playback.vhost_app_name.CStr(), playback.stream_name.CStr());
 		return nullptr;
 	}
 
 	// TODO(Getroot): Improve this so that the player's first request is played immediately. This policy was temporarily changed due to a performance issue at the edge.
 	if (stream->WaitUntilStart(0) == false)
 	{
-		logtw("(%s/%s) stream has created but not started.", final_vhost_app_name.CStr(), final_stream_name.CStr());
+		logtw("(%s/%s) stream has created but not started.", playback.vhost_app_name.CStr(), playback.stream_name.CStr());
 		return nullptr;
 	}
 
-	auto file_sdp = stream->GetSessionDescription(final_file_name);
-	if (file_sdp == nullptr)
-	{
-		logte("Cannot find file (%s/%s/%s)", final_vhost_app_name.CStr(), final_stream_name.CStr(), final_file_name.CStr());
-		return nullptr;
-	}
+	return stream;
+}
 
-	auto transport = final_url->GetQueryValue("transport").UpperCaseString();
+std::vector<RtcIceCandidate> WebRtcPublisher::GetIceCandidates(const std::shared_ptr<const ov::Url> &url, bool *tcp_relay)
+{
+	bool relay_offered = false;
+	std::vector<RtcIceCandidate> ice_candidates;
+
+	auto transport = url->GetQueryValue("transport").UpperCaseString();
 	// ?transport policy (falls back to <DefaultTransport> config when not specified):
 	//   udp      → UDP candidates only
 	//   tcp      → TCP direct-ICE candidates only (RFC 6544)
@@ -361,30 +459,64 @@ std::shared_ptr<const SessionDescription> WebRtcPublisher::OnRequestOffer(const 
 	{
 		if (!udp_groups.empty())
 			for (const auto &c : udp_groups[index % udp_groups.size()])
-				ice_candidates->push_back(c);
+				ice_candidates.push_back(c);
 	}
 	else if (transport == "TCP")
 	{
 		if (!tcp_groups.empty())
 			for (const auto &c : tcp_groups[index % tcp_groups.size()])
-				ice_candidates->push_back(c);
+				ice_candidates.push_back(c);
 	}
 	else if (transport == "RELAY")
 	{
-		tcp_relay = true;
-		ice_candidates->push_back(RtcIceCandidate("UDP", RELAY_MODE_DUMMY_IP4_CANDIDATE, RELAY_MODE_DUMMY_PORT, 0, ""));
+		relay_offered = true;
+		ice_candidates.push_back(RtcIceCandidate("UDP", RELAY_MODE_DUMMY_IP4_CANDIDATE, RELAY_MODE_DUMMY_PORT, 0, ""));
 	}
 	else
 	{
 		// ALL: UDP + TCP + relay fallback; UDPTCP or unknown: UDP + TCP, no relay
-		if (transport == "ALL") tcp_relay = true;
+		if (transport == "ALL") relay_offered = true;
 		if (!udp_groups.empty())
 			for (const auto &c : udp_groups[index % udp_groups.size()])
-				ice_candidates->push_back(c);
+				ice_candidates.push_back(c);
 		if (!tcp_groups.empty())
 			for (const auto &c : tcp_groups[index % tcp_groups.size()])
-				ice_candidates->push_back(c);
+				ice_candidates.push_back(c);
 	}
+
+	if (tcp_relay != nullptr)
+	{
+		*tcp_relay = relay_offered;
+	}
+
+	return ice_candidates;
+}
+
+// Called when receives request offer sdp from client
+std::shared_ptr<const SessionDescription> WebRtcPublisher::OnRequestOffer(const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session,
+																		  const info::VHostAppName &vhost_app_name, const ov::String &host_name, const ov::String &stream_name,
+																		  std::vector<RtcIceCandidate> *ice_candidates, bool &tcp_relay)
+{
+	auto playback = AuthorizePlayback(ws_session->GetRequest(), vhost_app_name, host_name, stream_name);
+	if (playback.status_code != http::StatusCode::OK)
+	{
+		return nullptr;
+	}
+
+	auto stream = GetPlayableStream(playback);
+	if (stream == nullptr)
+	{
+		return nullptr;
+	}
+
+	auto file_sdp = stream->GetSessionDescription(playback.file_name);
+	if (file_sdp == nullptr)
+	{
+		logte("Cannot find file (%s/%s/%s)", playback.vhost_app_name.CStr(), playback.stream_name.CStr(), playback.file_name.CStr());
+		return nullptr;
+	}
+
+	*ice_candidates			 = GetIceCandidates(playback.final_url, &tcp_relay);
 
 	// Copy SDP
 	auto session_description = std::make_shared<SessionDescription>(*file_sdp);
@@ -395,9 +527,9 @@ std::shared_ptr<const SessionDescription> WebRtcPublisher::OnRequestOffer(const 
 
 	// Passed AccessControl
 	ws_session->AddUserData("authorized", true);
-	ws_session->AddUserData("final_url", final_url->ToUrlString(true));
-	ws_session->AddUserData("requested_url", requested_url->ToUrlString(true));
-	ws_session->AddUserData("stream_expired", session_life_time);
+	ws_session->AddUserData("final_url", playback.final_url->ToUrlString(true));
+	ws_session->AddUserData("requested_url", playback.requested_url->ToUrlString(true));
+	ws_session->AddUserData("stream_expired", playback.session_life_time);
 
 	return session_description;
 }
@@ -493,7 +625,7 @@ bool WebRtcPublisher::OnAddRemoteDescription(const std::shared_ptr<http::svr::ws
 			return false;
 		}
 
-		MonitorInstance->OnSessionConnected(*stream, PublisherType::Webrtc);
+		OnSessionConnected(stream, session);
 
 		auto ice_timeout = application->GetConfig().GetPublishers().GetWebrtcPublisher().GetTimeout();
 		_ice_port->AddSession(IcePortObserver::GetSharedPtr(), ice_session_id, IceSession::Role::CONTROLLING, offer_sdp, answer_sdp, ice_timeout, session_life_time, session);
@@ -644,6 +776,194 @@ void WebRtcPublisher::OnNegotiationFinished(const std::shared_ptr<http::svr::ws:
 }
 
 /*
+ * WHEP Implementation
+ */
+
+WhipObserver::Answer WebRtcPublisher::OnSdpOffer(const std::shared_ptr<const http::svr::HttpRequest> &request,
+												 const std::shared_ptr<const SessionDescription> &offer_sdp)
+{
+	auto url = request->GetParsedUri();
+	if ((url == nullptr) || url->Host().IsEmpty() || url->App().IsEmpty() || url->Stream().IsEmpty())
+	{
+		return {http::StatusCode::BadRequest, "Invalid URI"};
+	}
+
+	auto vhost_app_name = ocst::Orchestrator::GetInstance()->ResolveApplicationNameFromDomain(url->Host(), url->App());
+
+	auto playback		= AuthorizePlayback(request, vhost_app_name, url->Host(), url->Stream());
+	if (playback.status_code != http::StatusCode::OK)
+	{
+		return {playback.status_code, playback.reason};
+	}
+
+	auto application = GetApplicationByName(playback.vhost_app_name);
+	auto stream		 = GetPlayableStream(playback);
+	if ((application == nullptr) || (stream == nullptr))
+	{
+		return {http::StatusCode::NotFound, "Could not find the stream"};
+	}
+
+	auto file_sdp = stream->GetSessionDescription(playback.file_name);
+	if (file_sdp == nullptr)
+	{
+		logte("Cannot find file (%s/%s/%s)", playback.vhost_app_name.CStr(), playback.stream_name.CStr(), playback.file_name.CStr());
+		return {http::StatusCode::NotFound, "Could not find the playlist"};
+	}
+
+	// `WhipServer` adds the TURN `Link` headers by the same `?transport=` policy
+	auto rtc_ice_candidates = GetIceCandidates(playback.final_url);
+	std::vector<IceCandidate> ice_candidates(rtc_ice_candidates.begin(), rtc_ice_candidates.end());
+
+	auto negotiation = stream->NegotiateWhepAnswer(file_sdp, offer_sdp, _ice_port->GenerateUfrag(), ice_candidates);
+	if (negotiation == nullptr)
+	{
+		return {http::StatusCode::BadRequest, "No media in the offer can be sent"};
+	}
+
+	auto ice_session_id = _ice_port->IssueUniqueSessionId();
+	// The local SDP is this server's answer and the peer SDP is the player's offer
+	auto session		= RtcSession::Create(Publisher::GetSharedPtrAs<WebRtcPublisher>(), application, stream, playback.file_name, negotiation->answer_sdp, offer_sdp, _ice_port, ice_session_id, nullptr, negotiation);
+	if (session == nullptr)
+	{
+		logte("Cannot create session for (%s/%s/%s)", playback.vhost_app_name.CStr(), playback.stream_name.CStr(), playback.file_name.CStr());
+		return {http::StatusCode::InternalServerError, "Could not create the session"};
+	}
+
+	// Knowing the key is what authorizes a DELETE
+	auto session_key = ov::Random::GenerateSecureString(32);
+	session->SetWhepSessionKey(session_key);
+	session->SetRequestedUrl(playback.requested_url);
+	session->SetFinalUrl(playback.final_url);
+
+	// Registered before the stream has it, so a stream deleted meanwhile still finds it
+	{
+		std::lock_guard<std::mutex> lock(_whep_sessions_lock);
+		_whep_sessions[session_key] = {session, playback.request_info};
+	}
+
+	if (stream->AddSession(session) == false)
+	{
+		{
+			std::lock_guard<std::mutex> lock(_whep_sessions_lock);
+			_whep_sessions.erase(session_key);
+		}
+		PostCloseAdmissionWebhooks(playback.request_info);
+		session->Stop();
+		return {http::StatusCode::InternalServerError, "Could not add the session"};
+	}
+
+	OnSessionConnected(stream, session);
+
+	auto ice_timeout = application->GetConfig().GetPublishers().GetWebrtcPublisher().GetTimeout();
+	// The player offered, so it is the controlling agent
+	if (_ice_port->AddSession(IcePortObserver::GetSharedPtr(), ice_session_id, IceSession::Role::CONTROLLED, negotiation->answer_sdp, offer_sdp, ice_timeout, playback.session_life_time, session) == false)
+	{
+		DisconnectWhepSession(session, false);
+		return {http::StatusCode::InternalServerError, "Could not add the ICE session"};
+	}
+
+	WhipObserver::Answer answer(session_key, ov::Random::GenerateSecureString(8), negotiation->answer_sdp, playback.vhost_app_name.GetVHostName(), playback.vhost_app_name.GetAppName(), http::StatusCode::Created);
+
+	return answer;
+}
+
+WhipObserver::Answer WebRtcPublisher::OnTrickleCandidate(const std::shared_ptr<const http::svr::HttpRequest> &request,
+														 const ov::String &session_id,
+														 const ov::String &if_match,
+														 const std::shared_ptr<const SessionDescription> &patch)
+{
+	{
+		std::lock_guard<std::mutex> lock(_whep_sessions_lock);
+		if (_whep_sessions.find(session_id) == _whep_sessions.end())
+		{
+			return {http::StatusCode::NotFound, "Could not find the session"};
+		}
+	}
+
+	// The candidates are not needed: the player's connectivity checks arrive from them,
+	// and this server learns each as a peer-reflexive candidate
+	return {http::StatusCode::NoContent, ""};
+}
+
+WhipObserver::Answer WebRtcPublisher::OnSessionDelete(const std::shared_ptr<const http::svr::HttpRequest> &request,
+													  const ov::String &session_key)
+{
+	std::shared_ptr<RtcSession> session;
+	{
+		std::lock_guard<std::mutex> lock(_whep_sessions_lock);
+		auto it = _whep_sessions.find(session_key);
+		if (it != _whep_sessions.end())
+		{
+			session = it->second.session;
+		}
+	}
+
+	if (session == nullptr)
+	{
+		logtw("Could not find the WHEP session: %s", session_key.CStr());
+		return {http::StatusCode::NotFound, "Could not find the session"};
+	}
+
+	auto final_url = session->GetFinalUrl();
+
+	DisconnectWhepSession(session, true);
+
+	return {http::StatusCode::OK, final_url->Host(), final_url->App()};
+}
+
+bool WebRtcPublisher::DisconnectWhepSession(const std::shared_ptr<RtcSession> &session, bool remove_ice_session)
+{
+	std::shared_ptr<const ac::RequestInfo> request_info;
+	{
+		std::lock_guard<std::mutex> lock(_whep_sessions_lock);
+		auto it = _whep_sessions.find(session->GetWhepSessionKey());
+		if (it == _whep_sessions.end())
+		{
+			return false;
+		}
+
+		request_info = it->second.request_info;
+		_whep_sessions.erase(it);
+	}
+
+	PostCloseAdmissionWebhooks(request_info);
+
+	DisconnectSessionInternal(session);
+
+	if (remove_ice_session)
+	{
+		_ice_port->RemoveSession(session->GetIceSessionId());
+	}
+	else
+	{
+		// Removed by the IcePort's next timer, which notifies `Closed` once more
+		_ice_port->DisconnectSession(session->GetIceSessionId());
+	}
+
+	return true;
+}
+
+void WebRtcPublisher::PostCloseAdmissionWebhooks(const std::shared_ptr<const ac::RequestInfo> &request_info)
+{
+	// The worker may outlive this publisher
+	std::weak_ptr<WebRtcPublisher> weak_publisher = Publisher::GetSharedPtrAs<WebRtcPublisher>();
+
+	auto posted = ov::TaskPool::GetInstance()->Post([weak_publisher, request_info]() {
+		auto publisher = weak_publisher.lock();
+		if (publisher != nullptr)
+		{
+			publisher->SendCloseAdmissionWebhooks(request_info);
+		}
+	}, ov::TaskPool::Priority::Low, ov::TaskPool::kNoLimit);
+
+	// Refused only while the pool stops or has no worker, and the closing must still be sent
+	if (posted == false)
+	{
+		SendCloseAdmissionWebhooks(request_info);
+	}
+}
+
+/*
  * IcePort Implementation
  */
 
@@ -678,6 +998,12 @@ void WebRtcPublisher::OnStateChanged(IcePort &port, uint32_t session_id, IceConn
 		case IceConnectionState::Disconnected:
 		case IceConnectionState::Closed: {
 			logti("IcePort is disconnected. : (%s/%s/%u) reason(%d)", stream->GetApplicationName(), stream->GetName().CStr(), session->GetId(), static_cast<int>(state));
+
+			if (session->IsWhep())
+			{
+				DisconnectWhepSession(session, false);
+				break;
+			}
 
 			_signalling_server->Disconnect(session->GetApplication()->GetVHostAppName(), session->GetStream()->GetName(), session->GetPeerSDP());
 

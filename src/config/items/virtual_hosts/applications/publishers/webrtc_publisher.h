@@ -8,6 +8,7 @@
 //==============================================================================
 #pragma once
 
+#include "../../../common/cross_domain_support.h"
 #include "publisher.h"
 
 namespace cfg
@@ -36,7 +37,7 @@ namespace cfg
 					}
 				};
 
-				struct WebrtcPublisher : public Publisher
+				struct WebrtcPublisher : public Publisher, public cmn::CrossDomainSupport
 				{
 					PublisherType GetType() const override
 					{
@@ -57,6 +58,8 @@ namespace cfg
 						Publisher::MakeList();
 
 						Register<Optional>("Timeout", &_timeout);
+						// Applies to WHEP requests (WebSocket signalling does not use CORS)
+						Register<Optional>("CrossDomains", &_cross_domains);
 						Register<Optional>("Rtx", &_rtx);
 						Register<Optional>("Ulpfec", &_ulpfec);
 						Register<Optional>("PlayoutDelay", &_playout_delay);

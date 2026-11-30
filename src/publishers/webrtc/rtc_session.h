@@ -19,8 +19,9 @@
 #include "modules/rtp_rtcp/rtp_packetizer_interface.h"
 #include "modules/rtp_rtcp/rtp_rtcp.h"
 #include "modules/sdp/session_description.h"
-#include "rtc_playlist.h"
 #include "rtc_bandwidth_estimator.h"
+#include "rtc_negotiation.h"
+#include "rtc_playlist.h"
 
 /*	Node Connection
  * [  RTP_RTCP ]
@@ -50,7 +51,8 @@ public:
 											  const std::shared_ptr<const SessionDescription> &peer_sdp,
 											  const std::shared_ptr<IcePort> &ice_port,
 											  session_id_t ice_session_id,
-											  const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session);
+											  const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session,
+											  const std::shared_ptr<const RtcNegotiation> &negotiation = nullptr);
 
 	RtcSession(const info::Session &session_info,
 			   const std::shared_ptr<WebRtcPublisher> &publisher,
@@ -61,7 +63,8 @@ public:
 			   const std::shared_ptr<const SessionDescription> &peer_sdp,
 			   const std::shared_ptr<IcePort> &ice_port,
 			   session_id_t ice_session_id,
-			   const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session);
+			   const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session,
+			   const std::shared_ptr<const RtcNegotiation> &negotiation = nullptr);
 	~RtcSession() override;
 
 	bool Start() override;
@@ -106,12 +109,34 @@ public:
 		return _ice_session_id;
 	}
 
+	// Negotiated over HTTP, so it has no WebSocket to notify the player through; the key is set before the session joins its stream
+	bool IsWhep() const
+	{
+		return _whep_session_key.IsEmpty() == false;
+	}
+
+	// The key in the WHEP session URL (`Location`)
+	void SetWhepSessionKey(const ov::String &key)
+	{
+		_whep_session_key = key;
+	}
+	const ov::String &GetWhepSessionKey() const
+	{
+		return _whep_session_key;
+	}
+
 private:
 	bool ProcessReceiverReport(const std::shared_ptr<RtcpInfo> &rtcp_info);
 	bool ProcessNACK(const std::shared_ptr<RtcpInfo> &rtcp_info);
 	bool ProcessTransportCc(const std::shared_ptr<RtcpInfo> &rtcp_info);
 	bool ProcessRemb(const std::shared_ptr<RtcpInfo> &rtcp_info);
 	bool IsSelectedPacket(const std::shared_ptr<const RtpPacket> &rtp_packet);
+	// Reads what the player's answer accepted of the offer this server sent (WebSocket signalling)
+	bool ApplyPeerAnswer(bool &transport_cc_enabled, bool &remb_enabled);
+	// Takes what this server's answer agreed with the player (WHEP)
+	bool ApplyNegotiation(bool &transport_cc_enabled, bool &remb_enabled);
+	// Renumbers a packet about to be sent from the stream's numbering into the WHEP player's
+	void RemapForPeer(const std::shared_ptr<RtpPacket> &packet) const;
 
 	uint8_t GetOriginPayloadTypeFromRedRtpPacket(const std::shared_ptr<const RedRtpPacket> &red_rtp_packet);
 
@@ -128,6 +153,9 @@ private:
 	std::shared_ptr<const SessionDescription> _peer_sdp;
 	std::shared_ptr<IcePort> _ice_port;
 	std::shared_ptr<http::svr::ws::WebSocketSession> _ws_session;  // Signalling
+	// Set for a WHEP session only
+	std::shared_ptr<const RtcNegotiation> _negotiation;
+	ov::String _whep_session_key;
 
 	uint8_t _video_payload_type = 0;
 	uint32_t _video_ssrc = 0;
@@ -195,7 +223,8 @@ private:
 	// video sequence number % MAX_RTP_RECORDS : RtpSentRecord	
 	std::unordered_map<uint16_t, std::shared_ptr<RtpSentLog>> _video_rtp_sent_record_map;
 	std::shared_mutex _rtp_record_map_lock;
-	bool RecordRtpSent(const std::shared_ptr<const RtpPacket> &rtp_packet, uint16_t origin_sequence_number, uint16_t wide_sequence_number);
+	// `origin_payload_type` is the stream's payload type, which the RTX history is kept in
+	bool RecordRtpSent(const std::shared_ptr<const RtpPacket> &rtp_packet, uint16_t origin_sequence_number, uint8_t origin_payload_type, uint16_t wide_sequence_number);
 	std::shared_ptr<RtpSentLog> TraceRtpSentByVideoSeqNo(uint16_t sequence_number);
 	/////////////////////////////// For NACK
 

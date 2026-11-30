@@ -7,6 +7,7 @@ ome_add_static_library(webrtc_publisher
         ice
         http
         rtc_signalling
+        whip
         json_serdes
         monitoring
         orchestrator

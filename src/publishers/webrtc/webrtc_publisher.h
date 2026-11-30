@@ -8,7 +8,11 @@
 //==============================================================================
 #pragma once
 
+#include <modules/whip/whip_server.h>
 #include <orchestrator/orchestrator.h>
+
+#include <mutex>
+#include <unordered_map>
 
 #include "base/common_types.h"
 #include "base/mediarouter/mediarouter_application_interface.h"
@@ -19,7 +23,8 @@
 
 class WebRtcPublisher : public pub::Publisher,
 						public IcePortObserver,
-						public RtcSignallingObserver
+						public RtcSignallingObserver,
+						public WhipObserver
 {
 public:
 	static std::shared_ptr<WebRtcPublisher> Create(const cfg::Server &server_config, const std::shared_ptr<MediaRouterInterface> &router);
@@ -62,8 +67,19 @@ public:
 							   const std::shared_ptr<const SessionDescription> &offer_sdp,
 							   NegotiationResult result) override;
 
+	// WhipObserver Implementation (WHEP)
+	WhipObserver::Answer OnSdpOffer(const std::shared_ptr<const http::svr::HttpRequest> &request,
+									const std::shared_ptr<const SessionDescription> &offer_sdp) override;
+	WhipObserver::Answer OnTrickleCandidate(const std::shared_ptr<const http::svr::HttpRequest> &request,
+											const ov::String &session_id,
+											const ov::String &if_match,
+											const std::shared_ptr<const SessionDescription> &patch) override;
+	WhipObserver::Answer OnSessionDelete(const std::shared_ptr<const http::svr::HttpRequest> &request,
+										 const ov::String &session_key) override;
+
 protected:
 	bool StartSignallingServer(const cfg::Server &server_config, const cfg::bind::cmm::Webrtc &webrtc_bind_config);
+	bool StartWhepServer(const cfg::Server &server_config, const cfg::bind::cmm::Webrtc &webrtc_bind_config);
 	bool StartICEPorts(const cfg::Server &server_config, const cfg::bind::cmm::Webrtc &webrtc_bind_config);
 
 private:
@@ -83,6 +99,46 @@ private:
 	};
 
 	bool DisconnectSessionInternal(const std::shared_ptr<RtcSession> &session);
+	// Monitoring for a session that has just been added to its stream
+	void OnSessionConnected(const std::shared_ptr<RtcStream> &stream, const std::shared_ptr<RtcSession> &session);
+	// Ends a WHEP session; returns false when it has already ended.
+	// `remove_ice_session` removes the ICE session at once; otherwise it is only marked, as within an IcePort callback
+	bool DisconnectWhepSession(const std::shared_ptr<RtcSession> &session, bool remove_ice_session);
+	// The closing is sent off the calling thread, which may be the ICE timer or a stream being deleted
+	void PostCloseAdmissionWebhooks(const std::shared_ptr<const ac::RequestInfo> &request_info);
+
+	// The outcome of access control for a playback request (WebSocket or WHEP)
+	struct PlaybackRequest
+	{
+		// `OK` when the request may play
+		http::StatusCode status_code = http::StatusCode::InternalServerError;
+		ov::String reason;
+
+		std::shared_ptr<ov::Url> requested_url;
+		std::shared_ptr<ov::Url> final_url;
+		info::VHostAppName vhost_app_name = info::VHostAppName::InvalidVHostAppName();
+		ov::String host_name;
+		ov::String stream_name;
+		ov::String file_name;
+		// For the closing of AdmissionWebhooks; names the URL a webhook redirected to
+		std::shared_ptr<const ac::RequestInfo> request_info;
+		uint64_t session_life_time = 0;
+	};
+
+	// SignedPolicy and AdmissionWebhooks; the names are where the request points before a webhook redirects it
+	PlaybackRequest AuthorizePlayback(const std::shared_ptr<const http::svr::HttpRequest> &request,
+									  const info::VHostAppName &vhost_app_name, const ov::String &host_name, const ov::String &stream_name);
+	// The local stream, or the one pulled from the origin, once it has started
+	std::shared_ptr<RtcStream> GetPlayableStream(const PlaybackRequest &playback);
+	// The candidates to give a player by the `?transport=` policy; `tcp_relay`, if given, tells whether TURN relay is offered
+	std::vector<RtcIceCandidate> GetIceCandidates(const std::shared_ptr<const ov::Url> &url, bool *tcp_relay = nullptr);
+
+	struct WhepSession
+	{
+		std::shared_ptr<RtcSession> session;
+		// For the closing of AdmissionWebhooks
+		std::shared_ptr<const ac::RequestInfo> request_info;
+	};
 
 	//--------------------------------------------------------------------
 	// Implementation of Publisher
@@ -110,6 +166,11 @@ private:
 
 	std::shared_ptr<IcePort> _ice_port;
 	std::shared_ptr<RtcSignallingServer> _signalling_server;
+	std::shared_ptr<WhipServer> _whep_server;
+
+	// WHEP session key (in the session URL) -> session
+	std::mutex _whep_sessions_lock;
+	std::unordered_map<ov::String, WhepSession> _whep_sessions;
 
 	// for special purpose log - Deprecated
 	// ov::DelayQueue _timer;

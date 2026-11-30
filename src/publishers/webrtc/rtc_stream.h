@@ -19,6 +19,7 @@
 #include <modules/rtp_rtcp/rtp_rtcp_defines.h>
 #include <modules/sdp/session_description.h>
 
+#include "rtc_negotiation.h"
 #include "rtc_playlist.h"
 #include "rtc_session.h"
 
@@ -48,6 +49,12 @@ public:
 	//--------------------------------------------------------------------
 
 	std::shared_ptr<const SessionDescription> GetSessionDescription(const ov::String &file_name);
+	// Answers a WHEP player's offer to `stream_sdp` (a playlist's offer), in the player's payload types and extension ids.
+	// Returns nullptr when no media can be sent.
+	std::shared_ptr<const RtcNegotiation> NegotiateWhepAnswer(const std::shared_ptr<const SessionDescription> &stream_sdp,
+															  const std::shared_ptr<const SessionDescription> &offer_sdp,
+															  const ov::String &ice_ufrag,
+															  const std::vector<IceCandidate> &ice_candidates);
 	std::shared_ptr<const RtcPlaylist> GetRtcPlaylist(const ov::String &file_name, cmn::MediaCodecId video_codec_id, cmn::MediaCodecId audio_codec_id);
 
 	void SendVideoFrame(const std::shared_ptr<MediaPacket> &media_packet) override;
@@ -74,6 +81,12 @@ private:
 
 	std::shared_ptr<MediaDescription> MakeVideoDescription() const;
 	std::shared_ptr<MediaDescription> MakeAudioDescription() const;
+	// One m-line of a WHEP answer, sending `match` to the player; records what it agreed in `negotiation`
+	std::shared_ptr<MediaDescription> AnswerMediaDescription(const std::shared_ptr<const MediaDescription> &offer_media_desc,
+															 const std::shared_ptr<const MediaDescription> &stream_media_desc,
+															 const RtcNegotiation::CodecMatch &match,
+															 const std::vector<IceCandidate> &ice_candidates,
+															 RtcNegotiation &negotiation) const;
 
 	std::shared_ptr<PayloadAttr> MakePayloadAttr(const std::shared_ptr<const MediaTrack> &track) const;
 	std::shared_ptr<PayloadAttr> MakeRtxPayloadAttr(const std::shared_ptr<const MediaTrack> &track) const;

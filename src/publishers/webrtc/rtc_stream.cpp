@@ -577,6 +577,295 @@ std::shared_ptr<SessionDescription> RtcStream::CreateSessionDescription(const ov
 	return offer_sdp;
 }
 
+namespace
+{
+	// The payload type an RTX payload repairs (`a=fmtp:<pt> apt=<apt>`), or 0
+	uint8_t GetRtxAssociatedPayloadType(const std::shared_ptr<const PayloadAttr> &payload)
+	{
+		auto fmtp	 = payload->GetFmtp();
+		auto apt_pos = fmtp.IndexOf("apt=");
+		if (apt_pos < 0)
+		{
+			return 0;
+		}
+
+		return static_cast<uint8_t>(ov::Converter::ToUInt32(fmtp.Substring(apt_pos + 4).CStr()));
+	}
+
+	std::shared_ptr<const PayloadAttr> FindRtxPayload(const std::shared_ptr<const MediaDescription> &media_desc, uint8_t associated_payload_type)
+	{
+		for (const auto &payload : media_desc->GetPayloadList())
+		{
+			if ((payload->GetCodec() == PayloadAttr::SupportCodec::RTX) && (GetRtxAssociatedPayloadType(payload) == associated_payload_type))
+			{
+				return payload;
+			}
+		}
+
+		return nullptr;
+	}
+
+	bool IsMediaCodec(PayloadAttr::SupportCodec codec)
+	{
+		return (codec != PayloadAttr::SupportCodec::Unknown) &&
+			   (codec != PayloadAttr::SupportCodec::RED) &&
+			   (codec != PayloadAttr::SupportCodec::RTX);
+	}
+
+	// Pairs the player's preferred codec with the codec the stream sends it as.
+	// For H.264 only `packetization-mode=1` is usable, and the profile the stream advertises is preferred.
+	RtcNegotiation::CodecMatch ChooseCodec(const std::shared_ptr<const MediaDescription> &offer_media_desc,
+										   const std::shared_ptr<const MediaDescription> &stream_media_desc)
+	{
+		RtcNegotiation::CodecMatch fallback;
+
+		for (const auto &offer_payload : offer_media_desc->GetPayloadList())
+		{
+			if (IsMediaCodec(offer_payload->GetCodec()) == false)
+			{
+				continue;
+			}
+
+			for (const auto &stream_payload : stream_media_desc->GetPayloadList())
+			{
+				if (stream_payload->GetCodec() != offer_payload->GetCodec())
+				{
+					continue;
+				}
+
+				if (offer_payload->GetCodec() != PayloadAttr::SupportCodec::H264)
+				{
+					return {offer_payload, stream_payload};
+				}
+
+				auto offer_fmtp = offer_payload->GetFmtp().LowerCaseString();
+				if (offer_fmtp.IndexOf("packetization-mode=1") < 0)
+				{
+					continue;
+				}
+
+				if (offer_fmtp.IndexOf("profile-level-id=42e01f") >= 0)
+				{
+					return {offer_payload, stream_payload};
+				}
+
+				if (fallback.offer_payload == nullptr)
+				{
+					fallback = {offer_payload, stream_payload};
+				}
+			}
+		}
+
+		return fallback;
+	}
+
+	// The m-line of `media_type` in `sdp`, or nullptr
+	std::shared_ptr<const MediaDescription> FindMediaDescription(const std::shared_ptr<const SessionDescription> &sdp, MediaDescription::MediaType media_type)
+	{
+		for (const auto &media_desc : sdp->GetMediaList())
+		{
+			if (media_desc->GetMediaType() == media_type)
+			{
+				return media_desc;
+			}
+		}
+
+		return nullptr;
+	}
+
+	std::shared_ptr<MediaDescription> MakeRejectedMediaDescription(const std::shared_ptr<const MediaDescription> &offer_media_desc)
+	{
+		auto media_desc = std::make_shared<MediaDescription>();
+		media_desc->SetMediaType(offer_media_desc->GetMediaTypeStr());
+		media_desc->SetPort(0);
+		media_desc->SetConnection(4, "0.0.0.0");
+		media_desc->SetMid(offer_media_desc->GetMid().value_or(""));
+		media_desc->SetDirection(MediaDescription::Direction::Inactive);
+		media_desc->SetSetup(MediaDescription::SetupType::Passive);
+
+		// An m-line lists at least one format, so the offer's first is echoed
+		auto first_payload = offer_media_desc->GetFirstPayload();
+		if (first_payload != nullptr)
+		{
+			auto payload = std::make_shared<PayloadAttr>();
+			payload->SetRtpmap(first_payload->GetId(), first_payload->GetCodecStr(), first_payload->GetCodecRate(), first_payload->GetCodecParams());
+			media_desc->AddPayload(payload);
+		}
+
+		media_desc->Update();
+
+		return media_desc;
+	}
+}  // namespace
+
+std::shared_ptr<const RtcNegotiation> RtcStream::NegotiateWhepAnswer(const std::shared_ptr<const SessionDescription> &stream_sdp,
+																	 const std::shared_ptr<const SessionDescription> &offer_sdp,
+																	 const ov::String &ice_ufrag,
+																	 const std::vector<IceCandidate> &ice_candidates)
+{
+	auto negotiation = std::make_shared<RtcNegotiation>();
+
+	auto answer_sdp	 = std::make_shared<SessionDescription>(SessionDescription::SdpType::Answer);
+	answer_sdp->SetOrigin("OvenMediaEngine", ov::Unique::GenerateUint32(), 2, "IN", 4, "127.0.0.1");
+	answer_sdp->SetTiming(0, 0);
+	answer_sdp->SetExtmapAllowMixed(offer_sdp->GetExtmapAllowMixed());
+	answer_sdp->SetMsidSemantic("WMS", _msid);
+	answer_sdp->SetFingerprint("sha-256", _certificate->GetFingerprint("sha-256"));
+	answer_sdp->SetIceUfrag(ice_ufrag);
+	answer_sdp->SetIcePwd(ov::Random::GenerateString(32));
+
+	for (const auto &offer_media_desc : offer_sdp->GetMediaList())
+	{
+		const auto media_type		= offer_media_desc->GetMediaType();
+		const bool is_video			= (media_type == MediaDescription::MediaType::Video);
+		const bool is_audio			= (media_type == MediaDescription::MediaType::Audio);
+
+		// WHEP: one track per kind, and the player must be able to receive
+		const auto offer_direction	= offer_media_desc->GetDirection();
+		const bool receivable		= (offer_direction == MediaDescription::Direction::RecvOnly) || (offer_direction == MediaDescription::Direction::SendRecv);
+		const bool already_accepted = (is_video && (negotiation->video_payload_type != 0)) || (is_audio && (negotiation->audio_payload_type != 0));
+
+		auto stream_media_desc		= FindMediaDescription(stream_sdp, media_type);
+
+		RtcNegotiation::CodecMatch match;
+		if ((is_video || is_audio) && receivable && (already_accepted == false) && (offer_media_desc->GetPort() != 0) && (stream_media_desc != nullptr))
+		{
+			match = ChooseCodec(offer_media_desc, stream_media_desc);
+		}
+
+		if (match.offer_payload == nullptr)
+		{
+			answer_sdp->AddMedia(MakeRejectedMediaDescription(offer_media_desc));
+			continue;
+		}
+
+		answer_sdp->AddMedia(AnswerMediaDescription(offer_media_desc, stream_media_desc, match, ice_candidates, *negotiation));
+	}
+
+	if ((negotiation->video_payload_type == 0) && (negotiation->audio_payload_type == 0))
+	{
+		logtw("RtcStream(%s/%s) - No media in the WHEP offer can be sent: codec or direction does not match the stream", GetApplication()->GetVHostAppName().CStr(), GetName().CStr());
+		return nullptr;
+	}
+
+	answer_sdp->Update();
+	negotiation->answer_sdp = answer_sdp;
+
+	return negotiation;
+}
+
+std::shared_ptr<MediaDescription> RtcStream::AnswerMediaDescription(const std::shared_ptr<const MediaDescription> &offer_media_desc,
+																	const std::shared_ptr<const MediaDescription> &stream_media_desc,
+																	const RtcNegotiation::CodecMatch &match,
+																	const std::vector<IceCandidate> &ice_candidates,
+																	RtcNegotiation &negotiation) const
+{
+	const auto &[offer_payload, stream_payload] = match;
+	const auto media_type						= offer_media_desc->GetMediaType();
+	const bool is_video							= (media_type == MediaDescription::MediaType::Video);
+
+	auto answer_media_desc						= std::make_shared<MediaDescription>();
+	answer_media_desc->SetMediaType(media_type);
+	answer_media_desc->SetConnection(4, "0.0.0.0");
+	answer_media_desc->SetMid(offer_media_desc->GetMid().value_or(""));
+	answer_media_desc->SetMsid(_msid, ov::Random::GenerateString(36));
+	answer_media_desc->SetSetup(MediaDescription::SetupType::Passive);
+	answer_media_desc->UseDtls(true);
+	answer_media_desc->UseRtcpMux(true);
+	answer_media_desc->UseRtcpRsize(offer_media_desc->IsUseRtcpRsize());
+	answer_media_desc->SetDirection(MediaDescription::Direction::SendOnly);
+	answer_media_desc->SetCname(_cname);
+	answer_media_desc->SetSsrc(stream_media_desc->GetSsrc().value_or(0));
+
+	// Codec, in the player's payload type
+	auto answer_payload = std::make_shared<PayloadAttr>();
+	answer_payload->SetRtpmap(offer_payload->GetId(), offer_payload->GetCodecStr(), offer_payload->GetCodecRate(), offer_payload->GetCodecParams());
+	// The player's H.264/H.265 profile is kept, and the stream's sender-side parameters (Opus stereo) are given otherwise
+	const bool keep_offer_fmtp = (offer_payload->GetCodec() == PayloadAttr::SupportCodec::H264) ||
+								 (offer_payload->GetCodec() == PayloadAttr::SupportCodec::H265) ||
+								 stream_payload->GetFmtp().IsEmpty();
+	answer_payload->SetFmtp(keep_offer_fmtp ? offer_payload->GetFmtp() : stream_payload->GetFmtp());
+
+	negotiation.payload_type_map[stream_payload->GetId()] = offer_payload->GetId();
+
+	// RTX, only when both sides have it for this codec
+	std::shared_ptr<PayloadAttr> answer_rtx_payload;
+	if (is_video)
+	{
+		auto stream_rtx_payload = FindRtxPayload(stream_media_desc, stream_payload->GetId());
+		auto offer_rtx_payload	= FindRtxPayload(offer_media_desc, offer_payload->GetId());
+
+		if ((stream_rtx_payload != nullptr) && (offer_rtx_payload != nullptr) &&
+			offer_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::Nack))
+		{
+			answer_rtx_payload = std::make_shared<PayloadAttr>();
+			answer_rtx_payload->SetRtpmap(offer_rtx_payload->GetId(), "rtx", 90000);
+			answer_rtx_payload->SetFmtp(ov::String::FormatString("apt=%d", offer_payload->GetId()));
+
+			answer_payload->EnableRtcpFb(PayloadAttr::RtcpFbType::Nack, true);
+			answer_media_desc->SetRtxSsrc(_video_rtx_ssrc);
+
+			negotiation.payload_type_map[stream_rtx_payload->GetId()] = offer_rtx_payload->GetId();
+			negotiation.rtx_enabled									  = true;
+		}
+	}
+
+	for (auto rtcp_fb : {PayloadAttr::RtcpFbType::TransportCc, PayloadAttr::RtcpFbType::GoogRemb})
+	{
+		if (stream_payload->IsRtcpFbEnabled(rtcp_fb) && offer_payload->IsRtcpFbEnabled(rtcp_fb))
+		{
+			answer_payload->EnableRtcpFb(rtcp_fb, true);
+		}
+	}
+
+	answer_media_desc->AddPayload(answer_payload);
+	if (answer_rtx_payload != nullptr)
+	{
+		answer_media_desc->AddPayload(answer_rtx_payload);
+	}
+
+	// Header extensions, in the player's ids
+	auto &extension_id_map	= is_video ? negotiation.video_extension_id_map : negotiation.audio_extension_id_map;
+	const auto offer_extmap = offer_media_desc->GetExtmap();
+	for (const auto &[stream_id, uri] : stream_media_desc->GetExtmap())
+	{
+		for (const auto &[offer_id, offer_uri] : offer_extmap)
+		{
+			if (offer_uri == uri)
+			{
+				answer_media_desc->AddExtmap(offer_id, uri);
+				extension_id_map[stream_id] = offer_id;
+				break;
+			}
+		}
+	}
+
+	const bool transport_cc_enabled = extension_id_map.find(RTP_HEADER_EXTENSION_TRANSPORT_CC_ID) != extension_id_map.end();
+	const bool remb_enabled			= answer_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::GoogRemb);
+
+	for (const auto &ice_candidate : ice_candidates)
+	{
+		answer_media_desc->AddIceCandidate(std::make_shared<IceCandidate>(ice_candidate));
+	}
+
+	answer_media_desc->Update();
+
+	if (is_video)
+	{
+		negotiation.video_payload_type		   = stream_payload->GetId();
+		negotiation.video_transport_cc_enabled = transport_cc_enabled;
+	}
+	else
+	{
+		negotiation.audio_payload_type		   = stream_payload->GetId();
+		negotiation.audio_transport_cc_enabled = transport_cc_enabled;
+	}
+
+	negotiation.remb_enabled = negotiation.remb_enabled || remb_enabled;
+
+	return answer_media_desc;
+}
+
 std::shared_ptr<MediaDescription> RtcStream::MakeVideoDescription() const
 {
 	auto video_media_desc = std::make_shared<MediaDescription>();
