@@ -23,8 +23,35 @@
 #include "modules/ice/stun/channel_data_message.h"
 #include "modules/ice/stun/stun_message.h"
 
+// This is the player's candidate and passed to OME.
+// However, OME does not use the player's candidate. So we pass anything by this value.
+static std::shared_ptr<StunAttribute> CreateXorRelayedAddressAttribute(const char *fake_relay_ip)
+{
+	auto xor_relayed_address_attribute = std::make_shared<StunXorRelayedAddressAttribute>();
+	xor_relayed_address_attribute->SetParameters(ov::SocketAddress::CreateAndGetFirst(fake_relay_ip, FAKE_RELAY_PORT));
+
+	return xor_relayed_address_attribute;
+}
+
+// Created once per address family, when the first Allocate request of that family is answered
+static std::shared_ptr<StunAttribute> GetXorRelayedAddressAttribute(bool is_ipv6)
+{
+	if (is_ipv6)
+	{
+		static const std::shared_ptr<StunAttribute> xor_relayed_address_attribute = CreateXorRelayedAddressAttribute(FAKE_RELAY_IP6);
+
+		return xor_relayed_address_attribute;
+	}
+
+	static const std::shared_ptr<StunAttribute> xor_relayed_address_attribute = CreateXorRelayedAddressAttribute(FAKE_RELAY_IP4);
+
+	return xor_relayed_address_attribute;
+}
+
 IcePort::IcePort()
 {
+	CreateTurnAttributes();
+
 	_timer.Push(
 		[this](void *paramter) -> ov::DelayQueueAction {
 			CheckTimedOut();
@@ -39,6 +66,30 @@ IcePort::~IcePort()
 	_timer.Stop();
 
 	Close();
+}
+
+void IcePort::CreateTurnAttributes()
+{
+	// make HMAC key
+	// https://tools.ietf.org/html/rfc8489#section-9.2.2
+	//  key = MD5(username ":" OpaqueString(realm) ":" OpaqueString(password))
+	_hmac_key = ov::MessageDigest::ComputeDigest(ov::CryptoAlgorithm::Md5,
+												 ov::String::FormatString("%s:%s:%s", DEFAULT_RELAY_USERNAME, DEFAULT_RELAY_REALM, DEFAULT_RELAY_KEY).ToData(false));
+
+	// Nonce
+	auto nonce_attribute = std::make_shared<StunNonceAttribute>();
+	nonce_attribute->SetText("1bcf94ca7494141e");
+	_nonce_attribute = std::move(nonce_attribute);
+
+	// Realm
+	auto realm_attribute = std::make_shared<StunRealmAttribute>();
+	realm_attribute->SetText(DEFAULT_RELAY_REALM);
+	_realm_attribute = std::move(realm_attribute);
+
+	// Software
+	auto software_attribute = std::make_shared<StunSoftwareAttribute>();
+	software_attribute->SetText(ov::String::FormatString("OvenMediaEngine v%s", OME_VERSION));
+	_software_attribute = std::move(software_attribute);
 }
 
 bool IcePort::CreateIceCandidates(const char *server_name, const cfg::Server &server_config, const RtcIceCandidateList &ice_candidate_list, int ice_worker_count, int tcp_ice_worker_count)
@@ -160,44 +211,7 @@ bool IcePort::CreateTurnServer(const ov::SocketAddress &address, ov::SocketType 
 
 	_physical_port_list.push_back(physical_port);
 
-	// make HMAC key
-	// https://tools.ietf.org/html/rfc8489#section-9.2.2
-	//  key = MD5(username ":" OpaqueString(realm) ":" OpaqueString(password))
-	_hmac_key = ov::MessageDigest::ComputeDigest(ov::CryptoAlgorithm::Md5,
-												 ov::String::FormatString("%s:%s:%s", DEFAULT_RELAY_USERNAME, DEFAULT_RELAY_REALM, DEFAULT_RELAY_KEY).ToData(false));
-
-	// Creating an attribute to be used in advance
-
-	// Nonce
-	auto nonce_attribute = std::make_shared<StunNonceAttribute>();
-	nonce_attribute->SetText("1bcf94ca7494141e");
-	_nonce_attribute = std::move(nonce_attribute);
-
-	// Realm
-	auto realm_attribute = std::make_shared<StunRealmAttribute>();
-	realm_attribute->SetText(DEFAULT_RELAY_REALM);
-	_realm_attribute = std::move(realm_attribute);
-
-	// Software
-	auto software_attribute = std::make_shared<StunSoftwareAttribute>();
-	software_attribute->SetText(ov::String::FormatString("OvenMediaEngine v%s", OME_VERSION));
-	_software_attribute = std::move(software_attribute);
-
-	// Add XOR-RELAYED-ADDRESS attribute
-	// This is the player's candidate and passed to OME.
-	// However, OME does not use the player's candidate. So we pass anything by this value.
-	auto xor_relayed_address_attribute = std::make_shared<StunXorRelayedAddressAttribute>();
-
-	if (address.IsIPv4())
-	{
-		xor_relayed_address_attribute->SetParameters(ov::SocketAddress::CreateAndGetFirst(FAKE_RELAY_IP4, FAKE_RELAY_PORT));
-		_xor_relayed_address_attribute_for_ipv4 = std::move(xor_relayed_address_attribute);
-	}
-	else
-	{
-		xor_relayed_address_attribute->SetParameters(ov::SocketAddress::CreateAndGetFirst(FAKE_RELAY_IP6, FAKE_RELAY_PORT));
-		_xor_relayed_address_attribute_for_ipv6 = std::move(xor_relayed_address_attribute);
-	}
+	_has_turn_server = true;
 
 	return true;
 }
@@ -1079,6 +1093,13 @@ void IcePort::OnApplicationPacketReceived(const std::shared_ptr<ov::Socket> &rem
 
 void IcePort::OnChannelDataPacketReceived(const std::shared_ptr<ov::Socket> &remote, const ov::SocketAddressPair &address_pair, GateInfo &gate_info, const std::shared_ptr<const ov::Data> &data)
 {
+	// TURN messages are served only once a TURN server was created
+	if (_has_turn_server == false)
+	{
+		logtt("Dropping a ChannelData message since there is no TURN server (%s)", address_pair.ToString().CStr());
+		return;
+	}
+
 	// A payload taken out of a TURN message is never another TURN message
 	if (gate_info.input_method != GateInfo::GateType::DIRECT)
 	{
@@ -1125,6 +1146,24 @@ void IcePort::OnStunPacketReceived(const std::shared_ptr<ov::Socket> &remote, co
 	}
 
 	logtt("Received message:\n%s", message.ToString().CStr());
+
+	// Every STUN method other than Binding is a TURN message
+	if (message.GetMethod() != StunMethod::Binding)
+	{
+		// TURN messages are served only once a TURN server was created
+		if (_has_turn_server == false)
+		{
+			logtt("Dropping a %s message since there is no TURN server (%s)", message.GetMethodString(), address_pair.ToString().CStr());
+			return;
+		}
+
+		// A payload taken out of a TURN message is never another TURN message
+		if (gate_info.input_method != GateInfo::GateType::DIRECT)
+		{
+			logtt("Dropping a %s message nested in a TURN payload (%s)", message.GetMethodString(), address_pair.ToString().CStr());
+			return;
+		}
+	}
 
 	if (message.GetClass() == StunClass::ErrorResponse)
 	{
@@ -1690,7 +1729,7 @@ bool IcePort::OnReceivedTurnAllocateRequest(const std::shared_ptr<ov::Socket> &r
 	lifetime_attribute->SetValue(lifetime);
 	response_message.AddAttribute(lifetime_attribute);
 
-	response_message.AddAttribute(address_pair.GetRemoteAddress().IsIPv6() ? _xor_relayed_address_attribute_for_ipv6 : _xor_relayed_address_attribute_for_ipv4);
+	response_message.AddAttribute(GetXorRelayedAddressAttribute(address_pair.GetRemoteAddress().IsIPv6()));
 	response_message.AddAttribute(_software_attribute);
 
 	SendStunMessage(remote, address_pair, gate_info, response_message, _hmac_key);
@@ -1700,13 +1739,6 @@ bool IcePort::OnReceivedTurnAllocateRequest(const std::shared_ptr<ov::Socket> &r
 
 bool IcePort::OnReceivedTurnSendIndication(const std::shared_ptr<ov::Socket> &remote, const ov::SocketAddressPair &address_pair, GateInfo &gate_info, const StunMessage &message)
 {
-	// A payload taken out of a TURN message is never another TURN message
-	if (gate_info.input_method != GateInfo::GateType::DIRECT)
-	{
-		logtt("Dropping a Send Indication nested in a TURN payload (%s)", address_pair.ToString().CStr());
-		return false;
-	}
-
 	auto xor_peer_attribute = message.GetAttribute<StunXorPeerAddressAttribute>(StunAttributeType::XorPeerAddress);
 	if (xor_peer_attribute == nullptr)
 	{

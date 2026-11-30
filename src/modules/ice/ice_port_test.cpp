@@ -144,6 +144,18 @@ protected:
 		p.OnStunPacketReceived(remote, ap, gate_info, data);
 	}
 
+	// Feed a datagram into the (protected) UDP entry point as if it arrived on remote
+	void InjectDatagram(IcePort &p, const std::shared_ptr<ov::Socket> &remote, const ov::SocketAddressPair &ap, const std::shared_ptr<const ov::Data> &data)
+	{
+		p.OnDatagramReceived(remote, ap, data);
+	}
+
+	// Makes the port serve TURN messages, as it does once a TURN server was created
+	void EnableTurnServer(IcePort &p)
+	{
+		p._has_turn_server = true;
+	}
+
 	// A binding request from the peer, signed with OME's password
 	static std::shared_ptr<const ov::Data> MakeBindingRequest(const ov::String &user_name, const ov::String &pwd, const uint8_t *transaction_id)
 	{
@@ -180,10 +192,14 @@ protected:
 
 	// Feeds a datagram to a new port whose only session has ap validated, so an application
 	// payload on ap reaches observer. Returns the candidate pair of ap, nullptr on failure
-	std::shared_ptr<IceCandidatePair> ReceiveOnValidatedPair(const std::shared_ptr<ov::Socket> &remote, const ov::SocketAddressPair &ap, const std::shared_ptr<IcePortObserver> &observer, const std::shared_ptr<const ov::Data> &datagram)
+	std::shared_ptr<IceCandidatePair> ReceiveOnValidatedPair(const std::shared_ptr<ov::Socket> &remote, const ov::SocketAddressPair &ap, const std::shared_ptr<IcePortObserver> &observer, const std::shared_ptr<const ov::Data> &datagram, bool has_turn_server = true)
 	{
 		IcePort port;
 		StopSweeper(port);
+		if (has_turn_server)
+		{
+			EnableTurnServer(port);
+		}
 
 		auto session = MakeObservedSession(1, "ufragA", observer);
 		session->OnReceivedStunBindingRequest(ap, nullptr);
@@ -228,6 +244,51 @@ protected:
 		auto xor_peer_attribute = std::make_shared<StunXorPeerAddressAttribute>();
 		xor_peer_attribute->SetParameters(peer_address);
 		message.AddAttribute(xor_peer_attribute);
+
+		return message.Serialize();
+	}
+
+	// A TURN request with no attributes, which OME answers with a success or an error response
+	static std::shared_ptr<const ov::Data> MakeTurnRequest(StunMethod method, const uint8_t *transaction_id)
+	{
+		StunMessage message;
+		message.SetHeader(StunClass::Request, method, transaction_id);
+
+		return message.Serialize();
+	}
+
+	// A TURN ChannelBind request for channel_number
+	static std::shared_ptr<const ov::Data> MakeChannelBindRequest(uint16_t channel_number, const uint8_t *transaction_id)
+	{
+		StunMessage message;
+		message.SetHeader(StunClass::Request, StunMethod::ChannelBind, transaction_id);
+
+		// The value is 4 bytes, and the attribute does not set its own length
+		auto channel_number_attribute = std::make_shared<StunChannelNumberAttribute>(4);
+		channel_number_attribute->SetChannelNumber(channel_number);
+		message.AddAttribute(channel_number_attribute);
+
+		return message.Serialize();
+	}
+
+	// A TURN Allocate request for a UDP relay. A client sends the first one without MESSAGE-INTEGRITY
+	static std::shared_ptr<const ov::Data> MakeAllocateRequest(const uint8_t *transaction_id, bool with_message_integrity)
+	{
+		// The protocol number of UDP
+		const uint8_t udp_protocol_number = 17;
+
+		StunMessage message;
+		message.SetHeader(StunClass::Request, StunMethod::Allocate, transaction_id);
+
+		auto requested_transport_attribute = std::make_shared<StunRequestedTransportAttribute>();
+		requested_transport_attribute->SetProtocolNumber(udp_protocol_number);
+		message.AddAttribute(requested_transport_attribute);
+
+		if (with_message_integrity)
+		{
+			// OME does not verify the key
+			return message.Serialize(ov::String("any-key").ToData(false));
+		}
 
 		return message.Serialize();
 	}
@@ -350,26 +411,29 @@ public:
 	// Receives one datagram as a STUN message, nullptr on timeout
 	std::shared_ptr<StunMessage> ReceiveStun()
 	{
-		return Receive(0);
+		return ParseStun(Receive(0));
 	}
 
 	// Same as ReceiveStun() without waiting, nullptr if nothing has arrived
 	std::shared_ptr<StunMessage> ReceiveStunNow()
 	{
-		return Receive(MSG_DONTWAIT);
+		return ParseStun(Receive(MSG_DONTWAIT));
 	}
 
-private:
-	std::shared_ptr<StunMessage> Receive(int flags)
+	// Receives one datagram as it is, nullptr on timeout
+	std::shared_ptr<const ov::Data> ReceiveData()
 	{
-		uint8_t buffer[2048];
-		auto length = ::recv(_fd, buffer, sizeof(buffer), flags);
-		if (length <= 0)
+		return Receive(0);
+	}
+
+	// nullptr if data is not a STUN message
+	static std::shared_ptr<StunMessage> ParseStun(const std::shared_ptr<const ov::Data> &data)
+	{
+		if (data == nullptr)
 		{
 			return nullptr;
 		}
 
-		auto data = std::make_shared<ov::Data>(buffer, length);
 		ov::ByteStream stream(data.get());
 
 		auto message = std::make_shared<StunMessage>();
@@ -379,6 +443,19 @@ private:
 		}
 
 		return message;
+	}
+
+private:
+	std::shared_ptr<const ov::Data> Receive(int flags)
+	{
+		uint8_t buffer[2048];
+		auto length = ::recv(_fd, buffer, sizeof(buffer), flags);
+		if (length <= 0)
+		{
+			return nullptr;
+		}
+
+		return std::make_shared<ov::Data>(buffer, length);
 	}
 
 	int _fd = -1;
@@ -945,8 +1022,9 @@ TEST_F(IcePortTest, NestedTurnPayloadIsDropped)
 	IceUdpSocket ice_socket;
 	ASSERT_TRUE(ice_socket.Open());
 
-	const uint16_t outer_channel_number = 0x4000;
-	const uint16_t inner_channel_number = 0x4001;
+	const uint16_t outer_channel_number							= 0x4000;
+	const uint16_t inner_channel_number							= 0x4001;
+	const uint8_t transaction_id[OV_STUN_TRANSACTION_ID_LENGTH] = {'n', 'e', 's', 't', 'e', 'd', 'b', 'i', 'n', 'd', '0', '1'};
 
 	auto pair				= Pair(ice_socket.Port(), 20000);
 	auto outer_peer_address = ov::SocketAddress::CreateAndGetFirst("127.0.0.1", 30000);
@@ -965,6 +1043,8 @@ TEST_F(IcePortTest, NestedTurnPayloadIsDropped)
 		{"Send Indication in ChannelData", WrapInChannelData(outer_channel_number, WrapInSendIndication(inner_peer_address, payload)), IceCandidatePair::TransportType::TurnDataChannel},
 		{"Send Indication in Send Indication", WrapInSendIndication(outer_peer_address, WrapInSendIndication(inner_peer_address, payload)), IceCandidatePair::TransportType::TurnSendIndication},
 		{"ChannelData in Send Indication", WrapInSendIndication(outer_peer_address, WrapInChannelData(inner_channel_number, payload)), IceCandidatePair::TransportType::TurnSendIndication},
+		{"ChannelBind in ChannelData", WrapInChannelData(outer_channel_number, MakeChannelBindRequest(inner_channel_number, transaction_id)), IceCandidatePair::TransportType::TurnDataChannel},
+		{"ChannelBind in Send Indication", WrapInSendIndication(outer_peer_address, MakeChannelBindRequest(inner_channel_number, transaction_id)), IceCandidatePair::TransportType::TurnSendIndication},
 	};
 
 	for (const auto &nested_packet : nested_packets)
@@ -985,6 +1065,332 @@ TEST_F(IcePortTest, NestedTurnPayloadIsDropped)
 		else
 		{
 			EXPECT_TRUE(candidate_pair->GetTurnPeerAddress() == outer_peer_address);
+		}
+	}
+}
+
+// A TURN request inside a TURN payload is not answered, while the same request sent unwrapped is
+TEST_F(IcePortTest, NestedTurnRequestIsNotAnswered)
+{
+	IceUdpSocket ice_socket;
+	ASSERT_TRUE(ice_socket.Open());
+
+	IcePort port;
+	StopSweeper(port);
+	EnableTurnServer(port);
+
+	const uint16_t channel_number										  = 0x4000;
+	const uint8_t nested_transaction_id[OV_STUN_TRANSACTION_ID_LENGTH]	  = {'n', 'e', 's', 't', 'e', 'd', 'r', 'e', 'q', 'u', 'e', 's'};
+	const uint8_t unwrapped_transaction_id[OV_STUN_TRANSACTION_ID_LENGTH] = {'u', 'n', 'w', 'r', 'a', 'p', 'p', 'e', 'd', 'r', 'e', 'q'};
+
+	auto peer_address = ov::SocketAddress::CreateAndGetFirst("127.0.0.1", 30000);
+
+	struct TurnRequest
+	{
+		const char *description;
+		StunMethod method;
+	};
+
+	const std::vector<TurnRequest> turn_requests = {
+		{"Allocate", StunMethod::Allocate},
+		{"Refresh", StunMethod::Refresh},
+		{"CreatePermission", StunMethod::CreatePermission},
+		{"ChannelBind", StunMethod::ChannelBind},
+	};
+
+	struct WrappedRequest
+	{
+		const char *description;
+		std::shared_ptr<const ov::Data> datagram;
+	};
+
+	for (const auto &turn_request : turn_requests)
+	{
+		SCOPED_TRACE(turn_request.description);
+
+		auto nested_request = MakeTurnRequest(turn_request.method, nested_transaction_id);
+
+		const std::vector<WrappedRequest> wrapped_requests = {
+			{"in ChannelData", WrapInChannelData(channel_number, nested_request)},
+			{"in Send Indication", WrapInSendIndication(peer_address, nested_request)},
+		};
+
+		for (const auto &wrapped_request : wrapped_requests)
+		{
+			SCOPED_TRACE(wrapped_request.description);
+
+			// A peer of its own, so a reply left by one case does not reach the next
+			UdpPeer peer;
+			ASSERT_TRUE(peer.Open());
+
+			auto path = Pair(ice_socket.Port(), peer.Port());
+
+			InjectDatagram(port, ice_socket.GetSocket(), path, wrapped_request.datagram);
+			InjectDatagram(port, ice_socket.GetSocket(), path, MakeTurnRequest(turn_request.method, unwrapped_transaction_id));
+
+			// Replies arrive in the order they were sent, so the first one is the reply to the unwrapped request
+			auto response = peer.ReceiveStun();
+			EXPECT_NE(response, nullptr);
+			if (response == nullptr)
+			{
+				continue;
+			}
+
+			EXPECT_EQ(response->GetMethod(), turn_request.method);
+			EXPECT_EQ(::memcmp(response->GetTransactionId(), unwrapped_transaction_id, OV_STUN_TRANSACTION_ID_LENGTH), 0);
+		}
+	}
+}
+
+// A STUN Binding request inside a TURN payload is answered through the TURN message it came in
+TEST_F(IcePortTest, BindingRequestInTurnPayloadIsAnswered)
+{
+	IceUdpSocket ice_socket;
+	ASSERT_TRUE(ice_socket.Open());
+
+	IcePort port;
+	StopSweeper(port);
+	EnableTurnServer(port);
+
+	const uint16_t channel_number								= 0x4000;
+	const uint8_t transaction_id[OV_STUN_TRANSACTION_ID_LENGTH] = {'t', 'u', 'r', 'n', 'b', 'i', 'n', 'd', 'i', 'n', 'g', '1'};
+
+	auto peer_address = ov::SocketAddress::CreateAndGetFirst("127.0.0.1", 30000);
+
+	{
+		SCOPED_TRACE("ChannelData");
+
+		UdpPeer peer;
+		ASSERT_TRUE(peer.Open());
+
+		auto path	 = Pair(ice_socket.Port(), peer.Port());
+		auto ufrag	 = port.ReserveOfferUfrag("local-pwd");
+		auto request = MakeBindingRequest(ov::String::FormatString("%s:peer", ufrag.CStr()), "local-pwd", transaction_id);
+
+		InjectDatagram(port, ice_socket.GetSocket(), path, WrapInChannelData(channel_number, request));
+
+		auto reply = peer.ReceiveData();
+		ASSERT_NE(reply, nullptr);
+
+		ChannelDataMessage channel_data;
+		ASSERT_TRUE(channel_data.Load(reply));
+		EXPECT_EQ(channel_data.GetChannelNumber(), channel_number);
+
+		auto response = UdpPeer::ParseStun(channel_data.GetData());
+		ASSERT_NE(response, nullptr);
+		EXPECT_EQ(response->GetMethod(), StunMethod::Binding);
+		EXPECT_EQ(response->GetClass(), StunClass::SuccessResponse);
+		EXPECT_EQ(::memcmp(response->GetTransactionId(), transaction_id, OV_STUN_TRANSACTION_ID_LENGTH), 0);
+		EXPECT_TRUE(response->CheckIntegrity("local-pwd"));
+	}
+
+	{
+		SCOPED_TRACE("Send Indication");
+
+		UdpPeer peer;
+		ASSERT_TRUE(peer.Open());
+
+		auto path	 = Pair(ice_socket.Port(), peer.Port());
+		auto ufrag	 = port.ReserveOfferUfrag("local-pwd");
+		auto request = MakeBindingRequest(ov::String::FormatString("%s:peer", ufrag.CStr()), "local-pwd", transaction_id);
+
+		InjectDatagram(port, ice_socket.GetSocket(), path, WrapInSendIndication(peer_address, request));
+
+		auto indication = peer.ReceiveStun();
+		ASSERT_NE(indication, nullptr);
+		EXPECT_EQ(indication->GetMethod(), StunMethod::Data);
+		EXPECT_EQ(indication->GetClass(), StunClass::Indication);
+
+		auto xor_peer_attribute = indication->GetAttribute<StunXorPeerAddressAttribute>(StunAttributeType::XorPeerAddress);
+		ASSERT_NE(xor_peer_attribute, nullptr);
+		EXPECT_TRUE(xor_peer_attribute->GetAddress() == peer_address);
+
+		auto data_attribute = indication->GetAttribute<StunDataAttribute>(StunAttributeType::Data);
+		ASSERT_NE(data_attribute, nullptr);
+
+		auto response = UdpPeer::ParseStun(data_attribute->GetData());
+		ASSERT_NE(response, nullptr);
+		EXPECT_EQ(response->GetMethod(), StunMethod::Binding);
+		EXPECT_EQ(response->GetClass(), StunClass::SuccessResponse);
+		EXPECT_EQ(::memcmp(response->GetTransactionId(), transaction_id, OV_STUN_TRANSACTION_ID_LENGTH), 0);
+		EXPECT_TRUE(response->CheckIntegrity("local-pwd"));
+	}
+}
+
+// A TURN request is answered once a TURN server was created, and dropped before that
+TEST_F(IcePortTest, TurnRequestNeedsTurnServer)
+{
+	IceUdpSocket ice_socket;
+	ASSERT_TRUE(ice_socket.Open());
+
+	const uint8_t turn_transaction_id[OV_STUN_TRANSACTION_ID_LENGTH]	= {'t', 'u', 'r', 'n', 'r', 'e', 'q', 'u', 'e', 's', 't', '1'};
+	const uint8_t binding_transaction_id[OV_STUN_TRANSACTION_ID_LENGTH] = {'b', 'i', 'n', 'd', 'i', 'n', 'g', 'a', 'f', 't', 'e', 'r'};
+
+	struct TurnRequest
+	{
+		const char *description;
+		StunMethod method;
+		std::shared_ptr<const ov::Data> datagram;
+	};
+
+	const std::vector<TurnRequest> turn_requests = {
+		{"Allocate without MESSAGE-INTEGRITY", StunMethod::Allocate, MakeAllocateRequest(turn_transaction_id, false)},
+		{"Allocate with MESSAGE-INTEGRITY", StunMethod::Allocate, MakeAllocateRequest(turn_transaction_id, true)},
+		{"Refresh", StunMethod::Refresh, MakeTurnRequest(StunMethod::Refresh, turn_transaction_id)},
+		{"CreatePermission", StunMethod::CreatePermission, MakeTurnRequest(StunMethod::CreatePermission, turn_transaction_id)},
+		{"ChannelBind", StunMethod::ChannelBind, MakeChannelBindRequest(0x4000, turn_transaction_id)},
+	};
+
+	{
+		SCOPED_TRACE("With a TURN server");
+
+		IcePort port;
+		StopSweeper(port);
+		EnableTurnServer(port);
+
+		for (const auto &turn_request : turn_requests)
+		{
+			SCOPED_TRACE(turn_request.description);
+
+			UdpPeer peer;
+			ASSERT_TRUE(peer.Open());
+
+			InjectDatagram(port, ice_socket.GetSocket(), Pair(ice_socket.Port(), peer.Port()), turn_request.datagram);
+
+			auto response = peer.ReceiveStun();
+			EXPECT_NE(response, nullptr);
+			if (response == nullptr)
+			{
+				continue;
+			}
+
+			EXPECT_EQ(response->GetMethod(), turn_request.method);
+			EXPECT_EQ(::memcmp(response->GetTransactionId(), turn_transaction_id, OV_STUN_TRANSACTION_ID_LENGTH), 0);
+		}
+	}
+
+	{
+		SCOPED_TRACE("Without a TURN server");
+
+		IcePort port;
+		StopSweeper(port);
+
+		for (const auto &turn_request : turn_requests)
+		{
+			SCOPED_TRACE(turn_request.description);
+
+			UdpPeer peer;
+			ASSERT_TRUE(peer.Open());
+
+			auto path  = Pair(ice_socket.Port(), peer.Port());
+			auto ufrag = port.ReserveOfferUfrag("local-pwd");
+
+			InjectDatagram(port, ice_socket.GetSocket(), path, turn_request.datagram);
+			InjectDatagram(port, ice_socket.GetSocket(), path, MakeBindingRequest(ov::String::FormatString("%s:peer", ufrag.CStr()), "local-pwd", binding_transaction_id));
+
+			// Replies arrive in the order they were sent, so the first one is the reply to the binding request
+			auto response = peer.ReceiveStun();
+			EXPECT_NE(response, nullptr);
+			if (response == nullptr)
+			{
+				continue;
+			}
+
+			EXPECT_EQ(response->GetMethod(), StunMethod::Binding);
+			EXPECT_EQ(::memcmp(response->GetTransactionId(), binding_transaction_id, OV_STUN_TRANSACTION_ID_LENGTH), 0);
+		}
+	}
+}
+
+// The first Allocate request is challenged, and one with MESSAGE-INTEGRITY is given a relayed address
+TEST_F(IcePortTest, TurnAllocateRequestIsAnswered)
+{
+	IceUdpSocket ice_socket;
+	ASSERT_TRUE(ice_socket.Open());
+	UdpPeer peer;
+	ASSERT_TRUE(peer.Open());
+
+	IcePort port;
+	StopSweeper(port);
+	EnableTurnServer(port);
+
+	const uint8_t transaction_id[OV_STUN_TRANSACTION_ID_LENGTH] = {'t', 'u', 'r', 'n', 'a', 'l', 'l', 'o', 'c', 'a', 't', 'e'};
+
+	auto path = Pair(ice_socket.Port(), peer.Port());
+
+	InjectDatagram(port, ice_socket.GetSocket(), path, MakeAllocateRequest(transaction_id, false));
+
+	auto challenge = peer.ReceiveStun();
+	ASSERT_NE(challenge, nullptr);
+	EXPECT_EQ(challenge->GetMethod(), StunMethod::Allocate);
+	EXPECT_EQ(challenge->GetClass(), StunClass::ErrorResponse);
+	EXPECT_NE(challenge->GetAttribute<StunNonceAttribute>(StunAttributeType::Nonce), nullptr);
+	EXPECT_NE(challenge->GetAttribute<StunRealmAttribute>(StunAttributeType::Realm), nullptr);
+
+	InjectDatagram(port, ice_socket.GetSocket(), path, MakeAllocateRequest(transaction_id, true));
+
+	auto response = peer.ReceiveStun();
+	ASSERT_NE(response, nullptr);
+	EXPECT_EQ(response->GetMethod(), StunMethod::Allocate);
+	EXPECT_EQ(response->GetClass(), StunClass::SuccessResponse);
+
+	auto xor_relayed_address_attribute = response->GetAttribute<StunXorRelayedAddressAttribute>(StunAttributeType::XorRelayedAddress);
+	ASSERT_NE(xor_relayed_address_attribute, nullptr);
+	EXPECT_TRUE(xor_relayed_address_attribute->GetAddress() == ov::SocketAddress::CreateAndGetFirst(FAKE_RELAY_IP4, FAKE_RELAY_PORT));
+}
+
+// Without a TURN server a payload wrapped in a TURN message is not taken out
+TEST_F(IcePortTest, TurnPayloadIsDroppedWithoutTurnServer)
+{
+	IceUdpSocket ice_socket;
+	ASSERT_TRUE(ice_socket.Open());
+
+	const uint16_t channel_number										= 0x4000;
+	const uint8_t wrapped_transaction_id[OV_STUN_TRANSACTION_ID_LENGTH] = {'w', 'r', 'a', 'p', 'p', 'e', 'd', 'b', 'i', 'n', 'd', '1'};
+	const uint8_t binding_transaction_id[OV_STUN_TRANSACTION_ID_LENGTH] = {'b', 'i', 'n', 'd', 'i', 'n', 'g', 'a', 'f', 't', 'e', 'r'};
+
+	auto peer_address = ov::SocketAddress::CreateAndGetFirst("127.0.0.1", 30000);
+
+	for (const bool in_channel_data : {true, false})
+	{
+		SCOPED_TRACE(in_channel_data ? "ChannelData" : "Send Indication");
+
+		{
+			SCOPED_TRACE("Application payload");
+
+			auto payload  = MakeRtpPayload();
+			auto datagram = in_channel_data ? WrapInChannelData(channel_number, payload) : WrapInSendIndication(peer_address, payload);
+
+			auto observer		= std::make_shared<DataRecordingObserver>();
+			auto candidate_pair = ReceiveOnValidatedPair(ice_socket.GetSocket(), Pair(ice_socket.Port(), 20000), observer, datagram, false);
+			ASSERT_NE(candidate_pair, nullptr);
+
+			EXPECT_TRUE(observer->received_payloads.empty());
+			EXPECT_EQ(candidate_pair->GetTransportType(), IceCandidatePair::TransportType::Direct);
+		}
+
+		{
+			SCOPED_TRACE("Binding request");
+
+			UdpPeer peer;
+			ASSERT_TRUE(peer.Open());
+
+			IcePort port;
+			StopSweeper(port);
+
+			auto path	   = Pair(ice_socket.Port(), peer.Port());
+			auto ufrag	   = port.ReserveOfferUfrag("local-pwd");
+			auto user_name = ov::String::FormatString("%s:peer", ufrag.CStr());
+
+			auto wrapped_request = MakeBindingRequest(user_name, "local-pwd", wrapped_transaction_id);
+			InjectDatagram(port, ice_socket.GetSocket(), path, in_channel_data ? WrapInChannelData(channel_number, wrapped_request) : WrapInSendIndication(peer_address, wrapped_request));
+			InjectDatagram(port, ice_socket.GetSocket(), path, MakeBindingRequest(user_name, "local-pwd", binding_transaction_id));
+
+			// Replies arrive in the order they were sent, so the first one is the reply to the unwrapped request
+			auto response = peer.ReceiveStun();
+			ASSERT_NE(response, nullptr);
+			EXPECT_EQ(response->GetMethod(), StunMethod::Binding);
+			EXPECT_EQ(::memcmp(response->GetTransactionId(), binding_transaction_id, OV_STUN_TRANSACTION_ID_LENGTH), 0);
 		}
 	}
 }
