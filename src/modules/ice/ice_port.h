@@ -272,15 +272,17 @@ private:
 
 	bool MarkNominated(const std::shared_ptr<const ov::Socket> &remote, const std::shared_ptr<IceSession> &ice_session, const ov::SocketAddressPair &address_pair);
 
+	// Creates the key and the attributes of TURN replies that are the same on every server
+	void CreateTurnAttributes();
+
 	// Related TURN
+	// True once a TURN server was created, TURN messages are dropped until then
+	std::atomic<bool> _has_turn_server{false};
 	std::shared_ptr<ov::Data> _hmac_key;
 	// Creating an attribute to be used in advance
 	std::shared_ptr<StunAttribute> _realm_attribute;
 	std::shared_ptr<StunAttribute> _software_attribute;
 	std::shared_ptr<StunAttribute> _nonce_attribute;
-
-	std::shared_ptr<StunAttribute> _xor_relayed_address_attribute_for_ipv4;
-	std::shared_ptr<StunAttribute> _xor_relayed_address_attribute_for_ipv6;
 
 	std::vector<std::shared_ptr<PhysicalPort>> _physical_port_list;
 	std::recursive_mutex _physical_port_list_mutex;
