@@ -15,6 +15,7 @@
 #include <base/ovsocket/socket_test_helpers.h>
 #include <gtest/gtest.h>
 #include <modules/ice/stun/attributes/stun_attributes.h>
+#include <modules/ice/stun/channel_data_message.h>
 #include <modules/ice/stun/stun_message.h>
 #include <modules/sdp/session_description.h>
 #include <netinet/in.h>
@@ -175,6 +176,60 @@ protected:
 	void Sweep(IcePort &p)
 	{
 		p.CheckTimedOut();
+	}
+
+	// Feeds a datagram to a new port whose only session has ap validated, so an application
+	// payload on ap reaches observer. Returns the candidate pair of ap, nullptr on failure
+	std::shared_ptr<IceCandidatePair> ReceiveOnValidatedPair(const std::shared_ptr<ov::Socket> &remote, const ov::SocketAddressPair &ap, const std::shared_ptr<IcePortObserver> &observer, const std::shared_ptr<const ov::Data> &datagram)
+	{
+		IcePort port;
+		StopSweeper(port);
+
+		auto session = MakeObservedSession(1, "ufragA", observer);
+		session->OnReceivedStunBindingRequest(ap, nullptr);
+		if (MarkNom(port, session, ap) == false)
+		{
+			return nullptr;
+		}
+
+		port.OnDatagramReceived(remote, ap, datagram);
+
+		return session->FindCandidatePair(ap);
+	}
+
+	// An application payload that is classified as RTP
+	static std::shared_ptr<const ov::Data> MakeRtpPayload()
+	{
+		const uint8_t payload[] = {0x80, 0x60, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+
+		return std::make_shared<ov::Data>(payload, sizeof(payload));
+	}
+
+	// Wraps data in a TURN ChannelData message
+	static std::shared_ptr<const ov::Data> WrapInChannelData(uint16_t channel_number, const std::shared_ptr<const ov::Data> &data)
+	{
+		ChannelDataMessage message(channel_number, data);
+
+		return message.GetPacket();
+	}
+
+	// Wraps data in a TURN Send Indication
+	static std::shared_ptr<const ov::Data> WrapInSendIndication(const ov::SocketAddress &peer_address, const std::shared_ptr<const ov::Data> &data)
+	{
+		const uint8_t transaction_id[OV_STUN_TRANSACTION_ID_LENGTH] = {'s', 'e', 'n', 'd', 'i', 'n', 'd', 'i', 'c', 'a', 't', 'e'};
+
+		StunMessage message;
+		message.SetHeader(StunClass::Indication, StunMethod::Send, transaction_id);
+
+		auto data_attribute = std::make_shared<StunDataAttribute>();
+		data_attribute->SetData(data);
+		message.AddAttribute(data_attribute);
+
+		auto xor_peer_attribute = std::make_shared<StunXorPeerAddressAttribute>();
+		xor_peer_attribute->SetParameters(peer_address);
+		message.AddAttribute(xor_peer_attribute);
+
+		return message.Serialize();
 	}
 };
 
@@ -400,6 +455,18 @@ public:
 	uint32_t last_session_id = 0;
 	std::vector<std::shared_ptr<const IceCandidatePair>> selected_pairs;
 	std::vector<uint64_t> selected_versions;
+};
+
+// Records every payload delivered through OnDataReceived() for assertions
+class DataRecordingObserver : public IcePortObserver
+{
+public:
+	void OnDataReceived(IcePort &port, uint32_t session_id, std::shared_ptr<const ov::Data> data, std::any user_data) override
+	{
+		received_payloads.push_back(data);
+	}
+
+	std::vector<std::shared_ptr<const ov::Data>> received_payloads;
 };
 
 // Add / Find across the three indices, including idempotent inserts.
@@ -829,4 +896,95 @@ TEST_F(IcePortTest, ReportedTransportFollowsTurnFraming)
 	IceCandidatePair indication_pair(Pair(13478, 20002), nullptr);
 	indication_pair.SetTurnSendIndication(ov::SocketAddress::CreateAndGetFirst("127.0.0.1", 30000));
 	EXPECT_STREQ(indication_pair.GetReportedTransport(), "TURN");
+}
+
+// A payload wrapped in one TURN message is delivered, and the pair replies with the framing it came in
+TEST_F(IcePortTest, TurnPayloadIsDelivered)
+{
+	IceUdpSocket ice_socket;
+	ASSERT_TRUE(ice_socket.Open());
+
+	const uint16_t channel_number = 0x4000;
+
+	auto pair		  = Pair(ice_socket.Port(), 20000);
+	auto peer_address = ov::SocketAddress::CreateAndGetFirst("127.0.0.1", 30000);
+	auto payload	  = MakeRtpPayload();
+
+	{
+		SCOPED_TRACE("ChannelData");
+
+		auto observer		= std::make_shared<DataRecordingObserver>();
+		auto candidate_pair = ReceiveOnValidatedPair(ice_socket.GetSocket(), pair, observer, WrapInChannelData(channel_number, payload));
+		ASSERT_NE(candidate_pair, nullptr);
+
+		ASSERT_EQ(observer->received_payloads.size(), 1u);
+		EXPECT_TRUE(observer->received_payloads[0]->IsEqual(payload));
+
+		EXPECT_EQ(candidate_pair->GetTransportType(), IceCandidatePair::TransportType::TurnDataChannel);
+		EXPECT_EQ(candidate_pair->GetTurnChannelNumber(), channel_number);
+	}
+
+	{
+		SCOPED_TRACE("Send Indication");
+
+		auto observer		= std::make_shared<DataRecordingObserver>();
+		auto candidate_pair = ReceiveOnValidatedPair(ice_socket.GetSocket(), pair, observer, WrapInSendIndication(peer_address, payload));
+		ASSERT_NE(candidate_pair, nullptr);
+
+		ASSERT_EQ(observer->received_payloads.size(), 1u);
+		EXPECT_TRUE(observer->received_payloads[0]->IsEqual(payload));
+
+		EXPECT_EQ(candidate_pair->GetTransportType(), IceCandidatePair::TransportType::TurnSendIndication);
+		EXPECT_TRUE(candidate_pair->GetTurnPeerAddress() == peer_address);
+	}
+}
+
+// A TURN message inside a TURN payload is dropped, and the pair keeps the framing of the outer message
+TEST_F(IcePortTest, NestedTurnPayloadIsDropped)
+{
+	IceUdpSocket ice_socket;
+	ASSERT_TRUE(ice_socket.Open());
+
+	const uint16_t outer_channel_number = 0x4000;
+	const uint16_t inner_channel_number = 0x4001;
+
+	auto pair				= Pair(ice_socket.Port(), 20000);
+	auto outer_peer_address = ov::SocketAddress::CreateAndGetFirst("127.0.0.1", 30000);
+	auto inner_peer_address = ov::SocketAddress::CreateAndGetFirst("127.0.0.1", 30001);
+	auto payload			= MakeRtpPayload();
+
+	struct NestedPacket
+	{
+		const char *description;
+		std::shared_ptr<const ov::Data> datagram;
+		IceCandidatePair::TransportType outer_transport_type;
+	};
+
+	const std::vector<NestedPacket> nested_packets = {
+		{"ChannelData in ChannelData", WrapInChannelData(outer_channel_number, WrapInChannelData(inner_channel_number, payload)), IceCandidatePair::TransportType::TurnDataChannel},
+		{"Send Indication in ChannelData", WrapInChannelData(outer_channel_number, WrapInSendIndication(inner_peer_address, payload)), IceCandidatePair::TransportType::TurnDataChannel},
+		{"Send Indication in Send Indication", WrapInSendIndication(outer_peer_address, WrapInSendIndication(inner_peer_address, payload)), IceCandidatePair::TransportType::TurnSendIndication},
+		{"ChannelData in Send Indication", WrapInSendIndication(outer_peer_address, WrapInChannelData(inner_channel_number, payload)), IceCandidatePair::TransportType::TurnSendIndication},
+	};
+
+	for (const auto &nested_packet : nested_packets)
+	{
+		SCOPED_TRACE(nested_packet.description);
+
+		auto observer		= std::make_shared<DataRecordingObserver>();
+		auto candidate_pair = ReceiveOnValidatedPair(ice_socket.GetSocket(), pair, observer, nested_packet.datagram);
+		ASSERT_NE(candidate_pair, nullptr);
+
+		EXPECT_TRUE(observer->received_payloads.empty());
+
+		EXPECT_EQ(candidate_pair->GetTransportType(), nested_packet.outer_transport_type);
+		if (nested_packet.outer_transport_type == IceCandidatePair::TransportType::TurnDataChannel)
+		{
+			EXPECT_EQ(candidate_pair->GetTurnChannelNumber(), outer_channel_number);
+		}
+		else
+		{
+			EXPECT_TRUE(candidate_pair->GetTurnPeerAddress() == outer_peer_address);
+		}
+	}
 }

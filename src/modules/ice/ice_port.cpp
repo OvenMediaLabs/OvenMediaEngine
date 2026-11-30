@@ -1079,6 +1079,13 @@ void IcePort::OnApplicationPacketReceived(const std::shared_ptr<ov::Socket> &rem
 
 void IcePort::OnChannelDataPacketReceived(const std::shared_ptr<ov::Socket> &remote, const ov::SocketAddressPair &address_pair, GateInfo &gate_info, const std::shared_ptr<const ov::Data> &data)
 {
+	// A payload taken out of a TURN message is never another TURN message
+	if (gate_info.input_method != GateInfo::GateType::DIRECT)
+	{
+		logtt("Dropping a ChannelData message nested in a TURN payload (%s)", address_pair.ToString().CStr());
+		return;
+	}
+
 	ChannelDataMessage message;
 
 	if (message.Load(data) == false)
@@ -1693,6 +1700,13 @@ bool IcePort::OnReceivedTurnAllocateRequest(const std::shared_ptr<ov::Socket> &r
 
 bool IcePort::OnReceivedTurnSendIndication(const std::shared_ptr<ov::Socket> &remote, const ov::SocketAddressPair &address_pair, GateInfo &gate_info, const StunMessage &message)
 {
+	// A payload taken out of a TURN message is never another TURN message
+	if (gate_info.input_method != GateInfo::GateType::DIRECT)
+	{
+		logtt("Dropping a Send Indication nested in a TURN payload (%s)", address_pair.ToString().CStr());
+		return false;
+	}
+
 	auto xor_peer_attribute = message.GetAttribute<StunXorPeerAddressAttribute>(StunAttributeType::XorPeerAddress);
 	if (xor_peer_attribute == nullptr)
 	{
