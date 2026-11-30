@@ -737,10 +737,7 @@ namespace http
 
 		void HttpClient::PostProcess()
 		{
-			// The body grows as data arrives, so a `Content-Length` the peer claims must not size the allocation
-			constexpr size_t MAX_PREALLOCATED_BODY_SIZE = 1 * 1024 * 1024;
-
-			const auto preallocated_size				= std::min<size_t>(_parser.GetContentLength(), MAX_PREALLOCATED_BODY_SIZE);
+			const auto preallocated_size = std::min<size_t>(_parser.GetContentLength(), MAX_PREALLOCATED_BODY_SIZE);
 
 			logtt("Allocating %zu bytes for receiving response data", preallocated_size);
 

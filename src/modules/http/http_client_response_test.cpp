@@ -13,10 +13,14 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <string>
 #include <thread>
 
 #include "client/http_client.h"
+#include "client/http_client_v2.h"
+#include "client/interceptors/http_client_memory_interceptor.h"
 
 namespace
 {
@@ -97,5 +101,30 @@ TEST(HttpClientResponseTest, SurvivesHugeResponseContentLength)
 			});
 
 		EXPECT_TRUE(called.load()) << content_length;
+	}
+}
+
+TEST(HttpClientResponseTest, V2SurvivesHugeResponseContentLength)
+{
+	for (const std::string content_length : {"9223372036854775808", "18446744073709551615"})
+	{
+		OneShotServer server(content_length);
+
+		auto client = http::clnt::HttpClientV2::Create();
+		client->SetBlockingMode(ov::BlockingMode::NonBlocking);
+		client->SetConnectionTimeout(3000);
+		client->SetRecvTimeout(3000);
+
+		std::promise<void> finished;
+		auto interceptor = std::make_shared<http::clnt::HttpClientMemoryInterceptor>();
+		interceptor->SetDownloadCallback(
+			[&finished](const std::shared_ptr<const http::clnt::ResponseInfo> &, const std::shared_ptr<ov::Data> &, const std::shared_ptr<const ov::Error> &) {
+				finished.set_value();
+			});
+		client->AddInterceptor(interceptor);
+
+		client->Request(ov::String::FormatString("http://127.0.0.1:%u/", server.GetPort()));
+
+		EXPECT_EQ(finished.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready) << content_length;
 	}
 }
