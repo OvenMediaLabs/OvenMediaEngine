@@ -737,9 +737,14 @@ namespace http
 
 		void HttpClient::PostProcess()
 		{
-			logtt("Allocating %zu bytes for receiving response data", _parser.GetContentLength());
+			// The body grows as data arrives, so a `Content-Length` the peer claims must not size the allocation
+			constexpr size_t MAX_PREALLOCATED_BODY_SIZE = 1 * 1024 * 1024;
 
-			_response_body = std::make_shared<ov::Data>(_parser.GetContentLength());
+			const auto preallocated_size				= std::min<size_t>(_parser.GetContentLength(), MAX_PREALLOCATED_BODY_SIZE);
+
+			logtt("Allocating %zu bytes for receiving response data", preallocated_size);
+
+			_response_body		 = std::make_shared<ov::Data>(preallocated_size);
 
 			_is_chunked_transfer = (_parser.GetHeader("TRANSFER-ENCODING") == "chunked");
 
