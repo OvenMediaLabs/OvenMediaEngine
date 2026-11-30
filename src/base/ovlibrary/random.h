@@ -55,6 +55,8 @@ namespace ov
 
 		static ov::String GenerateString(uint32_t length);
 		static ov::String GenerateNumberString(uint32_t length);
+		// For a key that must not be guessable, such as a session URL
+		static ov::String GenerateSecureString(uint32_t length);
 
 		static void Fill(void *buffer, size_t length);
 	};
