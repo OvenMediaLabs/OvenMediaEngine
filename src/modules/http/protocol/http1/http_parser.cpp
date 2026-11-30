@@ -8,6 +8,8 @@
 //==============================================================================
 #include "http_parser.h"
 
+#include <limits>
+
 #include "../http_protocol_private.h"
 
 namespace http
@@ -155,9 +157,13 @@ namespace http
 
 				if ((status_code == StatusCode::OK) && _has_content_length)
 				{
-					// An invalid length, or one that overflows 64 bits, leaves the message framing unknown (RFC 9112 6.3)
+					// An invalid length, or one that overflows `size_t`, leaves the message framing unknown (RFC 9112 6.3)
 					uint64_t content_length = 0;
-					if (ParseContentLength(*content_length_header, content_length) == false)
+					if ((ParseContentLength(*content_length_header, content_length) == false) ||
+						// Always false where `size_t` is 64 bits.
+						// On a 32-bit `size_t`, the cast below would truncate the value,
+						// which breaks the message framing and the body limit check.
+						(content_length > std::numeric_limits<size_t>::max()))
 					{
 						logtw("Invalid Content-Length: %s", content_length_header->CStr());
 						return StatusCode::BadRequest;
