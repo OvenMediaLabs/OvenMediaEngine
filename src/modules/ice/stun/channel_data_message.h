@@ -29,6 +29,13 @@ public:
 
 	bool SetPacket(uint16_t channel_number, const std::shared_ptr<const ov::Data> &data)
 	{
+		// `Length` is 16 bits wide, so a larger payload cannot be framed.
+		if (data->GetLength() > std::numeric_limits<uint16_t>::max())
+		{
+			_last_error_code = LastErrorCode::INVALID_DATA;
+			return false;
+		}
+
 		_channel_number = channel_number;
 		
 		_data_length = data->GetLength();

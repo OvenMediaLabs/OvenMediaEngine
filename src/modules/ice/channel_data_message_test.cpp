@@ -140,10 +140,29 @@ TEST(ChannelDataMessage, SetPacketNearUint16Limit)
 	}
 }
 
+// A payload that does not fit the 16-bit Length field is rejected and no packet is built.
+TEST(ChannelDataMessage, SetPacketRejectsPayloadOverUint16Limit)
+{
+	for (const size_t length : {static_cast<size_t>(MAX_LENGTH) + 1, static_cast<size_t>(MAX_LENGTH) + 4, static_cast<size_t>(100000)})
+	{
+		SCOPED_TRACE(::testing::Message() << "Length=" << length);
+
+		std::vector<uint8_t> payload(length);
+		auto data = std::make_shared<const ov::Data>(payload.data(), payload.size());
+
+		ChannelDataMessage message;
+		EXPECT_FALSE(message.SetPacket(CHANNEL_NUMBER, data));
+		EXPECT_EQ(message.GetPacket(), nullptr);
+
+		ChannelDataMessage constructed(CHANNEL_NUMBER, data);
+		EXPECT_EQ(constructed.GetPacket(), nullptr);
+	}
+}
+
 // TURN/TCP: a partial ChannelData frame is kept until the rest arrives.
 TEST(IceTcpDemultiplexer, ChannelDataWithPartialFrameWaitsForMoreData)
 {
-	for (uint32_t length_field = 0xFFFD; length_field <= MAX_LENGTH; length_field++)
+	for (uint32_t length_field = MIN_PADDED_OVERFLOW_LENGTH; length_field <= MAX_LENGTH; length_field++)
 	{
 		SCOPED_TRACE(::testing::Message() << "Length=0x" << std::hex << length_field);
 
