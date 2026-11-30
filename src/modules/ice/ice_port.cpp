@@ -523,7 +523,7 @@ session_id_t IcePort::IssueUniqueSessionId()
 	return _session_id_counter++;
 }
 
-void IcePort::AddSession(const std::shared_ptr<IcePortObserver> &observer, session_id_t session_id, IceSession::Role role,
+bool IcePort::AddSession(const std::shared_ptr<IcePortObserver> &observer, session_id_t session_id, IceSession::Role role,
 						 const std::shared_ptr<const SessionDescription> &local_sdp, const std::shared_ptr<const SessionDescription> &peer_sdp,
 						 int expired_ms, uint64_t life_time_epoch_ms, std::any user_data)
 {
@@ -544,7 +544,7 @@ void IcePort::AddSession(const std::shared_ptr<IcePortObserver> &observer, sessi
 	{
 		OV_ASSERT(false, "Duplicated session_id: %d", session_id);
 		logte("Duplicated session_id: %d", session_id);
-		return;
+		return false;
 	}
 
 	auto old_state = new_session->GetState();
@@ -555,7 +555,7 @@ void IcePort::AddSession(const std::shared_ptr<IcePortObserver> &observer, sessi
 	{
 		OV_ASSERT(false, "Duplicated ufrag: %s:%s, session_id: %d", local_ufrag.CStr(), peer_ufrag.CStr(), session_id);
 		logte("Duplicated ufrag: %s:%s, session_id: %d", local_ufrag.CStr(), peer_ufrag.CStr(), session_id);
-		return;
+		return false;
 	}
 
 	logti("Added session: %d (ufrag: %s:%s)", session_id, local_ufrag.CStr(), peer_ufrag.CStr());
@@ -591,6 +591,8 @@ void IcePort::AddSession(const std::shared_ptr<IcePortObserver> &observer, sessi
 	{
 		CloseUnusedTcpSocket(socket);
 	}
+
+	return true;
 }
 
 bool IcePort::DisconnectSession(session_id_t session_id)
