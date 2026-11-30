@@ -16,9 +16,19 @@ namespace ov
 		: Error(OPENSSL_ERROR_DOMAIN)
 	{
 		unsigned long error_code = ::ERR_get_error();
+
+		if (error_code == 0)
+		{
+			SetCodeAndMessage(error_code, "No OpenSSL error is queued");
+			return;
+		}
+
 		char buffer[1024];
 
 		::ERR_error_string_n(error_code, buffer, OV_COUNTOF(buffer));
+
+		// The oldest entry is the innermost cause; the rest must not leak into later errors on this thread
+		::ERR_clear_error();
 
 		SetCodeAndMessage(error_code, buffer);
 	}
@@ -29,14 +39,24 @@ namespace ov
 	}
 
 	OpensslError::OpensslError(SSL *ssl, int result)
-		: OpensslError()
+		: Error(OPENSSL_ERROR_DOMAIN)
 	{
-		auto ssl_error = ::SSL_get_error(ssl, result);
+		// SSL_get_error() inspects the error queue, so it runs before the queue is read and cleared
+		auto ssl_error			 = ::SSL_get_error(ssl, result);
+		unsigned long error_code = ::ERR_get_error();
 
-		char buffer[1024];
+		if (error_code != 0)
+		{
+			char buffer[1024];
 
-		::ERR_error_string_n(ssl_error, buffer, OV_COUNTOF(buffer));
+			::ERR_error_string_n(error_code, buffer, OV_COUNTOF(buffer));
+			::ERR_clear_error();
 
-		SetCodeAndMessage(ssl_error, buffer);
+			SetCodeAndMessage(ssl_error, buffer);
+		}
+		else
+		{
+			SetCodeAndMessage(ssl_error, String::FormatString("SSL_get_error() returned %d", ssl_error));
+		}
 	}
 }  // namespace ov
