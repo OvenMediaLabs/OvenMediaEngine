@@ -8,6 +8,7 @@
 //==============================================================================
 #pragma once
 
+#include <atomic>
 #include <mutex>
 
 #include "http_request.h"
@@ -108,7 +109,8 @@ namespace http
 
 		private:
 			std::shared_ptr<HttpConnection> _connection = nullptr;
-			Status _status = Status::None;
+			// The socket thread (`Release()` of a reset stream) and a publisher thread both write the status
+			std::atomic<Status> _status = Status::None;
 			bool _keep_alive = true; // HTTP/1.1 default
 			// The extra is read from other threads, such as a scan over every connection
 			mutable std::mutex _extra_mutex;

@@ -39,7 +39,7 @@ namespace http
 
 		HttpExchange::HttpExchange(const std::shared_ptr<HttpExchange> &exchange)
 		{
-			_status = exchange->_status;
+			_status = exchange->_status.load();
 			_connection = exchange->_connection;
 			_extra = exchange->GetExtra();
 			_keep_alive = exchange->_keep_alive;
