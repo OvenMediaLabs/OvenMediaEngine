@@ -46,10 +46,16 @@ bool SessionDescription::UpdateData(ov::String &sdp)
 	);
 
 	// Append all media lines to a=group:BUNDLE (Currently, OME only supports BUNDLE only)
+	// A rejected media line (port 0) is left out of the groups (RFC 9143 section 7.3.3)
 	sdp += "a=group:BUNDLE";
 
 	for(auto &media_description : _media_list)
 	{
+		if (media_description->GetPort() == 0)
+		{
+			continue;
+		}
+
 		sdp.AppendFormat(" %s", media_description->GetMid().value_or("").CStr());
 	}
 
@@ -57,6 +63,11 @@ bool SessionDescription::UpdateData(ov::String &sdp)
 	sdp += "a=group:LS";
 	for(auto &media_description : _media_list)
 	{
+		if (media_description->GetPort() == 0)
+		{
+			continue;
+		}
+
 		sdp.AppendFormat(" %s", media_description->GetMid().value_or("").CStr());
 	}
 
