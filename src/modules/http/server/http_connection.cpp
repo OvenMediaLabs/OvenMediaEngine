@@ -535,6 +535,33 @@ namespace http
 			{
 				logtt("HTTP/2 Frame Received : %s", _http2_frame->ToString().CStr());
 
+				// A header block is followed only by `CONTINUATION` frames of the same stream until `END_HEADERS` (RFC 9113 6.2, 6.10),
+				// so the connection holds at most one unfinished header block
+				const auto frame_type = _http2_frame->GetType();
+				if (_open_header_block_stream_id != 0)
+				{
+					if ((frame_type != Http2Frame::Type::Continuation) || (_http2_frame->GetStreamId() != _open_header_block_stream_id))
+					{
+						logtw("%s : A frame other than a CONTINUATION of stream %u was received while its header block is open", ToString().CStr(), _open_header_block_stream_id);
+						CloseWithGoAway(Http2Frame::ErrorCode::ProtocolError);
+						return -1;
+					}
+				}
+				else if (frame_type == Http2Frame::Type::Continuation)
+				{
+					// The header block of the frame is lost, so the HPACK state of the connection cannot be trusted
+					logtw("%s : A CONTINUATION frame was received without an open header block", ToString().CStr());
+					CloseWithGoAway(Http2Frame::ErrorCode::ProtocolError);
+					return -1;
+				}
+
+				if ((frame_type == Http2Frame::Type::Headers) || (frame_type == Http2Frame::Type::Continuation))
+				{
+					// `HEADERS` and `CONTINUATION` use the same bit for `END_HEADERS`
+					const auto end_headers		 = (_http2_frame->GetFlags() & static_cast<uint8_t>(Http2HeadersFrame::Flags::EndHeaders)) != 0;
+					_open_header_block_stream_id = end_headers ? 0 : _http2_frame->GetStreamId();
+				}
+
 				if (_http2_frame->GetStreamId() == 0)
 				{
 					switch (_http2_frame->GetType())
@@ -594,16 +621,6 @@ namespace http
 				}
 				else
 				{
-					// A stream over the limit is refused once its header block is decoded,
-					// so the connection is closed only when streams that stay open pile up, such as unfinished header blocks.
-					if (_http_stream_map.size() > h2::HttpStream::MAX_CONCURRENT_STREAMS * 2)
-					{
-						logtw("%s : Too many concurrent streams (limit: %u)", ToString().CStr(), h2::HttpStream::MAX_CONCURRENT_STREAMS);
-						lock.unlock();
-						CloseWithGoAway(Http2Frame::ErrorCode::EnhanceYourCalm);
-						return -1;
-					}
-
 					stream = std::make_shared<h2::HttpStream>(GetSharedPtr(), _http2_frame->GetStreamId());
 
 					if (_http2_frame->GetStreamId() <= _last_client_stream_id)

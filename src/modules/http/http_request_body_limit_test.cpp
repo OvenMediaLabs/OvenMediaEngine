@@ -21,7 +21,6 @@
 #include <memory>
 #include <string>
 
-#include "http_server_test_util.h"
 #include "server/http_default_interceptor.h"
 #include "server/http_exchange.h"
 #include "server/http_request.h"
@@ -104,7 +103,10 @@ namespace
 
 		void TearDown() override
 		{
-			http_test::StopServer(_server);
+			if (_server != nullptr)
+			{
+				_server->Stop();
+			}
 		}
 
 		// Sends a POST whose `Content-Length` is `declared`, writes up to `send` body bytes, and returns the status code
@@ -133,13 +135,14 @@ namespace
 			const std::string chunk(64 * 1024, 'A');
 			for (size_t sent = 0; sent < send;)
 			{
-				const auto length = std::min(chunk.size(), send - sent);
-				if (::send(fd, chunk.data(), length, MSG_NOSIGNAL) <= 0)
+				const auto length  = std::min(chunk.size(), send - sent);
+				const auto written = ::send(fd, chunk.data(), length, MSG_NOSIGNAL);
+				if (written <= 0)
 				{
 					// The server may close the connection once the limit is exceeded
 					break;
 				}
-				sent += length;
+				sent += written;
 			}
 
 			char response[64]	= {0};

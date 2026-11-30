@@ -12,22 +12,27 @@
 #include <config/config_manager.h>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "hpack/decoder.h"
-#include "http_server_test_util.h"
 #include "protocol/http2/http2_frame.h"
 #include "server/http2/http2_stream.h"
 #include "server/http_default_interceptor.h"
@@ -91,6 +96,47 @@ namespace
 		{
 			return false;
 		}
+	}
+
+	// Writes a self-signed certificate for `localhost` and its private key as `cert.pem` and `key.pem` in `directory`
+	bool CreateSelfSignedCertificate(const std::string &directory)
+	{
+		std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> key_context(EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr), EVP_PKEY_CTX_free);
+		EVP_PKEY *generated_key = nullptr;
+		if ((key_context == nullptr) ||
+			(EVP_PKEY_keygen_init(key_context.get()) <= 0) ||
+			(EVP_PKEY_CTX_set_rsa_keygen_bits(key_context.get(), 2048) <= 0) ||
+			(EVP_PKEY_keygen(key_context.get(), &generated_key) <= 0))
+		{
+			return false;
+		}
+		std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(generated_key, EVP_PKEY_free);
+
+		std::unique_ptr<X509, decltype(&X509_free)> certificate(X509_new(), X509_free);
+		if (certificate == nullptr)
+		{
+			return false;
+		}
+
+		auto *name = X509_get_subject_name(certificate.get());
+		if ((X509_set_version(certificate.get(), 2) != 1) ||
+			(ASN1_INTEGER_set(X509_get_serialNumber(certificate.get()), 1) != 1) ||
+			(X509_gmtime_adj(X509_getm_notBefore(certificate.get()), 0) == nullptr) ||
+			(X509_gmtime_adj(X509_getm_notAfter(certificate.get()), 24 * 60 * 60) == nullptr) ||
+			(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>("localhost"), -1, -1, 0) != 1) ||
+			(X509_set_issuer_name(certificate.get(), name) != 1) ||
+			(X509_set_pubkey(certificate.get(), key.get()) != 1) ||
+			(X509_sign(certificate.get(), key.get(), EVP_sha256()) <= 0))
+		{
+			return false;
+		}
+
+		std::unique_ptr<FILE, decltype(&fclose)> key_file(fopen((directory + "/key.pem").c_str(), "w"), fclose);
+		std::unique_ptr<FILE, decltype(&fclose)> certificate_file(fopen((directory + "/cert.pem").c_str(), "w"), fclose);
+
+		return (key_file != nullptr) && (certificate_file != nullptr) &&
+			   (PEM_write_PrivateKey(key_file.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr) == 1) &&
+			   (PEM_write_X509(certificate_file.get(), certificate.get()) == 1);
 	}
 
 	// HPACK string literal without Huffman coding (RFC 7541 5.2)
@@ -417,6 +463,22 @@ namespace
 	class Http2LimitTest : public ::testing::Test
 	{
 	protected:
+		// Generating an RSA key takes a while, so the certificate is created once for the suite
+		static void SetUpTestSuite()
+		{
+			char directory[] = "/tmp/ome_http2_limit_test_cert_XXXXXX";
+			ASSERT_NE(::mkdtemp(directory), nullptr);
+			_certificate_directory = directory;
+
+			ASSERT_TRUE(CreateSelfSignedCertificate(_certificate_directory));
+		}
+
+		static void TearDownTestSuite()
+		{
+			std::filesystem::remove_all(_certificate_directory);
+			_certificate_directory.clear();
+		}
+
 		void SetUp() override
 		{
 			char directory[] = "/tmp/ome_http2_limit_test_XXXXXX";
@@ -425,12 +487,11 @@ namespace
 
 			ASSERT_TRUE(LoadServerConfig(_directory));
 
-			const auto command = "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -keyout " + _directory + "/key.pem -out " + _directory + "/cert.pem 2>/dev/null";
-			ASSERT_EQ(std::system(command.c_str()), 0);
+			ASSERT_FALSE(_certificate_directory.empty());
 
 			Json::Value tls_json;
-			tls_json["certPath"] = _directory + "/cert.pem";
-			tls_json["keyPath"]	 = _directory + "/key.pem";
+			tls_json["certPath"] = _certificate_directory + "/cert.pem";
+			tls_json["keyPath"]	 = _certificate_directory + "/key.pem";
 			cfg::cmn::Tls tls;
 			tls.SetItemName(cfg::ItemName("TLS"));
 			tls.FromJson(tls_json);
@@ -472,7 +533,10 @@ namespace
 				_deferred_exchange.reset();
 			}
 
-			http_test::StopServer(_server);
+			if (_server != nullptr)
+			{
+				_server->Stop();
+			}
 			std::filesystem::remove_all(_directory);
 		}
 
@@ -502,6 +566,7 @@ namespace
 			return false;
 		}
 
+		inline static std::string _certificate_directory;
 		std::string _directory;
 		uint16_t _port = 0;
 		std::shared_ptr<http::svr::HttpsServer> _server;
@@ -680,29 +745,49 @@ TEST_F(Http2LimitTest, RefusesStreamOverConcurrentLimit)
 	EXPECT_EQ(served.Status(), 200);
 }
 
-// Header blocks that never end keep their streams in the map, so refused streams cannot pile up without bound.
-TEST_F(Http2LimitTest, ClosesConnectionWhenRefusedStreamsPileUp)
+// Refused streams leave the stream map, so refusing them again and again never closes the connection.
+TEST_F(Http2LimitTest, KeepsConnectionWhenManyStreamsAreRefused)
 {
 	Http2Client client;
 	ASSERT_TRUE(client.Connect(_port));
 
 	const auto fields  = RequestFields("POST") + LiteralField("content-length", "10");
 	uint32_t stream_id = 1;
-	for (uint32_t i = 0; i < http::svr::h2::HttpStream::MAX_CONCURRENT_STREAMS; i++, stream_id += 2)
+	for (uint32_t i = 0; i < http::svr::h2::HttpStream::MAX_CONCURRENT_STREAMS * 3; i++, stream_id += 2)
 	{
 		ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, stream_id, fields)));
 	}
-	for (uint32_t i = 0; i <= http::svr::h2::HttpStream::MAX_CONCURRENT_STREAMS; i++, stream_id += 2)
-	{
-		if (client.Send(MakeFrame(TYPE_HEADERS, 0, stream_id, RequestFields("GET"))) == false)
-		{
-			break;
-		}
-	}
+	ASSERT_TRUE(client.Send(Ping()));
 
-	const auto reply = client.Receive(Never);
-	EXPECT_TRUE(reply.closed);
-	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::EnhanceYourCalm));
+	const auto reply = client.Receive(HasPingAck);
+	EXPECT_FALSE(reply.closed);
+	EXPECT_EQ(reply.Count(TYPE_RST_STREAM), http::svr::h2::HttpStream::MAX_CONCURRENT_STREAMS * 2);
+}
+
+// While a header block is open, the next frame must be a `CONTINUATION` of the same stream (RFC 9113 6.2, 6.10).
+TEST_F(Http2LimitTest, ClosesConnectionOnOtherFrameWhileHeaderBlockIsOpen)
+{
+	const std::vector<std::string> interleaved_frames = {
+		MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, RequestFields("GET")),
+		MakeFrame(TYPE_HEADERS, 0, 3, RequestFields("GET")),
+		MakeFrame(TYPE_CONTINUATION, FLAG_END_HEADERS, 3, LiteralField("x-other", "1")),
+		MakeFrame(TYPE_DATA, FLAG_END_STREAM, 1, "a"),
+		MakeFrame(TYPE_WINDOW_UPDATE, 0, 0, std::string("\x00\x00\x00\x01", 4)),
+		Ping()};
+
+	for (const auto &frame : interleaved_frames)
+	{
+		Http2Client client;
+		ASSERT_TRUE(client.Connect(_port));
+
+		ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, 0, 1, RequestFields("GET"))));
+		ASSERT_TRUE(client.Send(frame));
+
+		const auto reply = client.Receive(Never);
+		EXPECT_TRUE(reply.closed);
+		EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::ProtocolError));
+		EXPECT_EQ(_handler_calls.load(), 0u);
+	}
 }
 
 // Trailers that arrive after the stream was rejected are decoded for the HPACK state and then dropped.
@@ -950,12 +1035,13 @@ TEST_F(Http2LimitTest, GoAwayKeepsNewerStreamsOfOlderFailingStream)
 	Http2Client client;
 	ASSERT_TRUE(client.Connect(_port));
 
-	// Stream 1 keeps its header block open, and stream 3 is handled completely meanwhile
-	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, 0, 1, RequestFields("GET"))));
+	// Stream 1 stays open for a body, and stream 3 is handled completely meanwhile
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS, 1, RequestFields("POST") + LiteralField("content-length", "4"))));
 	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, RequestFields("GET"))));
 	EXPECT_EQ(client.Receive(HasStatus).Status(), 200);
 
-	// The header block of stream 1 outgrows the limit
+	// The trailer block of stream 1 outgrows the limit
+	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, 0, 1, "")));
 	const std::string fragment(MAX_FRAME_PAYLOAD, 'A');
 	for (size_t sent = 0; sent <= HEADER_LIST_LIMIT; sent += fragment.size())
 	{
@@ -1127,8 +1213,6 @@ TEST_F(Http2LimitTest, ReleaseOfResetStreamKeepsStreamWithSameId)
 
 	// Late `HEADERS` with the same id open an unfinished header block of a stream that is only decoded and dropped
 	ASSERT_TRUE(client.Send(MakeFrame(TYPE_HEADERS, 0, 1, RequestFields("GET"))));
-	ASSERT_TRUE(client.Send(Ping()));
-	ASSERT_TRUE(client.Receive(HasPingAck).HasPingAck());
 
 	std::shared_ptr<http::svr::HttpExchange> exchange;
 	{
@@ -1136,7 +1220,14 @@ TEST_F(Http2LimitTest, ReleaseOfResetStreamKeepsStreamWithSameId)
 		exchange = _deferred_exchange;
 	}
 	ASSERT_NE(exchange, nullptr);
-	exchange->Release();
+
+	// Nothing but a `CONTINUATION` may follow an open header block, so the test cannot ping to learn when the server has handled the `HEADERS`.
+	// `Release()` is repeated instead, which keeps it harmless to call again, so that some call runs after that.
+	for (int i = 0; i < 20; i++)
+	{
+		exchange->Release();
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
 
 	ASSERT_TRUE(client.Send(MakeFrame(TYPE_CONTINUATION, FLAG_END_HEADERS, 1, "")));
 	ASSERT_TRUE(client.Send(Ping()));

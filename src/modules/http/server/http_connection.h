@@ -139,6 +139,8 @@ namespace http
 			std::shared_ptr<Http2Frame> _http2_frame = nullptr;
 			// The greatest stream id the peer has opened
 			uint32_t _last_client_stream_id = 0;
+			// The stream whose header block has not ended yet, 0 if there is none
+			uint32_t _open_header_block_stream_id = 0;
 			// Stream Identifier, HttpExchange
 			std::map<uint32_t, std::shared_ptr<h2::HttpStream>> _http_stream_map;
 			// mutex

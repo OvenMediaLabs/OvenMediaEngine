@@ -82,6 +82,8 @@ namespace http
 			ov::String _server_short_name;
 			mutable std::mutex _physical_port_mutex;
 			std::shared_ptr<PhysicalPort> _physical_port = nullptr;
+			// Logs read the address from here because `Stop()` clears `_physical_port` while callbacks of its clients may still run
+			ov::SocketAddress _address;
 
 			std::shared_mutex _client_list_mutex;
 			ClientList _connection_list;

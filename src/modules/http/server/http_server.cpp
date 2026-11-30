@@ -42,6 +42,7 @@ namespace http
 			}
 
 			_http2_enabled = enable_http2;
+			_address	   = address;
 
 			auto manager = PhysicalPortManager::GetInstance();
 
@@ -53,7 +54,14 @@ namespace http
 				{
 					_physical_port = physical_port;
 
-					_repeater.Push(std::bind(&HttpServer::Repeater, this, std::placeholders::_1), 5 * 1000);
+					// The queue is shared and keeps the task after `Stop()`, so the task must not own or outlive the server
+					std::weak_ptr<HttpServer> weak_server = GetSharedPtr();
+					auto repeater_task = [weak_server](void *parameter) -> ov::DelayQueueAction {
+						const auto server = weak_server.lock();
+						return (server != nullptr) ? server->Repeater(parameter) : ov::DelayQueueAction::Stop;
+					};
+
+					_repeater.Push(repeater_task, 5 * 1000);
 					_repeater.Start();
 
 					return true;
@@ -146,7 +154,7 @@ namespace http
 
 		std::shared_ptr<HttpConnection> HttpServer::ProcessConnect(const std::shared_ptr<ov::Socket> &remote)
 		{
-			logti("Client(%s) is connected on %s", remote->ToString().CStr(), _physical_port->GetAddress().ToString().CStr());
+			logti("Client(%s) is connected on %s", remote->ToString().CStr(), _address.ToString().CStr());
 
 			auto client_socket = std::dynamic_pointer_cast<ov::ClientSocket>(remote);
 			if (client_socket == nullptr)
@@ -214,14 +222,14 @@ namespace http
 			{
 				connection->Close(reason);
 				logti("Client(%s) has been disconnected by %s",
-					  remote->ToString().CStr(), _physical_port->GetAddress().ToString().CStr());
+					  remote->ToString().CStr(), _address.ToString().CStr());
 			}
 			// It comes from PhysicalPort::Close()
 			else
 			{
 				connection->Close(reason);
 				logti("Client(%s) has disconnected from %s",
-					  remote->ToString().CStr(), _physical_port->GetAddress().ToString().CStr());
+					  remote->ToString().CStr(), _address.ToString().CStr());
 			}
 		}
 
