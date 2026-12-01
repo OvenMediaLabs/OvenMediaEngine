@@ -29,6 +29,9 @@ namespace ov
 	{
 		bool result = true;
 
+		// Callers read the error queue when this fails, so drop entries left by earlier work on this thread
+		::ERR_clear_error();
+
 		// Create BIO
 		result		= result && PrepareBio(callback);
 		// Create SSL
@@ -46,7 +49,10 @@ namespace ov
 	{
 		if (_ssl != nullptr)
 		{
+			// SSL_shutdown() can fail (for example, once the peer has gone), and nobody reads that failure
+			::ERR_set_mark();
 			::SSL_shutdown(_ssl);
+			::ERR_pop_to_mark();
 			::SSL_free(_ssl);
 			_ssl = nullptr;
 		}
@@ -64,7 +70,9 @@ namespace ov
 	{
 		if (_ssl != nullptr)
 		{
+			::ERR_set_mark();
 			::SSL_shutdown(_ssl);
+			::ERR_pop_to_mark();
 		}
 	}
 
@@ -181,6 +189,8 @@ namespace ov
 	{
 		OV_ASSERT2(_ssl != nullptr);
 
+		// SSL_get_error() inspects the thread's error queue,
+		// so every call whose result reaches here starts with an empty queue
 		return ::SSL_get_error(_ssl, code);
 	}
 
@@ -199,6 +209,7 @@ namespace ov
 			return -1;
 		}
 
+		::ERR_clear_error();
 		int result = ::SSL_accept(_ssl);
 
 		switch (result)
@@ -252,6 +263,7 @@ namespace ov
 		//         1: The TLS/SSL handshake was successfully completed, a TLS/SSL connection has been established.
 		//         <0: The TLS/SSL handshake was not successful, because a fatal error occurred either at the protocol level or a connection failure occurred.
 		//             The shutdown was not clean. It can also occur if action is needed to continue the operation for nonblocking BIOs. Call SSL_get_error() with the return value ret to find out the reason.
+		::ERR_clear_error();
 		auto result = ::SSL_connect(_ssl);
 
 		if (result == 1)
@@ -269,6 +281,7 @@ namespace ov
 	{
 		OV_ASSERT2(_ssl != nullptr);
 
+		::ERR_clear_error();
 		int result = ::SSL_read(_ssl, buffer, static_cast<int>(length));
 
 		if (result > 0)
@@ -386,6 +399,7 @@ namespace ov
 		do
 		{
 			// max 16384(2^14)byte write
+			::ERR_clear_error();
 			int result = ::SSL_write(_ssl, (void *)((char *)data + write_size), static_cast<int>(length - write_size));
 
 			if (result <= 0)

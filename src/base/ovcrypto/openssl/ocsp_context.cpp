@@ -12,6 +12,49 @@
 
 namespace ov
 {
+	namespace
+	{
+		String DescribeOpensslError(unsigned long error_code, const char *data, int flags)
+		{
+			char buffer[256];
+			::ERR_error_string_n(error_code, buffer, OV_COUNTOF(buffer));
+
+			String description = buffer;
+
+			if (((flags & ERR_TXT_STRING) != 0) && (data != nullptr) && (data[0] != '\0'))
+			{
+				description.AppendFormat(" (%s)", data);
+			}
+
+			return description;
+		}
+
+		// Only peeks, so the queue and any mark the caller set on it stay intact
+		String PeekOpensslErrors()
+		{
+			const char *data = nullptr;
+			int flags		 = 0;
+
+			const auto oldest = ::ERR_peek_error_data(&data, &flags);
+
+			if (oldest == 0)
+			{
+				return "No OpenSSL error is queued";
+			}
+
+			auto description = DescribeOpensslError(oldest, data, flags);
+
+			const auto newest = ::ERR_peek_last_error_data(&data, &flags);
+
+			if (newest != oldest)
+			{
+				description.AppendFormat("; %s", DescribeOpensslError(newest, data, flags).CStr());
+			}
+
+			return description;
+		}
+	}  // namespace
+
 	OcspContext::OcspContext(SSL_CTX *ssl_ctx, X509 *cert)
 		: _ssl_ctx(ssl_ctx)
 	{
@@ -266,7 +309,7 @@ namespace ov
 
 		if (_response == nullptr)
 		{
-			logte("Error querying OCSP responder");
+			logte("Error querying OCSP responder: %s", PeekOpensslErrors().CStr());
 			_response_code = SSL_TLSEXT_ERR_ALERT_FATAL;
 			return false;
 		}

@@ -48,7 +48,12 @@ namespace ov
 		RaiiPtr<OCSP_RESPONSE> ocsp_response(nullptr, ::OCSP_RESPONSE_free);
 
 		auto cert = ::SSL_get_certificate(ssl);
+
+		// This runs inside the handshake,
+		// so OCSP fetch errors must not make SSL_get_error() report the handshake as failed
+		::ERR_set_mark();
 		auto ocsp_context = _ocsp_cache.ContextForCert(_ssl_ctx, cert);
+		::ERR_pop_to_mark();
 
 		if (ocsp_context != nullptr)
 		{

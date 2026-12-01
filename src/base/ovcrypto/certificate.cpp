@@ -121,6 +121,9 @@ std::shared_ptr<ov::OpensslError> Certificate::Generate()
 		return std::make_shared<ov::OpensslError>("Certificate is already created");
 	}
 
+	// Failures below read the error queue, so drop entries left by earlier work on this thread
+	::ERR_clear_error();
+
 	EVP_PKEY *pkey = MakeKey();
 	if (pkey == nullptr)
 	{

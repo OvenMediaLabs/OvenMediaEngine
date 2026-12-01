@@ -316,6 +316,9 @@ namespace ov
 			throw OpensslError("certificate is nullptr");
 		}
 
+		// The failure messages below read the thread's error queue, so drop entries left by earlier work
+		::ERR_clear_error();
+
 		if (::SSL_CTX_use_certificate(_ssl_ctx, certificate->GetCertification()) != 1)
 		{
 			throw OpensslError("Cannot use certificate: %s", OpensslError().What());
@@ -325,7 +328,10 @@ namespace ov
 
 		if (chain_cert_path != nullptr)
 		{
+			// The result is not checked, so its errors must not reach the private key check below
+			::ERR_set_mark();
 			::SSL_CTX_load_verify_file(_ssl_ctx, chain_cert_path);
+			::ERR_pop_to_mark();
 		}
 
 		if (::SSL_CTX_use_PrivateKey(_ssl_ctx, certificate->GetPrivateKey()) != 1)

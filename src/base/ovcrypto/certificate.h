@@ -10,6 +10,7 @@
 
 #include <base/ovlibrary/ovlibrary.h>
 #include <openssl/ec.h>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/store.h>
 
@@ -96,6 +97,9 @@ private:
 		const std::function<T *(int type, const OSSL_STORE_INFO *info, T *previous_value)> &handler,
 		std::function<void(T *instance)> deleter)
 	{
+		// Callers read the error queue when loading fails, so drop entries left by earlier work on this thread
+		::ERR_clear_error();
+
 		auto store_ctx = ov::RaiiPtr<OSSL_STORE_CTX>(
 			::OSSL_STORE_open(pem_file, nullptr, nullptr, nullptr, nullptr),
 			::OSSL_STORE_close);
