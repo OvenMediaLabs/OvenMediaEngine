@@ -8,6 +8,7 @@
 //==============================================================================
 #include "./third_parties.h"
 
+#include <base/ovcrypto/openssl/ocsp_handler.h>
 #include <base/ovcrypto/ovcrypto.h>
 #include <base/ovsocket/ovsocket.h>
 #include <srt/srt.h>
@@ -320,6 +321,8 @@ std::shared_ptr<ov::Error> InitializeOpenSsl()
 
 std::shared_ptr<ov::Error> TerminateOpenSsl()
 {
+	ov::OcspHandler::Terminate();
+
 	if (ov::OpensslManager::GetInstance()->ReleaseOpenSSL())
 	{
 		return nullptr;

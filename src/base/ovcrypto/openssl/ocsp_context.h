@@ -14,26 +14,61 @@
 #include <openssl/ssl.h>
 #include <openssl/store.h>
 
+#include <chrono>
 #include <memory>
+#include <tl/expected.hpp>
 
 namespace ov
 {
+	// Holds the OCSP request for one certificate and the latest stapleable response.
+	// The request is built once from the issuer in a TLS context's store,
+	// so that a fetch thread started by `OcspCache` can query the responder without the caller's `SSL_CTX` or `X509`.
 	class OcspContext
 	{
 	public:
-		static std::shared_ptr<OcspContext> Create(SSL_CTX *ssl_ctx, X509 *cert);
+		// How long a handshake waits for a running fetch when there is no response to staple yet
+		static constexpr std::chrono::milliseconds HANDSHAKE_WAIT_TIMEOUT{1000};
 
-		OcspContext(SSL_CTX *ssl_ctx, X509 *cert);
+	private:
+		static constexpr int HTTP_TIMEOUT_SECONDS	 = 10;
+		// Allowed clock skew when checking thisUpdate/nextUpdate of a response
+		static constexpr long MAX_CLOCK_SKEW_SECONDS = 5 * 60;
 
-		// Get the responder URL from certificate
-		bool ParseOcspUrl(X509 *cert);
+		static constexpr std::chrono::seconds REFRESH_MARGIN{5 * 60};
+		static constexpr std::chrono::seconds MIN_REFRESH_INTERVAL{5 * 60};
+		static constexpr std::chrono::seconds MAX_REFRESH_INTERVAL{60 * 60};
+		// Lifetime of a response without nextUpdate
+		static constexpr std::chrono::seconds DEFAULT_RESPONSE_LIFETIME{4 * 60 * 60};
+		// Longest lifetime taken from nextUpdate, which keeps the expiry time within the clock's range
+		static constexpr std::chrono::seconds MAX_RESPONSE_LIFETIME{30 * 24 * 60 * 60};
 
-		// Create a OCSP query for server certificate
-		bool Request(X509 *cert);
+		// Shortest delay from a successful fetch to the next one, even if the response expires sooner.
+		// Also the floor of the retry delay while a previous response is still valid.
+		static constexpr std::chrono::seconds MIN_FETCH_INTERVAL{60};
+		static constexpr std::chrono::seconds MIN_RETRY_INTERVAL{60};
+		static constexpr std::chrono::seconds MAX_RETRY_INTERVAL{60 * 60};
 
-		bool HasResponse() const;
-		const ov::RaiiPtr<OCSP_RESPONSE> &GetResponse();
-		int GetResponseCode() const;
+		// Handshakes stop waiting for a fetch that started longer ago than this,
+		// so that a fetch stuck where the HTTP timeout does not apply (such as a DNS lookup) delays no handshake.
+		static constexpr std::chrono::seconds MAX_FETCH_WAIT_WINDOW{HTTP_TIMEOUT_SECONDS};
+
+	private:
+		using Clock = std::chrono::steady_clock;
+
+		// The value, or the reason the step failed (logged by the caller)
+		template <typename T>
+		using Result = tl::expected<T, String>;
+
+		struct ValidResponse
+		{
+			std::shared_ptr<const Data> der;
+			// From now until nextUpdate (or DEFAULT_RESPONSE_LIFETIME without one)
+			std::chrono::seconds lifetime{0};
+			const char *cert_status = nullptr;
+		};
+
+	public:
+		explicit OcspContext(X509 *cert);
 
 		bool IsStatusRequestEnabled() const
 		{
@@ -42,18 +77,25 @@ namespace ov
 
 		static bool IsStatusRequestEnabled(const X509 *cert);
 
-		bool IsExpired(int millisecond_time = (4 * 60 * 60 * 1000)) const
-		{
-			if (IsStatusRequestEnabled() == false)
-			{
-				// Never expire if OCSP stapling is disabled
-				return false;
-			}
+		// Builds the OCSP request with the issuer found in `ssl_ctx`, unless it is already built
+		void PrepareRequest(SSL_CTX *ssl_ctx, X509 *cert);
 
-			auto delta = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - _received_time);
+		// Returns true (and marks a fetch as running, so handshakes may wait for it) if the request is ready,
+		// no fetch is running, the next fetch time has come (retry backoff, or MIN_FETCH_INTERVAL after a success),
+		// and there is no valid response or it is due for refresh.
+		// The caller must then run `Fetch()` on another thread, or call `AbortFetch()`.
+		bool TryBeginFetch();
+		// Queries the responder and stores the result. Blocks up to twice the HTTP timeout (connect, then request),
+		// plus DNS lookup, so it must not run on a TLS I/O thread.
+		void Fetch();
+		// Ends a fetch begun by `TryBeginFetch()` that will not run or did not store a result,
+		// and allows the next one after MIN_RETRY_INTERVAL. Does nothing if no fetch is running.
+		void AbortFetch();
 
-			return (delta.count() >= millisecond_time);
-		}
+		// DER-encoded response to staple, or nullptr if there is none or it has expired.
+		// Without a response, first waits up to `timeout` for a fetch of this certificate that is running,
+		// but not past `MAX_FETCH_WAIT_WINDOW` from its start. Blocks the calling thread meanwhile.
+		std::shared_ptr<const Data> WaitForStapleData(std::chrono::milliseconds timeout) const;
 
 	private:
 		// A wrapper of OPENSSL_free() (OPENSSL_free() is a macro and cannot be used as a function pointer)
@@ -64,7 +106,24 @@ namespace ov
 
 		static bool FindStatusRequestExtension(X509_EXTENSION *ext);
 
-		bool HandleExtensions(SSL *ssl, OCSP_REQUEST *request);
+		// Parses the responder URL of the certificate, or returns false if there is none
+		bool ParseOcspUrl(X509 *cert);
+		Result<void> BuildRequest(SSL_CTX *ssl_ctx, X509 *cert);
+
+		Result<RaiiPtr<OCSP_RESPONSE>> QueryResponder();
+		// Accepts only a successful response for our certificate within its validity period
+		Result<ValidResponse> ValidateResponse(OCSP_RESPONSE *response) const;
+
+		std::shared_ptr<const Data> GetStapleDataLocked() const OV_REQUIRES(_state_mutex);
+
+		// Delay from a successful fetch to the next one:
+		// REFRESH_MARGIN before expiry clamped to [MIN_REFRESH_INTERVAL, MAX_REFRESH_INTERVAL],
+		// or halfway through the lifetime if that comes sooner, and never below MIN_FETCH_INTERVAL.
+		static std::chrono::seconds GetRefreshInterval(std::chrono::seconds lifetime);
+		// Delay from a failed fetch to the next one: doubles from MIN_RETRY_INTERVAL up to MAX_RETRY_INTERVAL.
+		// While the previous response is valid (`remaining_lifetime` > 0),
+		// it is also capped at half the remaining lifetime, but never below MIN_FETCH_INTERVAL.
+		static std::chrono::seconds GetRetryInterval(int failure_count, std::chrono::seconds remaining_lifetime);
 
 		// Called by OSSL_HTTP_transfer()
 		BIO *OnHttpTlsResponse(BIO *bio, int connect, int detail);
@@ -76,24 +135,40 @@ namespace ov
 		}
 
 	private:
+		// Set in the constructor and immutable afterwards (down to `_ssl_request_ctx`)
 		bool _status_request_enabled = false;
 
 		std::string _url;
 
-		ov::RaiiPtr<char> _host = {nullptr, OpensslFree};
-		ov::RaiiPtr<char> _port = {nullptr, OpensslFree};
-		ov::RaiiPtr<char> _path = {nullptr, OpensslFree};
+		RaiiPtr<char> _host				  = {nullptr, OpensslFree};
+		RaiiPtr<char> _port				  = {nullptr, OpensslFree};
+		RaiiPtr<char> _path				  = {nullptr, OpensslFree};
 
-		bool _use_tls = false;
+		bool _use_tls					  = false;
 
-		SSL_CTX *_ssl_ctx = nullptr;
 		// Used to request to OCSP responder if the responder URL is HTTPS
-		ov::RaiiPtr<SSL_CTX> _ssl_request_ctx = {nullptr, ::SSL_CTX_free};
+		RaiiPtr<SSL_CTX> _ssl_request_ctx = {nullptr, ::SSL_CTX_free};
 
-		std::chrono::time_point<std::chrono::steady_clock> _received_time;
-
-		ov::RaiiPtr<OCSP_RESPONSE> _response = {nullptr, ::OCSP_RESPONSE_free};
-		// Last error code generated when querying OCSP responder
-		int _response_code = -1;
+		// Fetch state, shared between the TLS threads and the fetch thread
+		mutable Mutex _state_mutex;
+		// Notified when a fetch finishes
+		mutable ConditionVariable _fetch_finished;
+		bool _request_ready OV_GUARDED_BY(_state_mutex)			 = false;
+		bool _request_failure_logged OV_GUARDED_BY(_state_mutex) = false;
+		// Written under `_state_mutex` before `_request_ready` is set, then only read by fetches
+		RaiiPtr<OCSP_CERTID> _cert_id							 = {nullptr, ::OCSP_CERTID_free};
+		RaiiPtr<OCSP_REQUEST> _request							 = {nullptr, ::OCSP_REQUEST_free};
+		std::shared_ptr<const Data> _staple OV_GUARDED_BY(_state_mutex);
+		Clock::time_point _expire_at OV_GUARDED_BY(_state_mutex);
+		Clock::time_point _refresh_at OV_GUARDED_BY(_state_mutex);
+		// No fetch starts before this (retry backoff, or MIN_FETCH_INTERVAL after a success)
+		Clock::time_point _next_fetch_at OV_GUARDED_BY(_state_mutex);
+		int _failure_count OV_GUARDED_BY(_state_mutex)			= 0;
+		// A response shorter-lived than MIN_FETCH_INTERVAL has been warned about, until a normal one arrives
+		bool _short_lifetime_warned OV_GUARDED_BY(_state_mutex) = false;
+		// Between `TryBeginFetch()` and the end of `Fetch()` or `AbortFetch()`.
+		// Handshakes without a response wait for it.
+		bool _fetching OV_GUARDED_BY(_state_mutex)				= false;
+		Clock::time_point _fetch_started_at OV_GUARDED_BY(_state_mutex);
 	};
 }  // namespace ov

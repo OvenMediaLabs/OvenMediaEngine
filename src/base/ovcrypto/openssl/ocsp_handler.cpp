@@ -37,44 +37,68 @@ namespace ov
 		::SSL_CTX_set_tlsext_status_cb(ssl_ctx, &OcspHandler::OnOcspCallback);
 		::SSL_CTX_set_tlsext_status_arg(ssl_ctx, this);
 
-		// Prepare OCSP request for the first certificate
-		// _ocsp_cache.ContextForCert(_ssl_ctx, ::SSL_CTX_get0_certificate(ssl_ctx));
+		const auto cert = ::SSL_CTX_get0_certificate(ssl_ctx);
+		if (cert != nullptr)
+		{
+			try
+			{
+				_ocsp_context = _ocsp_cache.ContextForCert(ssl_ctx, cert);
+			}
+			catch (const std::exception &error)
+			{
+				logte("Could not create the OCSP context of the certificate: %s. OCSP stapling is off for it", error.what());
+				return true;
+			}
+			catch (...)
+			{
+				logte("Could not create the OCSP context of the certificate. OCSP stapling is off for it");
+				return true;
+			}
+
+			if (_ocsp_context->IsStatusRequestEnabled())
+			{
+				// Fetch the response in the background now, so that the first handshakes can staple it
+				_ocsp_cache.ScheduleFetchIfNeeded(_ocsp_context);
+			}
+		}
 
 		return true;
 	}
 
+	void OcspHandler::Terminate()
+	{
+		_ocsp_cache.Stop();
+	}
+
 	int OcspHandler::OnOcspCallbackInternal(SSL *ssl)
 	{
-		RaiiPtr<OCSP_RESPONSE> ocsp_response(nullptr, ::OCSP_RESPONSE_free);
+		// A local reference keeps the context alive during the wait, even if this TLS context is released meanwhile
+		const auto ocsp_context = _ocsp_context;
 
-		auto cert = ::SSL_get_certificate(ssl);
-
-		// This runs inside the handshake,
-		// so OCSP fetch errors must not make SSL_get_error() report the handshake as failed
-		::ERR_set_mark();
-		auto ocsp_context = _ocsp_cache.ContextForCert(_ssl_ctx, cert);
-		::ERR_pop_to_mark();
-
-		if (ocsp_context != nullptr)
+		if ((ocsp_context == nullptr) || (ocsp_context->IsStatusRequestEnabled() == false))
 		{
-			if (ocsp_context->IsStatusRequestEnabled())
-			{
-				if (ocsp_context->HasResponse())
-				{
-					unsigned char *responder = nullptr;
-					auto responder_length = ::i2d_OCSP_RESPONSE(ocsp_context->GetResponse(), &responder);
-
-					if (responder_length > 0)
-					{
-						::SSL_set_tlsext_status_ocsp_resp(ssl, responder, responder_length);
-
-						return SSL_TLSEXT_ERR_OK;
-					}
-				}
-
-				return ocsp_context->GetResponseCode();
-			}
+			return SSL_TLSEXT_ERR_OK;
 		}
+
+		_ocsp_cache.ScheduleFetchIfNeeded(ocsp_context);
+
+		const auto staple = ocsp_context->WaitForStapleData(OcspContext::HANDSHAKE_WAIT_TIMEOUT);
+		if (staple == nullptr)
+		{
+			return SSL_TLSEXT_ERR_OK;
+		}
+
+		// A failed allocation must not leave an error for SSL_get_error() inside the handshake
+		::ERR_set_mark();
+
+		// SSL_set_tlsext_status_ocsp_resp() takes ownership and frees it with OPENSSL_free()
+		const auto response = static_cast<unsigned char *>(::OPENSSL_memdup(staple->GetData(), staple->GetLength()));
+		if (response != nullptr)
+		{
+			::SSL_set_tlsext_status_ocsp_resp(ssl, response, static_cast<long>(staple->GetLength()));
+		}
+
+		::ERR_pop_to_mark();
 
 		return SSL_TLSEXT_ERR_OK;
 	}
