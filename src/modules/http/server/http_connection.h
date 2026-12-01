@@ -32,11 +32,22 @@ namespace http
 
 		class HttpConnection : public ov::EnableSharedFromThis<HttpConnection>
 		{
+		private:
+			// How long `CloseAfterDraining()` keeps discarding the data of the peer before the connection is closed
+			static constexpr int64_t DRAIN_TIMEOUT_MS = 3000;
+
 		public:
 			HttpConnection(const std::shared_ptr<HttpServer> &server, const std::shared_ptr<ov::ClientSocket> &client_socket);
 			
 			void OnDataReceived(const std::shared_ptr<const ov::Data> &data);
 			void Close(PhysicalPortDisconnectReason reason);
+			// Discards the data the peer keeps sending and closes at the first timeout check after `DRAIN_TIMEOUT_MS`,
+			// so a response such as `413` reaches a peer that is still sending its body.
+			void CloseAfterDraining();
+			// Sends `GOAWAY`, then closes the connection.
+			// `rejected_stream_id` is left out of the processed streams only when it is the newest one the peer has opened.
+			// A caller passes `0` for a stream that was already dispatched, as the server may have acted on it.
+			void CloseWithGoAway(prot::h2::Http2Frame::ErrorCode error_code, uint32_t rejected_stream_id = 0);
 
 			void OnExchangeCompleted(const std::shared_ptr<HttpExchange> &exchange);
 
@@ -89,11 +100,19 @@ namespace http
 
 			bool UpgradeToWebSocket(const std::shared_ptr<HttpExchange> &exchange);
 
+			// Returns the stream with id 0, which carries the connection level frames
+			std::shared_ptr<h2::HttpStream> GetControlStream();
 			void InitializeHttp2Connection();
 
+			// Whether the connection is draining, which lasts from `CloseAfterDraining()` until the connection is closed.
+			// The data received in this state is discarded.
+			bool IsDraining() const;
 			void CheckTimeout();
 
-			uint32_t _id = 0;
+			uint32_t _id							  = 0;
+
+			// When `CloseAfterDraining()` started the draining state, which is the epoch if the connection is not draining
+			std::atomic<std::chrono::steady_clock::time_point> _drain_start{};
 
 			// User Data
 			std::any _user_data;
@@ -118,6 +137,10 @@ namespace http
 			Http2Preface _http2_preface;
 			// HTTP/2 Frame
 			std::shared_ptr<Http2Frame> _http2_frame = nullptr;
+			// The greatest stream id the peer has opened
+			uint32_t _last_client_stream_id = 0;
+			// The stream whose header block has not ended yet, 0 if there is none
+			uint32_t _open_header_block_stream_id = 0;
 			// Stream Identifier, HttpExchange
 			std::map<uint32_t, std::shared_ptr<h2::HttpStream>> _http_stream_map;
 			// mutex

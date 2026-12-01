@@ -40,6 +40,9 @@ namespace http
 			class Http2Frame : public ov::EnableSharedFromThis<Http2Frame>
 			{
 			public:
+				// The largest frame payload accepted, which is the initial `SETTINGS_MAX_FRAME_SIZE` (RFC 9113 4.2)
+				static constexpr uint32_t MAX_FRAME_PAYLOAD_SIZE = 16384;
+
 				enum class ParsingState : uint8_t
 				{
 					Init,
@@ -61,6 +64,25 @@ namespace http
 					WindowUpdate = 0x8,
 					Continuation = 0x9,
 					Unknown = 0xA,
+				};
+
+				// Error codes of `RST_STREAM` and `GOAWAY` (RFC 9113 7)
+				enum class ErrorCode : uint32_t
+				{
+					NoError			   = 0x00,
+					ProtocolError	   = 0x01,
+					InternalError	   = 0x02,
+					FlowControlError   = 0x03,
+					SettingsTimeout	   = 0x04,
+					StreamClosed	   = 0x05,
+					FrameSizeError	   = 0x06,
+					RefusedStream	   = 0x07,
+					Cancel			   = 0x08,
+					CompressionError   = 0x09,
+					ConnectError	   = 0x0A,
+					EnhanceYourCalm	   = 0x0B,
+					InadequateSecurity = 0x0C,
+					Http11Required	   = 0x0D,
 				};
 
 				Http2Frame();

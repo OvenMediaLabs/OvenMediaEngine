@@ -54,9 +54,45 @@ namespace http
 
 			bool HttpStream::OnEndHeaders()
 			{
-				// Header Completed
-				if (_request->AppendHeaderData(_header_block) <= 0)
+				if (_disposition != Disposition::Handle)
 				{
+					if (DecodeAndDiscardHeaderBlock() == false)
+					{
+						return false;
+					}
+
+					if (_disposition == Disposition::Refuse)
+					{
+						SendRstStream(Http2Frame::ErrorCode::RefusedStream);
+					}
+
+					Release();
+					return true;
+				}
+
+				if (_request->GetHeaderParingStatus() == StatusCode::OK)
+				{
+					// The request headers are already parsed, so this block holds the trailers
+					if (DecodeAndDiscardHeaderBlock() == false)
+					{
+						return false;
+					}
+
+					// A request that has already ended is not completed a second time by a stray trailer block
+					if ((GetStatus() == Status::Exchanging) && _headers_frame->IS_HTTP2_FRAME_FLAG_ON(Http2HeadersFrame::Flags::EndStream))
+					{
+						return OnEndStream();
+					}
+
+					return true;
+				}
+
+				// Header Completed
+				const auto appended = _request->AppendHeaderData(_header_block);
+				_header_block.reset();
+				if (appended < 0)
+				{
+					CloseOnHeaderDecodeFailure(_request->IsHeaderListTooLarge());
 					return false;
 				}
 
@@ -78,7 +114,35 @@ namespace http
 				// Notify to interceptor
 				OnRequestPrepared();
 
-				if (_headers_frame->IS_HTTP2_FRAME_FLAG_ON(Http2HeadersFrame::Flags::EndStream))
+				const auto end_stream = _headers_frame->IS_HTTP2_FRAME_FLAG_ON(Http2HeadersFrame::Flags::EndStream);
+
+				if (_request->HasConflictingContentLength())
+				{
+					logtw("Conflicting content-length");
+					RejectBadRequest(end_stream);
+					return true;
+				}
+
+				if (_request->IsHeaderExists("content-length"))
+				{
+					const auto content_length_header = _request->GetHeader("content-length");
+
+					uint64_t content_length = 0;
+					if (ParseContentLength(content_length_header, content_length) == false)
+					{
+						logtw("Invalid content-length: %s", content_length_header.CStr());
+						RejectBadRequest(end_stream);
+						return true;
+					}
+
+					if (IsRequestBodyTooLarge(static_cast<size_t>(content_length)))
+					{
+						RejectBody(end_stream);
+						return true;
+					}
+				}
+
+				if (end_stream)
 				{
 					return OnEndStream();
 				}
@@ -87,6 +151,59 @@ namespace http
 					// Continue to receive more data
 					SetStatus(Status::Exchanging);
 				}
+
+				return true;
+			}
+
+			bool HttpStream::DecodeAndDiscardHeaderBlock()
+			{
+				std::vector<hpack::HeaderField> header_fields;
+				bool list_size_exceeded = false;
+
+				const auto decoded = GetConnection()->GetHpackDecoder()->Decode(_header_block, header_fields, Http2Request::MAX_HEADER_LIST_SIZE, &list_size_exceeded);
+				_header_block.reset();
+
+				if (decoded == false)
+				{
+					CloseOnHeaderDecodeFailure(list_size_exceeded);
+				}
+
+				return decoded;
+			}
+
+			void HttpStream::CloseConnection(Http2Frame::ErrorCode error_code)
+			{
+				// A stream that was already dispatched may have been acted on, so it must not be reported as unprocessed
+				const auto dispatched = (GetStatus() != Status::None) && (GetStatus() != Status::Init);
+
+				SetStatus(Status::Error);
+				GetConnection()->CloseWithGoAway(error_code, dispatched ? 0 : _stream_id);
+			}
+
+			void HttpStream::CloseOnHeaderDecodeFailure(bool list_size_exceeded)
+			{
+				CloseConnection(list_size_exceeded ? Http2Frame::ErrorCode::EnhanceYourCalm : Http2Frame::ErrorCode::CompressionError);
+			}
+
+			bool HttpStream::CloseOnMalformedFrame(const std::shared_ptr<Http2Frame> &frame)
+			{
+				logte("Failed to parse a frame : %s", frame->ToString().CStr());
+				CloseConnection(Http2Frame::ErrorCode::ProtocolError);
+
+				return false;
+			}
+
+			bool HttpStream::AppendHeaderBlock(const std::shared_ptr<const ov::Data> &fragment)
+			{
+				if (_header_block->GetLength() + fragment->GetLength() > Http2Request::MAX_HEADER_LIST_SIZE)
+				{
+					// The rest of the block cannot be skipped without breaking the HPACK state shared by the connection
+					logtw("%s : The header block is too large (limit: %zu bytes)", GetConnection()->ToString().CStr(), Http2Request::MAX_HEADER_LIST_SIZE);
+					CloseConnection(Http2Frame::ErrorCode::EnhanceYourCalm);
+					return false;
+				}
+
+				_header_block->Append(fragment);
 
 				return true;
 			}
@@ -123,9 +240,9 @@ namespace http
 				auto settings_frame = std::make_shared<Http2SettingsFrame>();
 				// Max decoder table size, encoder(client) will use this value for encoder and notify by DecodeDynamicTableSizeUpdate in HPACK
 				settings_frame->SetParameter(Http2SettingsFrame::Parameters::HeaderTableSize, MAX_HEADER_TABLE_SIZE); 
-				settings_frame->SetParameter(Http2SettingsFrame::Parameters::MaxConcurrentStreams, 100);
+				settings_frame->SetParameter(Http2SettingsFrame::Parameters::MaxConcurrentStreams, MAX_CONCURRENT_STREAMS);
 				settings_frame->SetParameter(Http2SettingsFrame::Parameters::InitialWindowSize, 6291456);
-				settings_frame->SetParameter(Http2SettingsFrame::Parameters::MaxHeaderListSize, 262144);
+				settings_frame->SetParameter(Http2SettingsFrame::Parameters::MaxHeaderListSize, Http2Request::MAX_HEADER_LIST_SIZE);
 
 				auto result = _response->Send(settings_frame);
 
@@ -154,13 +271,21 @@ namespace http
 				{
 					case Http2Frame::Type::Data:
 					{
-						PARSE_HTTP2_FRAME_AS("Data", parsed_frame, frame, Http2DataFrame)
+						parsed_frame = frame->GetFrameAs<Http2DataFrame>();
+						if (parsed_frame == nullptr)
+						{
+							return CloseOnMalformedFrame(frame);
+						}
 						result = OnDataFrameReceived(std::static_pointer_cast<const Http2DataFrame>(parsed_frame));
 						break;
 					}
 					case Http2Frame::Type::Headers:
 					{
-						PARSE_HTTP2_FRAME_AS("Headers", parsed_frame, frame, Http2HeadersFrame)
+						parsed_frame = frame->GetFrameAs<Http2HeadersFrame>();
+						if (parsed_frame == nullptr)
+						{
+							return CloseOnMalformedFrame(frame);
+						}
 						result = OnHeadersFrameReceived(std::static_pointer_cast<const Http2HeadersFrame>(parsed_frame));
 						break;
 					}
@@ -207,7 +332,11 @@ namespace http
 					}
 					case Http2Frame::Type::Continuation:
 					{
-						PARSE_HTTP2_FRAME_AS("Continuation", parsed_frame, frame, Http2ContinuationFrame)
+						parsed_frame = frame->GetFrameAs<Http2ContinuationFrame>();
+						if (parsed_frame == nullptr)
+						{
+							return CloseOnMalformedFrame(frame);
+						}
 						result = OnContinuationFrameReceived(std::static_pointer_cast<const Http2ContinuationFrame>(parsed_frame));
 						break;
 					}
@@ -229,7 +358,11 @@ namespace http
 					_header_block = std::make_shared<ov::Data>();
 				}
 
-				_header_block->Append(frame->GetHeaderBlockFragment());
+				if (AppendHeaderBlock(frame->GetHeaderBlockFragment()) == false)
+				{
+					return false;
+				}
+
 				_headers_frame = frame;
 
 				if (frame->IS_HTTP2_FRAME_FLAG_ON(Http2HeadersFrame::Flags::EndHeaders))
@@ -257,6 +390,19 @@ namespace http
 					}
 				}
 
+				if (GetStatus() != Status::Exchanging)
+				{
+					// The request has already ended, so a stray payload is discarded
+					return true;
+				}
+
+				_received_data_size += frame->GetData()->GetLength();
+				if (IsRequestBodyTooLarge(_received_data_size))
+				{
+					RejectBody(end_stream);
+					return true;
+				}
+
 				OnDataReceived(frame->GetData());
 				if (end_stream)
 				{
@@ -266,12 +412,57 @@ namespace http
 				return true;
 			}
 
+			void HttpStream::RejectBody(bool end_stream)
+			{
+				RejectRequestBodyTooLarge();
+				ResetAndRelease(end_stream);
+			}
+
+			void HttpStream::RejectBadRequest(bool end_stream)
+			{
+				RejectRequest(StatusCode::BadRequest);
+				ResetAndRelease(end_stream);
+			}
+
+			void HttpStream::ResetAndRelease(bool end_stream)
+			{
+				// Asks the peer to stop sending the body (RFC 9113 8.1), which is pointless once the peer has ended the stream
+				if (end_stream == false)
+				{
+					SendRstStream(Http2Frame::ErrorCode::NoError);
+				}
+
+				// Late frames other than `HEADERS` of this stream are discarded by the connection as frames of an unknown stream
+				Release();
+			}
+
 			void HttpStream::SendWindowUpdate(uint32_t stream_id, uint32_t increment)
 			{
 				auto window_update_frame = std::make_shared<Http2WindowUpdateFrame>(stream_id);
 				window_update_frame->SetWindowSizeIncrement(increment);
 
 				_response->Send(window_update_frame);
+			}
+
+			void HttpStream::SendGoAway(Http2Frame::ErrorCode error_code, uint32_t last_stream_id)
+			{
+				auto goaway_frame = std::make_shared<Http2GoAwayFrame>();
+				goaway_frame->SetLastStreamId(last_stream_id);
+				goaway_frame->SetErrorCode(static_cast<uint32_t>(error_code));
+
+				_response->Send(goaway_frame);
+			}
+
+			void HttpStream::SendRstStream(Http2Frame::ErrorCode error_code)
+			{
+				auto rst_stream_frame = std::make_shared<Http2RstStreamFrame>(_stream_id);
+				rst_stream_frame->SetErrorCode(static_cast<uint32_t>(error_code));
+				_response->Send(rst_stream_frame);
+			}
+
+			void HttpStream::SetDisposition(Disposition disposition)
+			{
+				_disposition = disposition;
 			}
 
 			bool HttpStream::OnPriorityFrameReceived(const std::shared_ptr<const Http2PriorityFrame> &frame)
@@ -283,7 +474,12 @@ namespace http
 			bool HttpStream::OnRstStreamFrameReceived(const std::shared_ptr<const Http2RstStreamFrame> &frame)
 			{
 				logtt("%s", frame->ToString().CStr());
+
 				SetStatus(HttpExchange::Status::Error);
+
+				// The peer closed the stream, so nothing else will be exchanged on it
+				Release();
+
 				return true;
 			}
 
@@ -345,11 +541,16 @@ namespace http
 			{
 				if (_header_block == nullptr)
 				{
-					// It must be created by headers frame
+					// It must be created by headers frame, and the fragment of a frame without one cannot be decoded
+					logtw("A CONTINUATION frame was received without an open header block");
+					CloseConnection(Http2Frame::ErrorCode::ProtocolError);
 					return false;
 				}
 
-				_header_block->Append(frame->GetHeaderBlockFragment());
+				if (AppendHeaderBlock(frame->GetHeaderBlockFragment()) == false)
+				{
+					return false;
+				}
 
 				if (frame->IS_HTTP2_FRAME_FLAG_ON(Http2ContinuationFrame::Flags::EndHeaders))
 				{

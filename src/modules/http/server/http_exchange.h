@@ -8,6 +8,7 @@
 //==============================================================================
 #pragma once
 
+#include <atomic>
 #include <mutex>
 
 #include "http_request.h"
@@ -94,12 +95,22 @@ namespace http
 			void SetKeepAlive(bool keep_alive);
 
 			void OnRequestPrepared();
+
+			// Whether a request body of `size` bytes exceeds the limit of the interceptor found for this request
+			bool IsRequestBodyTooLarge(size_t size) const;
+			// Answers `413` without releasing the exchange
+			void RejectRequestBodyTooLarge();
+			// Answers with `status_code` and the default `CORS` headers, without releasing the exchange
+			void RejectRequest(StatusCode status_code);
+			// Sets the default `CORS` headers and `Vary`, which an application specific interceptor can override
+			void SetupCorsHeaders();
 			void OnDataReceived(const std::shared_ptr<const ov::Data> &data);
 			InterceptorResult OnRequestCompleted();
 
 		private:
 			std::shared_ptr<HttpConnection> _connection = nullptr;
-			Status _status = Status::None;
+			// The socket thread (`Release()` of a reset stream) and a publisher thread both write the status
+			std::atomic<Status> _status = Status::None;
 			bool _keep_alive = true; // HTTP/1.1 default
 			// The extra is read from other threads, such as a scan over every connection
 			mutable std::mutex _extra_mutex;

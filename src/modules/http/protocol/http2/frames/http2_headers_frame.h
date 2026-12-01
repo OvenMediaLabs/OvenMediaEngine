@@ -177,20 +177,25 @@ namespace http
 					{
 						return false;
 					}
-					
+
+					// An empty payload is replaced by one built from the flags,
+					// so the fields the flags require are checked against the length on the wire
+					size_t mandatory_size = 0;
+					mandatory_size += CHECK_HTTP2_FRAME_FLAG(Flags::Padded) ? 1 : 0;
+					mandatory_size += CHECK_HTTP2_FRAME_FLAG(Flags::Priority) ? 5 : 0;
+					if (GetLength() < mandatory_size)
+					{
+						return false;
+					}
+
 					// Parse each parameter in the payload
-					auto payload_data = payload->GetDataAs<uint8_t>();
-					auto payload_offset = 0;
+					auto payload_data		 = payload->GetDataAs<uint8_t>();
+					auto payload_offset		 = 0;
 					size_t header_block_size = payload->GetLength();
 
 					// Get Pad Length if flag is set
 					if (CHECK_HTTP2_FRAME_FLAG(Flags::Padded))
 					{
-						if (header_block_size < 1)
-						{
-							return false;
-						}
-
 						_pad_length = payload_data[payload_offset];
 						payload_offset ++;
 						header_block_size --;
@@ -229,12 +234,7 @@ namespace http
 						header_block_size --;
 					}
 
-					// Get Header Block Fragment
-					if (header_block_size <= 0)
-					{
-						return false;
-					}
-					
+					// Get Header Block Fragment, which may be empty
 					_header_block_fragment = payload->Subdata(payload_offset, header_block_size);
 
 					return true;

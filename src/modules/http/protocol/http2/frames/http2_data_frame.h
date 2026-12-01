@@ -142,6 +142,13 @@ namespace http
 					{
 						return false;
 					}
+
+					// An empty payload is replaced by one built from the flags,
+					// so the pad length octet is checked against the length on the wire
+					if (CHECK_HTTP2_FRAME_FLAG(Flags::Padded) && (GetLength() < 1))
+					{
+						return false;
+					}
 					
 					// Parse each parameter in the payload
 					auto payload_data = payload->GetDataAs<uint8_t>();
@@ -151,16 +158,16 @@ namespace http
 					// Get Pad Length if flag is set
 					if (CHECK_HTTP2_FRAME_FLAG(Flags::Padded))
 					{
-						if (data_block_size < 1)
-						{
-							return false;
-						}
-
 						_pad_length = payload_data[payload_offset];
 						payload_offset ++;
 						data_block_size --;
 
 						// Remove Padding
+						if (data_block_size < _pad_length)
+						{
+							return false;
+						}
+
 						data_block_size -= _pad_length;
 					}
 

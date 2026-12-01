@@ -100,8 +100,28 @@ namespace http
 			return true;
 		}
 
+		void HttpConnection::CloseAfterDraining()
+		{
+			_drain_start = std::chrono::steady_clock::now();
+		}
+
+		bool HttpConnection::IsDraining() const
+		{
+			return _drain_start.load() != std::chrono::steady_clock::time_point{};
+		}
+
 		void HttpConnection::CheckTimeout()
 		{
+			if (IsDraining())
+			{
+				if (ov::Clock::GetElapsedMiliSecondsFromNow(_drain_start.load()) >= DRAIN_TIMEOUT_MS)
+				{
+					Close(PhysicalPortDisconnectReason::Disconnect);
+				}
+
+				return;
+			}
+
 			// Check timeout
 			auto current = std::chrono::steady_clock::now();
 			auto elapsed_time_from_last_sent = std::chrono::duration_cast<std::chrono::milliseconds>(current - _client_socket->GetLastSentTime()).count();
@@ -142,7 +162,13 @@ namespace http
 
 					// Lock
 					std::unique_lock<std::mutex> lock(_http_stream_map_guard);
-					_http_stream_map.erase(http2_stream->GetStreamId());
+
+					// The id may already belong to another stream, as an exchange can be released after its stream was reset
+					const auto stream_it = _http_stream_map.find(http2_stream->GetStreamId());
+					if ((stream_it != _http_stream_map.end()) && (stream_it->second == http2_stream))
+					{
+						_http_stream_map.erase(stream_it);
+					}
 					break;
 				}
 				case ConnectionType::Http10:
@@ -309,6 +335,11 @@ namespace http
 				return;
 			}
 
+			if (IsDraining())
+			{
+				return;
+			}
+
 			auto process_data = data->Clone();
 			while (process_data->GetLength() > 0)
 			{
@@ -354,6 +385,12 @@ namespace http
 			}
 
 			auto processed_data_length = _http_transaction->OnRequestPacketReceived(data);
+			if (IsDraining())
+			{
+				_http_transaction.reset();
+				return data->GetLength();
+			}
+
 			if (processed_data_length <= 0)
 			{
 				// Error
@@ -489,14 +526,67 @@ namespace http
 			consumed_bytes = _http2_frame->AppendData(data);
 			if (consumed_bytes < 0)
 			{
-				Close(PhysicalPortDisconnectReason::Error);
+				// The only parse failure of a frame header is a payload larger than the initial `SETTINGS_MAX_FRAME_SIZE`
+				CloseWithGoAway(Http2Frame::ErrorCode::FrameSizeError);
 				return -1;
 			}
 
 			if (_http2_frame->GetParsingState() == Http2Frame::ParsingState::Completed)
 			{
 				logtt("HTTP/2 Frame Received : %s", _http2_frame->ToString().CStr());
-				
+
+				// A header block is followed only by `CONTINUATION` frames of the same stream until `END_HEADERS` (RFC 9113 6.2, 6.10),
+				// so the connection holds at most one unfinished header block
+				const auto frame_type = _http2_frame->GetType();
+				if (_open_header_block_stream_id != 0)
+				{
+					if ((frame_type != Http2Frame::Type::Continuation) || (_http2_frame->GetStreamId() != _open_header_block_stream_id))
+					{
+						logtw("%s : A frame other than a CONTINUATION of stream %u was received while its header block is open", ToString().CStr(), _open_header_block_stream_id);
+						CloseWithGoAway(Http2Frame::ErrorCode::ProtocolError);
+						return -1;
+					}
+				}
+				else if (frame_type == Http2Frame::Type::Continuation)
+				{
+					// The header block of the frame is lost, so the HPACK state of the connection cannot be trusted
+					logtw("%s : A CONTINUATION frame was received without an open header block", ToString().CStr());
+					CloseWithGoAway(Http2Frame::ErrorCode::ProtocolError);
+					return -1;
+				}
+
+				if ((frame_type == Http2Frame::Type::Headers) || (frame_type == Http2Frame::Type::Continuation))
+				{
+					// `HEADERS` and `CONTINUATION` use the same bit for `END_HEADERS`
+					const auto end_headers		 = (_http2_frame->GetFlags() & static_cast<uint8_t>(Http2HeadersFrame::Flags::EndHeaders)) != 0;
+					_open_header_block_stream_id = end_headers ? 0 : _http2_frame->GetStreamId();
+				}
+
+				if (_http2_frame->GetStreamId() == 0)
+				{
+					switch (_http2_frame->GetType())
+					{
+						case Http2Frame::Type::Data:
+							[[fallthrough]];
+						case Http2Frame::Type::Headers:
+							[[fallthrough]];
+						case Http2Frame::Type::Priority:
+							[[fallthrough]];
+						case Http2Frame::Type::RstStream:
+							[[fallthrough]];
+						case Http2Frame::Type::PushPromise:
+							[[fallthrough]];
+						case Http2Frame::Type::Continuation:
+							// These frames belong to a stream, and the control stream (id 0) must not be handled as a request (RFC 9113 6)
+							logtw("%s : A frame of a stream was received on the control stream", ToString().CStr());
+							CloseWithGoAway(Http2Frame::ErrorCode::ProtocolError);
+							return -1;
+
+						default:
+							break;
+					}
+				}
+
 				// lock
 				std::unique_lock<std::mutex> lock(_http_stream_map_guard);
 				std::shared_ptr<h2::HttpStream> stream;
@@ -505,9 +595,52 @@ namespace http
 				{
 					stream = stream_it->second;
 				}
+				else if (_http2_frame->GetType() != Http2Frame::Type::Headers)
+				{
+					lock.unlock();
+
+					if (_http2_frame->GetType() == Http2Frame::Type::Continuation)
+					{
+						// The header block of the frame is lost, so the HPACK state of the connection cannot be trusted
+						logtw("%s : A CONTINUATION frame was received for a stream without an open header block", ToString().CStr());
+						CloseWithGoAway(Http2Frame::ErrorCode::ProtocolError);
+						return -1;
+					}
+
+					// Only `HEADERS` opens a stream. Any other frame of a stream that is closed or was never opened is discarded,
+					// but the `DATA` payload still counts against the connection flow control window.
+					const auto control_stream = GetControlStream();
+					if ((_http2_frame->GetType() == Http2Frame::Type::Data) && (control_stream != nullptr) && (_http2_frame->GetLength() > 0))
+					{
+						control_stream->SendWindowUpdate(0, _http2_frame->GetLength());
+					}
+
+					_http2_frame.reset();
+
+					return consumed_bytes;
+				}
 				else
 				{
 					stream = std::make_shared<h2::HttpStream>(GetSharedPtr(), _http2_frame->GetStreamId());
+
+					if (_http2_frame->GetStreamId() <= _last_client_stream_id)
+					{
+						// A new stream id must be greater than every id the peer has used (RFC 9113 5.1.1),
+						// so this one belongs to a stream that is already closed, such as trailers sent after a rejection
+						stream->SetDisposition(h2::HttpStream::Disposition::Ignore);
+					}
+					else
+					{
+						_last_client_stream_id = _http2_frame->GetStreamId();
+
+						// The map also holds the control stream (id 0), so `>` limits the other streams to the count
+						if (_http_stream_map.size() > h2::HttpStream::MAX_CONCURRENT_STREAMS)
+						{
+							logtw("%s : Too many concurrent streams, refusing stream %u (limit: %u)", ToString().CStr(), _last_client_stream_id, h2::HttpStream::MAX_CONCURRENT_STREAMS);
+							stream->SetDisposition(h2::HttpStream::Disposition::Refuse);
+						}
+					}
+
 					_http_stream_map.emplace(_http2_frame->GetStreamId(), stream);
 					logtt("%s : Streams [%zu]", ToString().CStr(), _http_stream_map.size());
 				}
@@ -516,9 +649,38 @@ namespace http
 				stream->OnFrameReceived(_http2_frame);
 
 				_http2_frame.reset();
+
+				if (_closed == true)
+				{
+					return -1;
+				}
 			}
 
 			return consumed_bytes;
+		}
+
+		std::shared_ptr<h2::HttpStream> HttpConnection::GetControlStream()
+		{
+			std::lock_guard<std::mutex> lock(_http_stream_map_guard);
+
+			const auto control_it = _http_stream_map.find(0);
+
+			return (control_it != _http_stream_map.end()) ? control_it->second : nullptr;
+		}
+
+		void HttpConnection::CloseWithGoAway(Http2Frame::ErrorCode error_code, uint32_t rejected_stream_id)
+		{
+			// The last processed stream id is the newest stream the peer has opened, or the one before it when that newest stream is the rejected one.
+			const auto rejected_is_newest = (rejected_stream_id != 0) && (rejected_stream_id == _last_client_stream_id);
+			const auto last_stream_id	  = rejected_is_newest ? (rejected_stream_id - 1) : _last_client_stream_id;
+
+			const auto control_stream = GetControlStream();
+			if (control_stream != nullptr)
+			{
+				control_stream->SendGoAway(error_code, last_stream_id);
+			}
+
+			Close(PhysicalPortDisconnectReason::Error);
 		}
 
 		void HttpConnection::InitializeHttp2Connection()
@@ -526,7 +688,7 @@ namespace http
 			logtt("Initialize HTTP/2 connection");
 
 			_hpack_encoder = std::make_shared<hpack::Encoder>();
-			_hpack_decoder = std::make_shared<hpack::Decoder>();
+			_hpack_decoder = std::make_shared<hpack::Decoder>(MAX_HEADER_TABLE_SIZE);
 
 			// Control Stream (stream id : 0) is always open
 			std::unique_lock<std::mutex> lock(_http_stream_map_guard);

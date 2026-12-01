@@ -737,9 +737,11 @@ namespace http
 
 		void HttpClient::PostProcess()
 		{
-			logtt("Allocating %zu bytes for receiving response data", _parser.GetContentLength());
+			const auto preallocated_size = std::min<size_t>(_parser.GetContentLength(), MAX_PREALLOCATED_BODY_SIZE);
 
-			_response_body = std::make_shared<ov::Data>(_parser.GetContentLength());
+			logtt("Allocating %zu bytes for receiving response data", preallocated_size);
+
+			_response_body		 = std::make_shared<ov::Data>(preallocated_size);
 
 			_is_chunked_transfer = (_parser.GetHeader("TRANSFER-ENCODING") == "chunked");
 

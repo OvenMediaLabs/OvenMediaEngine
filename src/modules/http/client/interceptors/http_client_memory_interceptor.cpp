@@ -22,8 +22,10 @@ namespace http
 
 			if (content_length.has_value())
 			{
-				logtt("Allocating %zu bytes for receiving response data", content_length.value());
-				_data = std::make_shared<ov::Data>(content_length.value());
+				const auto preallocated_size = std::min<size_t>(content_length.value(), MAX_PREALLOCATED_BODY_SIZE);
+
+				logtt("Allocating %zu bytes for receiving response data", preallocated_size);
+				_data = std::make_shared<ov::Data>(preallocated_size);
 			}
 			else
 			{

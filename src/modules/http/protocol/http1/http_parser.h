@@ -23,6 +23,12 @@ namespace http
 			class HttpParser
 			{
 			public:
+				/// Maximum size of the start line and header fields (excluding the final CRLFCRLF).
+				/// These limits also apply to the responses parsed by `HttpResponseParser`.
+				static constexpr size_t MAX_HEADER_SIZE	 = 64 * 1024;
+				/// Maximum number of header fields
+				static constexpr size_t MAX_HEADER_COUNT = 100;
+
 				/// Process data sent by peers
 				///
 				/// @param data Received data

@@ -16,13 +16,49 @@ namespace http
 {
 	namespace hpack
 	{
-		bool Decoder::Decode(const std::shared_ptr<const ov::Data> &data, std::vector<HeaderField> &header_fields)
+		Decoder::Decoder(size_t max_dynamic_table_size)
+			: _max_dynamic_table_size(max_dynamic_table_size)
 		{
+		}
+
+		bool Decoder::Decode(const std::shared_ptr<const ov::Data> &data, std::vector<HeaderField> &header_fields, size_t max_list_size, bool *list_size_exceeded)
+		{
+			if (list_size_exceeded != nullptr)
+			{
+				*list_size_exceeded = false;
+			}
+
 			ov::LockGuard<ov::Mutex> lock(_decoder_lock);
 			auto reader = std::make_shared<BitReader>(data->GetDataAs<uint8_t>(), data->GetLength());
 
+			// RFC 9113 6.5.2: the header list size is the sum of the entry sizes (RFC 7541 4.1) of the decoded fields.
+			// Each representation adds at most one field, so only the field added since the previous check is counted.
+			size_t counted_fields  = header_fields.size();
+			size_t list_size	   = 0;
+			auto exceeds_list_size = [&]() {
+				if (header_fields.size() > counted_fields)
+				{
+					list_size += header_fields.back().GetSize();
+					counted_fields = header_fields.size();
+				}
+
+				const auto exceeded = (max_list_size > 0) && (list_size > max_list_size);
+				if (exceeded && (list_size_exceeded != nullptr))
+				{
+					*list_size_exceeded = true;
+				}
+
+				return exceeded;
+			};
+
 			while (reader->BytesRemained() > 0)
 			{
+				if (exceeds_list_size())
+				{
+					// The decoded header list is larger than the caller allows
+					return false;
+				}
+
 				// Check if the next is the Indexed Header Field
 				// Start with 0b1
 				auto b = reader->ReadBit();
@@ -88,7 +124,7 @@ namespace http
 				}
 			}
 
-			return true;
+			return exceeds_list_size() == false;
 		}
 
 		bool Decoder::DecodeIndexedHeaderField(const std::shared_ptr<BitReader> &reader, std::vector<HeaderField> &header_fields)
@@ -173,12 +209,7 @@ namespace http
 		bool Decoder::DecodeDynamicTableSizeUpdate(const std::shared_ptr<BitReader> &reader)
 		{
 			uint64_t size = reader->ReadBits<uint8_t>(5);
-			if (size == 0)
-			{
-				// Error
-				return false;
-			}
-			else if (size == 0x1F)
+			if (size == 0x1F)
 			{
 				uint64_t extra = 0;
 				if (ReadULEB128(reader, extra) == false)
@@ -186,6 +217,12 @@ namespace http
 					return false;
 				}
 				size += extra;
+			}
+
+			if (size > _max_dynamic_table_size)
+			{
+				// The peer announced a table larger than the size this side advertised (RFC 7541 6.3)
+				return false;
 			}
 
 			_table_connector.UpdateDynamicTableSize(size);
@@ -261,22 +298,28 @@ namespace http
 
 			// For a more detailed explanation, see the Wiki. https://en.wikipedia.org/wiki/LEB128
 			
+			// Up to 5 continuation bytes (35 bits) are accepted, far above any valid index or length
+			constexpr uint64_t MAX_SHIFT = 28;
+
 			value = 0;
 			uint64_t shift = 0;
-			do 
+			while (true)
 			{
-				auto b = reader->ReadBytes<uint8_t>();
-				value |= (b & 0x7F) << shift;
+				uint8_t b;
+				if ((shift > MAX_SHIFT) || (reader->ReadBytes(b) == false))
+				{
+					// The integer is longer than `MAX_SHIFT` allows, or the block ends before its last byte
+					return false;
+				}
+
+				value |= static_cast<uint64_t>(b & 0x7F) << shift;
 				shift += 7;
 
 				if ((b & 0x80) == 0)
 				{
 					return true;
 				}
-
-			} while(reader->BytesRemained() > 0);
-
-			return false;
+			}
 		}
 
 		bool Decoder::ReadString(const std::shared_ptr<BitReader> &reader, ov::String &value)
@@ -287,7 +330,13 @@ namespace http
 			// | H |    String Length (7+)     |
 			// +---+---------------------------+
 			// |  String Data (Length octets)  |
-   			// +-------------------------------+
+			// +-------------------------------+
+
+			if (reader->BytesRemained() == 0)
+			{
+				// The block ends before the length octet that every string has, even an empty one
+				return false;
+			}
 
 			// read H
 			// Huffman Encoded String
@@ -295,12 +344,7 @@ namespace http
 
 			// Read Length
 			uint64_t length = reader->ReadBits<uint8_t>(7);
-			if (length == 0)
-			{
-				// Error
-				return false;
-			}
-			else if (length == 0x7F)
+			if (length == 0x7F)
 			{
 				uint64_t extra = 0;
 				if (ReadULEB128(reader, extra) == false)
@@ -311,7 +355,17 @@ namespace http
 				length += extra;
 			}
 
-			if (h == 1)
+			if (length > reader->BytesRemained())
+			{
+				// The declared string length runs past the end of the header block
+				return false;
+			}
+
+			if (length == 0)
+			{
+				value = "";
+			}
+			else if (h == 1)
 			{
 				auto encoded_data = std::make_shared<ov::Data>(reader->CurrentPosition(), length);
 				reader->SkipBytes(length);

@@ -130,6 +130,18 @@ namespace http
 						// Notify to interceptor
 						OnRequestPrepared();
 
+						// The body is not read at all when the declared length already exceeds the limit
+						if (IsRequestBodyTooLarge(_request->GetContentLength()))
+						{
+							GetResponse()->SetHeader("Connection", "Close");
+							RejectRequestBodyTooLarge();
+							Release();
+
+							// The peer may still be sending the body, so the connection drains before it closes
+							GetConnection()->CloseAfterDraining();
+							return data->GetLength();
+						}
+
 						// Check if the request is completed
 						// If Content-length is 0, it means that the request is completed.
 						if (_request->GetContentLength() == 0)
