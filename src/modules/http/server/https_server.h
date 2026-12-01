@@ -8,6 +8,8 @@
 //==============================================================================
 #pragma once
 
+#include <atomic>
+
 #include "base/info/host.h"
 #include "http_server.h"
 #include "orchestrator/orchestrator.h"
@@ -23,6 +25,9 @@ namespace http
 				: HttpServer(server_name, server_short_name)
 			{
 			}
+
+			// While disabled, every `HttpsServer` closes new TLS connections right after accepting them.
+			static void SetAcceptEnabled(bool enabled);
 
 			std::shared_ptr<const ov::Error> InsertCertificate(const std::shared_ptr<const info::Certificate> &certificate);
 			std::shared_ptr<const ov::Error> RemoveCertificate(const std::shared_ptr<const info::Certificate> &certificate);
@@ -59,6 +64,12 @@ namespace http
 
 			// Certificate Name : HttpsCertificate
 			std::map<ov::String, std::shared_ptr<HttpsCertificate>> _https_certificate_map OV_GUARDED_BY(_https_certificate_map_mutex);
+
+		private:
+			inline static std::atomic<bool> _accept_enabled{true};
+
+			// Whether a connection closed for lack of a certificate has been logged since the last `InsertCertificate()`
+			bool _no_certificate_logged OV_GUARDED_BY(_https_certificate_map_mutex) = false;
 		};
 	}  // namespace svr
 }  // namespace http

@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -75,6 +76,33 @@ namespace
 		::close(fd);
 
 		return ntohs(address.sin_port);
+	}
+
+	// Connects to `port` on the loopback address with 3 second send/receive timeouts, and returns -1 on failure
+	int ConnectLoopback(uint16_t port)
+	{
+		const auto fd = ::socket(AF_INET, SOCK_STREAM, 0);
+		if (fd < 0)
+		{
+			return -1;
+		}
+
+		sockaddr_in address{};
+		address.sin_family		= AF_INET;
+		address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		address.sin_port		= htons(port);
+
+		timeval timeout{.tv_sec = 3, .tv_usec = 0};
+		::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+		::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+		if (::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0)
+		{
+			::close(fd);
+			return -1;
+		}
+
+		return fd;
 	}
 
 	// Every HTTP response reads the server config, so a minimal Server.xml has to be loaded first
@@ -327,17 +355,8 @@ namespace
 
 		bool Connect(uint16_t port)
 		{
-			_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-			sockaddr_in address{};
-			address.sin_family		= AF_INET;
-			address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-			address.sin_port		= htons(port);
-
-			timeval timeout{.tv_sec = 3, .tv_usec = 0};
-			::setsockopt(_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-			::setsockopt(_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-
-			if (::connect(_fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0)
+			_fd = ConnectLoopback(port);
+			if (_fd < 0)
 			{
 				return false;
 			}
@@ -460,13 +479,74 @@ namespace
 		http::hpack::Decoder _decoder;
 	};
 
-	class Http2LimitTest : public ::testing::Test
+	// Whether the server closes a new TCP connection before the client sends anything
+	bool IsClosedOnAccept(uint16_t port)
+	{
+		const auto fd = ConnectLoopback(port);
+		if (fd < 0)
+		{
+			ADD_FAILURE() << "Could not connect to port " << port;
+			return false;
+		}
+
+		char buffer		  = 0;
+		const auto result = ::recv(fd, &buffer, 1, 0);
+		const auto closed = (result == 0) || ((result < 0) && (errno == ECONNRESET));
+		::close(fd);
+
+		return closed;
+	}
+
+	// Counts the connections that `OnDisconnected()` finds in the connection list and releases
+	class ReleaseCountingHttpsServer : public http::svr::HttpsServer
+	{
+	public:
+		using http::svr::HttpsServer::HttpsServer;
+
+		size_t GetReleasedCount() const
+		{
+			return _released_count.load();
+		}
+
+	protected:
+		void OnDisconnected(const std::shared_ptr<ov::Socket> &remote, PhysicalPortDisconnectReason reason, const std::shared_ptr<const ov::Error> &error) override
+		{
+			if (FindClient(remote) != nullptr)
+			{
+				_released_count++;
+			}
+
+			http::svr::HttpsServer::OnDisconnected(remote, reason, error);
+		}
+
+	private:
+		std::atomic<size_t> _released_count{0};
+	};
+
+	// Whether the server has released `count` connections in total within a second, and then has no connection left
+	bool ReleasesConnections(const std::shared_ptr<ReleaseCountingHttpsServer> &server, size_t count)
+	{
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+		while ((server->GetReleasedCount() < count) ||
+			   (server->FindClient([](const std::shared_ptr<http::svr::HttpConnection> &) { return true; }) != nullptr))
+		{
+			if (std::chrono::steady_clock::now() > deadline)
+			{
+				return false;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		return server->GetReleasedCount() == count;
+	}
+
+	// Provides the self-signed certificate and the loaded server config that an `HttpsServer` test needs
+	class HttpsTestBase : public ::testing::Test
 	{
 	protected:
-		// Generating an RSA key takes a while, so the certificate is created once for the suite
+		// Generating an RSA key takes a while, so the certificate is created once for each suite
 		static void SetUpTestSuite()
 		{
-			char directory[] = "/tmp/ome_http2_limit_test_cert_XXXXXX";
+			char directory[] = "/tmp/ome_https_test_cert_XXXXXX";
 			ASSERT_NE(::mkdtemp(directory), nullptr);
 			_certificate_directory = directory;
 
@@ -479,16 +559,8 @@ namespace
 			_certificate_directory.clear();
 		}
 
-		void SetUp() override
+		static std::shared_ptr<const info::Certificate> CreateTestCertificate()
 		{
-			char directory[] = "/tmp/ome_http2_limit_test_XXXXXX";
-			ASSERT_NE(::mkdtemp(directory), nullptr);
-			_directory = directory;
-
-			ASSERT_TRUE(LoadServerConfig(_directory));
-
-			ASSERT_FALSE(_certificate_directory.empty());
-
 			Json::Value tls_json;
 			tls_json["certPath"] = _certificate_directory + "/cert.pem";
 			tls_json["keyPath"]	 = _certificate_directory + "/key.pem";
@@ -496,13 +568,52 @@ namespace
 			tls.SetItemName(cfg::ItemName("TLS"));
 			tls.FromJson(tls_json);
 
-			auto certificate = info::Certificate::CreateCertificate("test", {"*"}, tls);
+			return info::Certificate::CreateCertificate("test", {"*"}, tls);
+		}
+
+		void SetUp() override
+		{
+			char directory[] = "/tmp/ome_https_test_XXXXXX";
+			ASSERT_NE(::mkdtemp(directory), nullptr);
+			_directory = directory;
+
+			ASSERT_TRUE(LoadServerConfig(_directory));
+		}
+
+		void TearDown() override
+		{
+			std::filesystem::remove_all(_directory);
+		}
+
+		// Starts `server` on a free port kept in `_port`, with `certificate` unless it is nullptr
+		void StartServer(const std::shared_ptr<http::svr::HttpsServer> &server, const std::shared_ptr<const info::Certificate> &certificate)
+		{
+			_port = FindFreePort();
+			if (certificate != nullptr)
+			{
+				ASSERT_EQ(server->InsertCertificate(certificate), nullptr);
+			}
+			ASSERT_TRUE(server->Start(ov::SocketAddress::CreateAndGetFirst("127.0.0.1", _port), 1, true));
+		}
+
+	protected:
+		inline static std::string _certificate_directory;
+		std::string _directory;
+		uint16_t _port = 0;
+	};
+
+	class Http2LimitTest : public HttpsTestBase
+	{
+	protected:
+		void SetUp() override
+		{
+			ASSERT_NO_FATAL_FAILURE(HttpsTestBase::SetUp());
+
+			auto certificate = CreateTestCertificate();
 			ASSERT_NE(certificate, nullptr);
 
-			_port	= FindFreePort();
 			_server = std::make_shared<http::svr::HttpsServer>("Http2LimitTest", "Http2LimitTest");
-			ASSERT_EQ(_server->InsertCertificate(certificate), nullptr);
-			ASSERT_TRUE(_server->Start(ov::SocketAddress::CreateAndGetFirst("127.0.0.1", _port), 1, true));
+			ASSERT_NO_FATAL_FAILURE(StartServer(_server, certificate));
 
 			auto interceptor = std::make_shared<http::svr::DefaultInterceptor>();
 			auto handler	 = [this](const std::shared_ptr<http::svr::HttpExchange> &exchange) -> http::svr::NextHandler {
@@ -537,7 +648,7 @@ namespace
 			{
 				_server->Stop();
 			}
-			std::filesystem::remove_all(_directory);
+			HttpsTestBase::TearDown();
 		}
 
 		static bool HasStatusAndRst(const Reply &reply)
@@ -566,9 +677,6 @@ namespace
 			return false;
 		}
 
-		inline static std::string _certificate_directory;
-		std::string _directory;
-		uint16_t _port = 0;
 		std::shared_ptr<http::svr::HttpsServer> _server;
 		std::atomic<size_t> _handler_body_size{0};
 		std::atomic<size_t> _handler_calls{0};
@@ -576,6 +684,31 @@ namespace
 		// The exchange of the last deferred request, which a publisher releases later
 		std::mutex _deferred_exchange_guard;
 		std::shared_ptr<http::svr::HttpExchange> _deferred_exchange;
+	};
+
+	class HttpsAcceptTest : public HttpsTestBase
+	{
+	protected:
+		void SetUp() override
+		{
+			ASSERT_NO_FATAL_FAILURE(HttpsTestBase::SetUp());
+
+			_server = std::make_shared<ReleaseCountingHttpsServer>("HttpsAcceptTest", "HttpsAcceptTest");
+		}
+
+		void TearDown() override
+		{
+			if (_server != nullptr)
+			{
+				_server->Stop();
+			}
+			// The accept gate is process-wide, so it is restored even when a test fails before enabling it again
+			http::svr::HttpsServer::SetAcceptEnabled(true);
+			HttpsTestBase::TearDown();
+		}
+
+	protected:
+		std::shared_ptr<ReleaseCountingHttpsServer> _server;
 	};
 }  // namespace
 
@@ -1265,4 +1398,47 @@ TEST_F(Http2LimitTest, ClosesConnectionOnFrameShorterThanItsFlagsRequire)
 	EXPECT_TRUE(reply.closed);
 	EXPECT_EQ(reply.GoAwayError(), static_cast<int64_t>(Http2Frame::ErrorCode::ProtocolError));
 	EXPECT_EQ(_handler_calls.load(), 0u);
+}
+
+TEST_F(HttpsAcceptTest, ClosesConnectionOnServerWithoutCertificate)
+{
+	ASSERT_NO_FATAL_FAILURE(StartServer(_server, nullptr));
+
+	EXPECT_TRUE(IsClosedOnAccept(_port));
+	EXPECT_TRUE(ReleasesConnections(_server, 1));
+}
+
+TEST_F(HttpsAcceptTest, ClosesConnectionAfterLastCertificateIsRemoved)
+{
+	const auto certificate = CreateTestCertificate();
+	ASSERT_NE(certificate, nullptr);
+	ASSERT_NO_FATAL_FAILURE(StartServer(_server, certificate));
+
+	{
+		Http2Client client;
+		ASSERT_TRUE(client.Connect(_port));
+	}
+
+	ASSERT_EQ(_server->RemoveCertificate(certificate), nullptr);
+
+	EXPECT_TRUE(IsClosedOnAccept(_port));
+	// The count includes the connection the client above closed
+	EXPECT_TRUE(ReleasesConnections(_server, 2));
+}
+
+TEST_F(HttpsAcceptTest, ClosesConnectionWhileAcceptIsDisabled)
+{
+	const auto certificate = CreateTestCertificate();
+	ASSERT_NE(certificate, nullptr);
+	ASSERT_NO_FATAL_FAILURE(StartServer(_server, certificate));
+
+	http::svr::HttpsServer::SetAcceptEnabled(false);
+
+	EXPECT_TRUE(IsClosedOnAccept(_port));
+	EXPECT_TRUE(ReleasesConnections(_server, 1));
+
+	http::svr::HttpsServer::SetAcceptEnabled(true);
+
+	Http2Client client;
+	EXPECT_TRUE(client.Connect(_port));
 }

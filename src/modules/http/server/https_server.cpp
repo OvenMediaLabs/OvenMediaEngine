@@ -25,6 +25,11 @@ namespace http
 {
 	namespace svr
 	{
+		void HttpsServer::SetAcceptEnabled(bool enabled)
+		{
+			_accept_enabled = enabled;
+		}
+
 		std::shared_ptr<const ov::Error> HttpsServer::InsertCertificate(const std::shared_ptr<const info::Certificate> &certificate)
 		{
 			if (certificate == nullptr)
@@ -58,6 +63,7 @@ namespace http
 			// remove the certificate if it already exists
 			_https_certificate_map.erase(certificate->GetName());
 			_https_certificate_map.emplace(certificate->GetName(), std::make_shared<HttpsCertificate>(certificate, tls_context));
+			_no_certificate_logged = false;
 
 			return nullptr;
 		}
@@ -92,27 +98,45 @@ namespace http
 		void HttpsServer::OnConnected(const std::shared_ptr<ov::Socket> &remote)
 		{
 			std::shared_ptr<HttpsCertificate> https_certificate;
+			bool log_no_certificate = false;
 
+			if (_accept_enabled)
 			{
 				ov::LockGuard lock_guard(_https_certificate_map_mutex);
-				if (_https_certificate_map.empty())
+				if (_https_certificate_map.empty() == false)
 				{
-					logte("Could not handle connection event: there is no certificate");
-					return;
+					// Eventually this certificate will be ignored after SNI works.
+					// - SSL_accept() requires an SSL instance
+					// - SSL_CTX is required to create an SSL instance
+					// - SSL_CTX contains certificate information.
+					// - An empty SSL_CTX could be used, but we just used the first certificate
+					https_certificate = _https_certificate_map.begin()->second;
 				}
-
-				// Eventually this certificate will be ignored after SNI works.
-				// - SSL_accept() requires an SSL instance
-				// - SSL_CTX is required to create an SSL instance
-				// - SSL_CTX contains certificate information.
-				// - An empty SSL_CTX could be used, but we just used the first certificate
-				https_certificate = _https_certificate_map.begin()->second;
+				else
+				{
+					log_no_certificate	   = (_no_certificate_logged == false);
+					_no_certificate_logged = true;
+				}
 			}
 
 			auto client = ProcessConnect(remote);
 
 			if (client == nullptr)
 			{
+				return;
+			}
+
+			if (https_certificate == nullptr)
+			{
+				// `HttpConnection::Close()` takes its lock before the socket dispatch lock, which this callback holds,
+				// so the socket is closed directly. `OnDisconnected()` releases the registered connection.
+				remote->Close();
+
+				if (log_no_certificate)
+				{
+					logtw("TLS connections on %s are closed because there is no certificate", _address.ToString().CStr());
+				}
+
 				return;
 			}
 

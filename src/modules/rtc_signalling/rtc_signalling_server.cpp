@@ -240,11 +240,9 @@ bool RtcSignallingServer::Start(
 			_http_server_list = std::move(http_server_list);
 			_https_server_list = std::move(https_server_list);
 
-			// Replay any certificates that were inserted before `Start()` built the HTTPS
-			// server list (e.g., during the WebRTC provider's `OnCreateHost()` pass that
-			// runs after `RegisterModule()` but before `Bind()`).
-			// Without this replay those inserts would never reach a live server
-			// and `HttpsServer::OnConnected()` would refuse TLS handshakes with "there is no certificate".
+			// Replay the certificates inserted before `Start()` built the HTTPS server list,
+			// e.g. during the WebRTC provider's `OnCreateHost()` pass between `RegisterModule()` and `Bind()`.
+			// These servers close every TLS connection until a certificate reaches them (`HttpsServer::OnConnected()`).
 			// Best-effort: log and continue so one bad cert does not abort the whole module start.
 			for (const auto &[cert_name, cert] : _certificate_map)
 			{
