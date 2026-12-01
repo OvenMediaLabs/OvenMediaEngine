@@ -68,7 +68,7 @@ namespace ov
 			return reinterpret_cast<const T *>(GetData());
 		}
 
-		inline const uint8_t At(off_t index) const
+		inline uint8_t At(off_t index) const
 		{
 			return AtAs<uint8_t>(index);
 		}

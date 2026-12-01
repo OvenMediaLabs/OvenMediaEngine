@@ -63,7 +63,7 @@ namespace cfg
 		{
 			SetJsonChildValue(value_type, object, child_name, Json::Value(original_value.CStr()));
 		}
-		static void SetJsonChildValue(ValueType value_type, Json::Value &object, const ov::String &child_name, const Item &original_value)
+		static void SetJsonChildValue([[maybe_unused]] ValueType value_type, [[maybe_unused]] Json::Value &object, [[maybe_unused]] const ov::String &child_name, [[maybe_unused]] const Item &original_value)
 		{
 			// This function is declared for the specialization of this API and is not actually called
 			OV_ASSERT2(false);

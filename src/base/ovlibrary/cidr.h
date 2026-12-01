@@ -1,6 +1,12 @@
 #pragma once
 
-#include "base/common_types.h"
+#include <arpa/inet.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "./string.h"
 
 namespace ov
 {

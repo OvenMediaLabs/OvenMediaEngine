@@ -56,7 +56,7 @@ namespace cfg
 		virtual void FromString(const ov::String &str) = 0;
 
 		MAY_THROWS(cfg::ConfigError)
-		bool IsParsed(const void *target) const
+		bool IsParsed([[maybe_unused]] const void *target) const
 		{
 			throw CreateConfigError("Use Item::IsParsed() instead");
 		}

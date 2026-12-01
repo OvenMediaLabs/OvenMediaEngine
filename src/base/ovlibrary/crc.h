@@ -2,7 +2,8 @@
 
 // This code is referenced from https://rosettacode.org/wiki/CRC-32#C
 
-#include "base/common_types.h"
+#include <cstddef>
+#include <cstdint>
 
 namespace ov
 {
