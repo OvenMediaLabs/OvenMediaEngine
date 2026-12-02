@@ -76,6 +76,14 @@ namespace cfg
 			return _is_parsed;
 		}
 
+		// Where this item was read from, such as "Server.yaml:12:5"
+		// Only YAML knows the line and the column, XML and JSON give the file name
+		// Empty when the item was not read from a file
+		const ov::String &GetLocation() const
+		{
+			return _location;
+		}
+
 		void SetParsed(bool is_parsed)
 		{
 			_is_parsed = is_parsed;
@@ -314,6 +322,8 @@ namespace cfg
 
 		bool _is_parsed			 = false;
 		bool _is_read_only		 = true;
+
+		ov::String _location;
 
 		ItemName _item_name;
 

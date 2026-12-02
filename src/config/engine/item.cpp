@@ -148,6 +148,7 @@ namespace cfg
 
 		_is_parsed		   = item._is_parsed;
 		_is_read_only	   = item._is_read_only;
+		_location		   = item._location;
 
 		_item_name		   = item._item_name;
 
@@ -163,6 +164,7 @@ namespace cfg
 
 		std::swap(_is_parsed, item._is_parsed);
 		std::swap(_is_read_only, item._is_read_only);
+		std::swap(_location, item._location);
 
 		std::swap(_item_name, item._item_name);
 
@@ -177,6 +179,7 @@ namespace cfg
 
 		_is_parsed		   = item._is_parsed;
 		_is_read_only	   = item._is_read_only;
+		_location		   = item._location;
 
 		_item_name		   = item._item_name;
 
@@ -932,6 +935,8 @@ namespace cfg
 		{
 			// "include" attribute is not present
 		}
+
+		_location = data_source.GetLocation();
 
 		for (auto &child : _children)
 		{

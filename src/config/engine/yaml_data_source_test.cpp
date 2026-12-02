@@ -347,6 +347,40 @@ TEST_F(ConfigYamlDataSource, ErrorInAnIncludedFilePointsIntoThatFile)
 	EXPECT_TRUE(Contains(message, "unknown item \"wieght\""));
 }
 
+TEST_F(ConfigYamlDataSource, ItemTellsWhereItWasRead)
+{
+	WriteFile("Sample.yaml",
+			  "# a comment\n"
+			  "name: sample\n"
+			  "port: 80\n"
+			  "tls: { certPath: ./a.crt }\n"
+			  "names: [first]\n"
+			  "children:\n"
+			  "  - name: a\n"
+			  "  - include: children/*.yaml\n");
+	WriteFile("children/b.yaml", "# a child of its own file\n\nname: b\n");
+
+	Sample sample;
+	// An item that was not read has no location
+	EXPECT_TRUE(sample.GetLocation().IsEmpty());
+
+	Load(&sample);
+
+	EXPECT_TRUE(sample.GetLocation().HasSuffix("Sample.yaml:2:1"));
+	// A member is where its key is
+	EXPECT_TRUE(sample.tls.GetLocation().HasSuffix("Sample.yaml:4:1"));
+	EXPECT_TRUE(sample.names.GetLocation().HasSuffix("Sample.yaml:5:1"));
+	// A value of a list is where the value starts
+	ASSERT_EQ(sample.children.child_list.size(), 2u);
+	EXPECT_TRUE(sample.children.child_list[0].GetLocation().HasSuffix("Sample.yaml:7:5"));
+	// A value from an included file is in that file
+	EXPECT_TRUE(sample.children.child_list[1].GetLocation().HasSuffix("b.yaml:3:1"));
+
+	// A copy keeps the location
+	Child copy = sample.children.child_list[1];
+	EXPECT_TRUE(copy.GetLocation().HasSuffix("b.yaml:3:1"));
+}
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
