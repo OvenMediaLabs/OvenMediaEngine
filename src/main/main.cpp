@@ -16,6 +16,7 @@
 #include <config/config_manager.h>
 #include <mediarouter/mediarouter.h>
 #include <modules/address/address_utilities.h>
+#include <modules/http/server/https_server.h>
 #include <modules/sdp/sdp_regex_pattern.h>
 #include <modules/task_pool/task_pool.h>
 #include <monitoring/monitoring.h>
@@ -128,6 +129,10 @@ int main(int argc, char *argv[])
 	INIT_EXTERNAL_MODULE("Jemalloc", InitializeJemalloc);
 	INIT_EXTERNAL_MODULE("Whisper.cpp", InitializeWhisper);
 
+	// HTTPS ports open before their certificates are inserted: publishers in the module `Start()`,
+	// providers in `Bind()`, and the API server in `api_server->Start()`.
+	http::svr::HttpsServer::SetAcceptEnabled(false);
+
 	//--------------------------------------------------------------------
 	// Create the modules
 	//--------------------------------------------------------------------
@@ -169,43 +174,44 @@ int main(int argc, char *argv[])
 
 	auto api_server = std::make_shared<api::Server>();
 
-	if (succeeded)
-	{
+	succeeded		= succeeded && [&]() -> bool {
 		logti("All pre-server modules are initialized successfully");
 
-		if (orchestrator->StartServer(server_config))
+		if (orchestrator->StartServer(server_config) == false)
 		{
-			// Open push provider listeners. By this point `StartServer()`'s `CreateVirtualHosts()`
-			// has notified every registered module of existing vhosts/apps, so push providers
-			// have populated state before accepting any traffic. Pull providers and the
-			// scheduled/multiplex providers do not have listeners of their own and skip this.
-			bool bind_ok = ((webrtc_provider == nullptr) || webrtc_provider->Bind()) &&
-						   ((mpegts_provider == nullptr) || mpegts_provider->Bind()) &&
-						   ((srt_provider == nullptr) || srt_provider->Bind()) &&
-						   ((rtmp_provider == nullptr) || rtmp_provider->Bind());
+			return false;
+		}
 
-			if (bind_ok == false)
-			{
-				logte("Failed to bind one or more push provider listeners");
-				succeeded = false;
-			}
+		// Open push provider listeners. By this point `StartServer()`'s `CreateVirtualHosts()`
+		// has notified every registered module of existing vhosts/apps, so push providers
+		// have populated state before accepting any traffic. Pull providers and the
+		// scheduled/multiplex providers do not have listeners of their own and skip this.
+		if (((webrtc_provider != nullptr) && (webrtc_provider->Bind() == false)) ||
+			((mpegts_provider != nullptr) && (mpegts_provider->Bind() == false)) ||
+			((srt_provider != nullptr) && (srt_provider->Bind() == false)) ||
+			((rtmp_provider != nullptr) && (rtmp_provider->Bind() == false)))
+		{
+			logte("Failed to bind one or more push provider listeners");
+			return false;
+		}
 
-			if (succeeded)
-			{
-				logti("All modules are initialized successfully");
+		logti("All modules are initialized successfully");
 
-				if (api_server->Start(server_config))
-				{
-					if (parse_option.start_service)
-					{
-						ov::Daemon::SetEvent();
-					}
+		return api_server->Start(server_config);
+	}();
 
-					while (ov::sig::WaitAndStop(1000) == false)
-					{
-					}
-				}
-			}
+	if (succeeded)
+	{
+		// All certificates are inserted by now, including the cached ones `Bind()` replays and the API server's own.
+		http::svr::HttpsServer::SetAcceptEnabled(true);
+
+		if (parse_option.start_service)
+		{
+			ov::Daemon::SetEvent();
+		}
+
+		while (ov::sig::WaitAndStop(1000) == false)
+		{
 		}
 	}
 
