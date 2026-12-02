@@ -24,7 +24,7 @@ namespace cfg
 	//--------------------------------------------------------------------
 	MAY_THROWS(cfg::ConfigError)
 	template <typename Tvalue_type, std::enable_if_t<!std::is_base_of_v<Item, Tvalue_type>, int> = 0>
-	void CopyValueToXmlNode(pugi::xml_node &node, const ov::String &item_name, const Tvalue_type *value, bool include_default_values)
+	void CopyValueToXmlNode(pugi::xml_node &node, [[maybe_unused]] const ov::String &item_name, const Tvalue_type *value, [[maybe_unused]] bool include_default_values)
 	{
 		node.text().set(ToString(value));
 	}
@@ -41,7 +41,7 @@ namespace cfg
 	//--------------------------------------------------------------------
 	MAY_THROWS(cfg::ConfigError)
 	template <typename Tvalue_type, std::enable_if_t<!std::is_base_of_v<Item, Tvalue_type>, int> = 0>
-	void CopyValueToJson(Json::Value &json, const Tvalue_type *value, bool original_value, bool include_default_values)
+	void CopyValueToJson([[maybe_unused]] Json::Value &json, [[maybe_unused]] const Tvalue_type *value, [[maybe_unused]] bool original_value, [[maybe_unused]] bool include_default_values)
 	{
 		// This function is declared for the specialization of this API and is not actually called
 		OV_ASSERT2(false);
@@ -252,7 +252,7 @@ namespace cfg
 			_item_list->clear();
 		}
 
-		ov::String ToString(int indent_count, const std::shared_ptr<const Child> &list_info) const override
+		ov::String ToString(int indent_count, [[maybe_unused]] const std::shared_ptr<const Child> &list_info) const override
 		{
 			if (_item_list->empty())
 			{
@@ -313,7 +313,7 @@ namespace cfg
 
 		MAY_THROWS(cfg::ConfigError)
 		template <typename Titem_type = Tlist_item, std::enable_if_t<std::is_base_of_v<Item, Titem_type>, int> = 0>
-		void SetValue(const DataSource &data_source, ValueType list_item_type, bool resolve_path, bool omit_json)
+		void SetValue(const DataSource &data_source, [[maybe_unused]] ValueType list_item_type, [[maybe_unused]] bool resolve_path, [[maybe_unused]] bool omit_json)
 		{
 			Tlist_item list_item;
 
@@ -330,7 +330,7 @@ namespace cfg
 		}
 
 		template <typename Titem_type = Tlist_item, std::enable_if_t<!std::is_base_of_v<Item, Titem_type>, int> = 0>
-		void ValidateOmitJsonNameRule(const ov::String &item_path, const ItemName &item_name) const
+		void ValidateOmitJsonNameRule([[maybe_unused]] const ov::String &item_path, [[maybe_unused]] const ItemName &item_name) const
 		{
 			OV_ASSERT2(false);
 		}

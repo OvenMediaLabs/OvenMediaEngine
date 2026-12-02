@@ -23,6 +23,26 @@ target_include_directories(pugixml PUBLIC
 )
 target_compile_features(pugixml PUBLIC cxx_std_17)
 
+# ==============================================================================
+# libyaml  (bundled source - only the files needed to parse, the emitter is left out)
+# ==============================================================================
+add_library(yaml STATIC
+    "libyaml-0.2.7/src/api.c"
+    "libyaml-0.2.7/src/parser.c"
+    "libyaml-0.2.7/src/reader.c"
+    "libyaml-0.2.7/src/scanner.c"
+)
+target_include_directories(yaml PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/libyaml-0.2.7/include"
+)
+# libyaml-0.2.7/src/config.h holds the version that the upstream build generates
+target_compile_definitions(yaml
+    PRIVATE
+        HAVE_CONFIG_H=1
+    PUBLIC
+        YAML_DECLARE_STATIC
+)
+
 # Register bundled third-party static libs in the global OME_STATIC_LIBS list
 # so main/CMakeLists.txt can pull them in automatically.
-set_property(GLOBAL APPEND PROPERTY OME_STATIC_LIBS jsoncpp pugixml)
+set_property(GLOBAL APPEND PROPERTY OME_STATIC_LIBS jsoncpp pugixml yaml)

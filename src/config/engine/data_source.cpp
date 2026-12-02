@@ -10,12 +10,14 @@
 
 #include <algorithm>
 #include <fstream>
+#include <functional>
 #include <regex>
 
 #include "./annotations.h"
 #include "./config_error.h"
 #include "./item.h"
 #include "./variant.h"
+#include "./yaml_reader.h"
 
 #define OV_LOG_TAG "Config.DataSource"
 
@@ -389,7 +391,7 @@ namespace cfg
 		return Json::nullValue;
 	}
 
-	Variant GetJsonList(const ov::String &current_path, const ov::String &file_name, const Json::Value &json, const ov::String &name, bool omit_json, Json::Value *original_value, CheckUnknownItems check_unknown_items)
+	Variant GetJsonList(const ov::String &current_path, const Json::Value &json, const ov::String &name, bool omit_json, Json::Value *original_value, const std::function<DataSource(const Json::Value &)> &new_child_data_source)
 	{
 		// json:
 		//
@@ -449,7 +451,7 @@ namespace cfg
 
 		for (const auto &json_value : value_list)
 		{
-			data_sources.emplace_back(current_path, file_name, name, json_value, check_unknown_items);
+			data_sources.push_back(new_child_data_source(json_value));
 		}
 
 		if (original_value != nullptr)
@@ -514,7 +516,7 @@ namespace cfg
 
 		logtt("Trying to create a DataSource for %s from %s file: %s [cwd: %s => %s, file: %s]",
 			  root_name.ToString().CStr(),
-			  (type == DataType::Xml) ? "XML" : "JSON",
+			  (type == DataType::Xml) ? "XML" : ((type == DataType::Json) ? "JSON" : "YAML"),
 			  _full_file_path.CStr(),
 			  current_path.CStr(), _current_file_path.CStr(),
 			  file_name.CStr());
@@ -546,6 +548,10 @@ namespace cfg
 
 			case DataType::Json:
 				LoadFromJson(file_name, root_name.GetName(_type));
+				return;
+
+			case DataType::Yaml:
+				LoadFromYaml(file_name);
 				return;
 		}
 
@@ -589,6 +595,149 @@ namespace cfg
 		}
 	}
 
+	void DataSource::LoadFromYaml(const ov::String &file_name)
+	{
+		std::ifstream yaml_file;
+		yaml_file.open(file_name, std::ifstream::in | std::ifstream::binary);
+
+		if (yaml_file.is_open() == false)
+		{
+			throw CreateConfigError("Could not read the file: %s", file_name.CStr());
+		}
+
+		std::string text((std::istreambuf_iterator<char>(yaml_file)), std::istreambuf_iterator<char>());
+		yaml_file.close();
+
+		_json		= ReadYaml(file_name, text);
+		_line_index = std::make_shared<YamlLineIndex>(std::move(text));
+	}
+
+	DataSource DataSource::NewChildDataSource(const ov::String &json_name, const Json::Value &json) const
+	{
+		DataSource child(_current_file_path, _file_name, json_name, json, _check_unknown_items);
+
+		child._type		  = _type;
+		child._line_index = _line_index;
+
+		return child;
+	}
+
+	ov::String DataSource::GetLocation() const
+	{
+		return GetLocation(_json);
+	}
+
+	ov::String DataSource::GetLocation(const Json::Value &value) const
+	{
+		if ((_type == DataType::Yaml) && (_line_index != nullptr))
+		{
+			size_t line	  = 0;
+			size_t column = 0;
+
+			_line_index->GetPosition(static_cast<size_t>(value.getOffsetStart()), &line, &column);
+
+			return ov::String::FormatString("%s:%zu:%zu", _file_name.CStr(), line, column);
+		}
+
+		return _file_name;
+	}
+
+	void DataSource::CheckYamlValue(ValueType value_type, const ov::String &name, const Json::Value &json) const
+	{
+		if (json.isNull())
+		{
+			// Nothing is written
+			return;
+		}
+
+		// A value of a list has no name of its own
+		const auto &label = name.IsEmpty() ? _json_name : name;
+		const char *shape = json.isObject() ? "a mapping" : (json.isArray() ? "a list" : "a single value");
+
+		switch (value_type)
+		{
+			case ValueType::Unknown:
+				return;
+
+			case ValueType::Item:
+				[[fallthrough]];
+			case ValueType::List:
+				// An item that holds only a list is written as the list itself, so both shapes are allowed here
+				if ((json.isObject() == false) && (json.isArray() == false))
+				{
+					throw CreateConfigError("%s: \"%s\" must be a mapping or a list, but %s (\"%s\") is written", GetLocation(json).CStr(), label.CStr(), shape, json.asCString());
+				}
+				return;
+
+			default:
+				break;
+		}
+
+		if (json.isString() == false)
+		{
+			throw CreateConfigError("%s: \"%s\" must be a single value, but %s is written", GetLocation(json).CStr(), label.CStr(), shape);
+		}
+
+		const std::string text = json.asString();
+		// How many characters of the text the conversion used
+		size_t used			   = 0;
+		bool is_valid		   = true;
+
+		switch (value_type)
+		{
+			case ValueType::Integer:
+				[[fallthrough]];
+			case ValueType::Long:
+				try
+				{
+					if (value_type == ValueType::Integer)
+					{
+						(void)std::stoi(text, &used, 10);
+					}
+					else
+					{
+						(void)std::stoll(text, &used, 10);
+					}
+				}
+				catch (const std::exception &)
+				{
+					is_valid = false;
+				}
+
+				if ((is_valid == false) || (used != text.size()))
+				{
+					throw CreateConfigError("%s: \"%s\" must be a whole number, but \"%s\" is written", GetLocation(json).CStr(), label.CStr(), text.c_str());
+				}
+				return;
+
+			case ValueType::Double:
+				try
+				{
+					(void)std::stod(text, &used);
+				}
+				catch (const std::exception &)
+				{
+					is_valid = false;
+				}
+
+				if ((is_valid == false) || (used != text.size()))
+				{
+					throw CreateConfigError("%s: \"%s\" must be a number, but \"%s\" is written", GetLocation(json).CStr(), label.CStr(), text.c_str());
+				}
+				return;
+
+			case ValueType::Boolean:
+				if ((text != "true") && (text != "false"))
+				{
+					throw CreateConfigError("%s: \"%s\" must be true or false, but \"%s\" is written", GetLocation(json).CStr(), label.CStr(), text.c_str());
+				}
+				return;
+
+			default:
+				return;
+		}
+	}
+
 	void DataSource::CheckUnknownItems(const ov::String &path,
 									   const std::unordered_map<ov::String, std::shared_ptr<Child>> &children_for_xml,
 									   const std::unordered_map<ov::String, std::shared_ptr<Child>> &children_for_json) const
@@ -628,6 +777,8 @@ namespace cfg
 				}
 				break;
 
+			case DataType::Yaml:
+				[[fallthrough]];
 			case DataType::Json: {
 				if (_json.isObject())
 				{
@@ -641,6 +792,22 @@ namespace cfg
 						{
 							// $ == attributes
 							continue;
+						}
+
+						if (_type == DataType::Yaml)
+						{
+							if (children_for_json.find(name) != children_for_json.end())
+							{
+								continue;
+							}
+
+							if (name == "include")
+							{
+								// YAML writes this attribute as a plain key
+								continue;
+							}
+
+							throw CreateConfigError("%s: unknown item \"%s\" in %s", GetLocation(_json[member]).CStr(), name.CStr(), path.CStr());
 						}
 
 						if (children_for_json.find(name) == children_for_json.end())
@@ -675,6 +842,8 @@ namespace cfg
 				// }
 				return true;
 
+			case DataType::Yaml:
+				[[fallthrough]];
 			case DataType::Json:
 				return _json.isArray();
 		}
@@ -690,6 +859,8 @@ namespace cfg
 			case DataType::Xml:
 				return GetValueFromXml(value_type, "", false, resolve_path, original_value);
 
+			case DataType::Yaml:
+				[[fallthrough]];
 			case DataType::Json:
 				return GetValueFromJson(value_type, "", false, resolve_path, omit_json, original_value);
 		}
@@ -705,6 +876,8 @@ namespace cfg
 			case DataType::Xml:
 				return GetValueFromXml(value_type, name.GetName(_type), true, resolve_path, original_value);
 
+			case DataType::Yaml:
+				[[fallthrough]];
 			case DataType::Json: {
 				const auto &json_name = name.GetName(_type);
 
@@ -761,53 +934,93 @@ namespace cfg
 			case ValueType::String: {
 				auto &json		= is_child ? GetJsonValue(_json, name) : _json;
 				*original_value = json;
+				if (_type == DataType::Yaml)
+				{
+					CheckYamlValue(value_type, name, json);
+				}
 				return json.isNull() ? Variant() : ov::Converter::ToString(Preprocess(_current_file_path, ov::Converter::ToString(json), resolve_path));
 			}
 
 			case ValueType::Integer: {
 				auto &json		= is_child ? GetJsonValue(_json, name) : _json;
 				*original_value = json;
+				if (_type == DataType::Yaml)
+				{
+					CheckYamlValue(value_type, name, json);
+				}
 				return json.isNull() ? Variant() : ov::Converter::ToInt32(json);
 			}
 
 			case ValueType::Long: {
 				auto &json		= is_child ? GetJsonValue(_json, name) : _json;
 				*original_value = json;
+				if (_type == DataType::Yaml)
+				{
+					CheckYamlValue(value_type, name, json);
+				}
 				return json.isNull() ? Variant() : ov::Converter::ToInt64(json);
 			}
 
 			case ValueType::Boolean: {
 				auto &json		= is_child ? GetJsonValue(_json, name) : _json;
 				*original_value = json;
+				if (_type == DataType::Yaml)
+				{
+					CheckYamlValue(value_type, name, json);
+				}
 				return json.isNull() ? Variant() : ov::Converter::ToBool(json);
 			}
 
 			case ValueType::Double: {
 				auto &json		= is_child ? GetJsonValue(_json, name) : _json;
 				*original_value = json;
+				if (_type == DataType::Yaml)
+				{
+					CheckYamlValue(value_type, name, json);
+				}
 				return json.isNull() ? Variant() : ov::Converter::ToDouble(json);
 			}
 
 			case ValueType::Attribute: {
-				auto attribute	= GetJsonAttribute(_json, name);
+				// YAML writes an attribute as a plain key
+				auto attribute	= (_type == DataType::Yaml) ? GetJsonValue(_json, name) : GetJsonAttribute(_json, name);
 				*original_value = attribute;
+				if (_type == DataType::Yaml)
+				{
+					CheckYamlValue(ValueType::String, name, attribute);
+				}
 				return attribute.isNull() ? Variant() : Preprocess(_current_file_path, ov::Converter::ToString(attribute), resolve_path);
 			}
 
 			case ValueType::Text: {
 				auto &json		= is_child ? GetJsonValue(_json, name) : _json;
 				*original_value = json;
+				if (_type == DataType::Yaml)
+				{
+					CheckYamlValue(value_type, name, json);
+				}
 				return json.isNull() ? Variant() : Preprocess(_current_file_path, ov::Converter::ToString(json), resolve_path);
 			}
 
 			case ValueType::Item: {
 				auto &json = is_child ? GetJsonValue(_json, name) : _json;
 				SET_ORIGINAL_VALUE_IF_NOT_NULL(json);
-				return json.isNull() ? Variant() : DataSource(_current_file_path, _file_name, name, json, _check_unknown_items);
+				if (_type == DataType::Yaml)
+				{
+					CheckYamlValue(value_type, name, json);
+				}
+				return json.isNull() ? Variant() : NewChildDataSource(name, json);
 			}
 
 			case ValueType::List: {
-				return GetJsonList(_current_file_path, _file_name, _json, name, omit_json, original_value, _check_unknown_items);
+				if (_type == DataType::Yaml)
+				{
+					CheckYamlValue(value_type, name, omit_json ? _json : GetJsonValue(_json, name));
+				}
+
+				return GetJsonList(_current_file_path, _json, name, omit_json, original_value, [this, &name](const Json::Value &child) {
+					return NewChildDataSource(name, child);
+				});
 			}
 		}
 
@@ -865,6 +1078,8 @@ namespace cfg
 				return writer.result;
 			}
 
+			case DataType::Yaml:
+				[[fallthrough]];
 			case DataType::Json:
 				return ov::Json::Stringify(_json, true);
 		}

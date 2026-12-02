@@ -63,6 +63,12 @@ namespace cfg
 		{
 			SetJsonChildValue(value_type, object, child_name, Json::Value(original_value.CStr()));
 		}
+		// A number or a boolean matches this overload exactly, so a list of them is not ambiguous
+		template <typename Tvalue, std::enable_if_t<std::is_arithmetic_v<Tvalue>, int> = 0>
+		static void SetJsonChildValue(ValueType value_type, Json::Value &object, const ov::String &child_name, const Tvalue &original_value)
+		{
+			SetJsonChildValue(value_type, object, child_name, Json::Value(original_value));
+		}
 		static void SetJsonChildValue([[maybe_unused]] ValueType value_type, [[maybe_unused]] Json::Value &object, [[maybe_unused]] const ov::String &child_name, [[maybe_unused]] const Item &original_value)
 		{
 			// This function is declared for the specialization of this API and is not actually called

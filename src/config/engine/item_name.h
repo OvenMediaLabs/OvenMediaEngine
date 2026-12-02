@@ -20,7 +20,9 @@ namespace cfg
 	enum class DataType
 	{
 		Xml,
-		Json
+		Json,
+		// Read into the same tree as JSON, so it uses the JSON names
+		Yaml
 	};
 
 	struct ItemName
@@ -49,6 +51,8 @@ namespace cfg
 				default:
 					return xml_name;
 
+				case DataType::Yaml:
+					[[fallthrough]];
 				case DataType::Json:
 					return json_name;
 			}

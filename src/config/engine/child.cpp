@@ -120,6 +120,11 @@ namespace cfg
 			{
 				if (is_parent_optional == false)
 				{
+					if (data_source.GetType() == DataType::Yaml)
+					{
+						throw CreateConfigError("%s: \"%s\" is required in %s", data_source.GetLocation().CStr(), name.CStr(), item_path.CStr());
+					}
+
 					throw CreateConfigError("%s is not optional", child_path.CStr());
 				}
 
