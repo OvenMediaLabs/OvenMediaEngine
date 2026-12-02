@@ -8,6 +8,7 @@
 //==============================================================================
 #include "data_source.h"
 
+#include <algorithm>
 #include <fstream>
 #include <regex>
 
@@ -834,6 +835,9 @@ namespace cfg
 			{
 				throw CreateConfigError("Could not obtain file list: current path: %s, include pattern: %s (%s)", current_path.CStr(), include_file_path.CStr(), path_error->What());
 			}
+
+			// The order of a directory listing is not defined, so read the files by name
+			std::sort(file_list.begin(), file_list.end());
 
 			if (pattern != nullptr)
 			{
