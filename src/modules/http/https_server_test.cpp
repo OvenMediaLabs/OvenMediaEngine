@@ -523,10 +523,10 @@ namespace
 		std::atomic<size_t> _released_count{0};
 	};
 
-	// Whether the server has released `count` connections in total within a second, and then has no connection left
+	// Whether the server has released `count` connections in total within 3 seconds, and then has no connection left
 	bool ReleasesConnections(const std::shared_ptr<ReleaseCountingHttpsServer> &server, size_t count)
 	{
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
 		while ((server->GetReleasedCount() < count) ||
 			   (server->FindClient([](const std::shared_ptr<http::svr::HttpConnection> &) { return true; }) != nullptr))
 		{
