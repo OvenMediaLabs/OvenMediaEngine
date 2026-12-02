@@ -45,7 +45,7 @@ namespace cfg
 			}
 
 			case ValueType::Long: {
-				auto converted			= value.TryCast<int, int64_t, long, int>();
+				auto converted			= value.TryCast<int64_t, int64_t, long, int>();
 				*(TryCast<int64_t *>()) = converted;
 				SET_IF_NOT_NULL(original_value, converted);
 				break;
