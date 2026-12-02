@@ -95,6 +95,7 @@ namespace ov
 		// DER-encoded response to staple, or nullptr if there is none or it has expired.
 		// Without a response, first waits up to `timeout` for a fetch of this certificate that is running,
 		// but not past `MAX_FETCH_WAIT_WINDOW` from its start. Blocks the calling thread meanwhile.
+		// Does not wait after a failed fetch until one succeeds, so that a responder outage stalls no handshake.
 		std::shared_ptr<const Data> WaitForStapleData(std::chrono::milliseconds timeout) const;
 
 	private:
@@ -167,7 +168,7 @@ namespace ov
 		// A response shorter-lived than MIN_FETCH_INTERVAL has been warned about, until a normal one arrives
 		bool _short_lifetime_warned OV_GUARDED_BY(_state_mutex) = false;
 		// Between `TryBeginFetch()` and the end of `Fetch()` or `AbortFetch()`.
-		// Handshakes without a response wait for it.
+		// Handshakes without a response wait for it, unless a fetch has failed since the last success.
 		bool _fetching OV_GUARDED_BY(_state_mutex)				= false;
 		Clock::time_point _fetch_started_at OV_GUARDED_BY(_state_mutex);
 	};

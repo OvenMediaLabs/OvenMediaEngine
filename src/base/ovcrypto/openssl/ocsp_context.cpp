@@ -313,7 +313,7 @@ namespace ov
 
 		auto staple = GetStapleDataLocked();
 
-		if ((staple == nullptr) && _fetching)
+		if ((staple == nullptr) && _fetching && (_failure_count == 0))
 		{
 			const auto deadline = std::min(Clock::now() + timeout, _fetch_started_at + MAX_FETCH_WAIT_WINDOW);
 
