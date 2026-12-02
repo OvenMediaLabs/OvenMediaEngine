@@ -98,7 +98,8 @@ namespace http
 		void HttpsServer::OnConnected(const std::shared_ptr<ov::Socket> &remote)
 		{
 			std::shared_ptr<HttpsCertificate> https_certificate;
-			bool log_no_certificate = false;
+			bool log_no_certificate	 = false;
+			bool log_accept_disabled = false;
 
 			if (_accept_enabled)
 			{
@@ -118,6 +119,10 @@ namespace http
 					_no_certificate_logged = true;
 				}
 			}
+			else
+			{
+				log_accept_disabled = (_accept_disabled_logged.exchange(true) == false);
+			}
 
 			auto client = ProcessConnect(remote);
 
@@ -135,6 +140,11 @@ namespace http
 				if (log_no_certificate)
 				{
 					logtw("TLS connections on %s are closed because there is no certificate", _address.ToString().CStr());
+				}
+
+				if (log_accept_disabled)
+				{
+					logti("TLS connections on %s are closed until the server finishes starting", _address.ToString().CStr());
 				}
 
 				return;

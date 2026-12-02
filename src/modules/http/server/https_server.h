@@ -70,6 +70,9 @@ namespace http
 
 			// Whether a connection closed for lack of a certificate has been logged since the last `InsertCertificate()`
 			bool _no_certificate_logged OV_GUARDED_BY(_https_certificate_map_mutex) = false;
+
+			// Whether a connection closed while accepting is disabled has been logged
+			std::atomic<bool> _accept_disabled_logged{false};
 		};
 	}  // namespace svr
 }  // namespace http
