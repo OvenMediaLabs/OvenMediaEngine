@@ -105,6 +105,9 @@ namespace pub
 		{
 			case pub::Session::SessionState::Ready:
 				[[fallthrough]];
+			// State of Record failed. It is started again when its next attempt is due.
+			case pub::Session::SessionState::Error:
+				[[fallthrough]];
 			case pub::Session::SessionState::Stopped:
 				if (session->Start() == true)
 				{
@@ -117,9 +120,6 @@ namespace pub
 				[[fallthrough]];
 			// State of Stopping
 			case pub::Session::SessionState::Stopping:
-				[[fallthrough]];
-			// State of Record failed
-			case pub::Session::SessionState::Error:
 				[[fallthrough]];
 			default:
 				break;

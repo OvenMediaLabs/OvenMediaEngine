@@ -26,6 +26,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "file_application.h"
 #include "file_export.h"
@@ -126,9 +127,9 @@ namespace
 			cmn::BitstreamFormat::H264_ANNEXB, cmn::PacketType::NALU);
 	}
 
-	bool WaitUntil(const std::function<bool()> &condition)
+	bool WaitUntil(const std::function<bool()> &condition, std::chrono::seconds timeout = DEADLINE)
 	{
-		const auto until = std::chrono::steady_clock::now() + DEADLINE;
+		const auto until = std::chrono::steady_clock::now() + timeout;
 
 		while (condition() == false)
 		{
@@ -242,6 +243,21 @@ protected:
 	fs::path File(int sequence, const char *extension) const
 	{
 		return _directory / ("file_" + std::to_string(sequence) + "." + extension);
+	}
+
+	// A recording writes to a temporary file until the file is complete
+	std::vector<fs::path> TemporaryFiles() const
+	{
+		std::vector<fs::path> files;
+		for (const auto &entry : fs::directory_iterator(_directory))
+		{
+			if (entry.path().filename().string().rfind("tmp_", 0) == 0)
+			{
+				files.push_back(entry.path());
+			}
+		}
+
+		return files;
 	}
 
 	uint64_t RecordBytes(int sequence) const
@@ -442,4 +458,99 @@ TEST_F(FilePublisherTest, RecordWaitsForItsPreviousSession)
 	// The first session has closed its two files, so the next one continues after them
 	EXPECT_TRUE(fs::exists(File(1, "xml")));
 	EXPECT_EQ(record->GetSequence(), 2u);
+}
+
+// A recording that failed is started again in its session, after a delay, and continues the same recording
+TEST_F(FilePublisherTest, RecordingStartsAgainAfterAWriteError)
+{
+	auto stream_info = MakeStreamInfo();
+	auto record		 = MakeRecord();
+	ASSERT_EQ(_application->RecordStart(record)->GetCode(), pub::FilePublisher::FilePublisherStatusCode::Success);
+	ASSERT_TRUE(_application->OnStreamCreated(stream_info));
+	ASSERT_TRUE(_application->OnStreamPrepared(stream_info));
+
+	const std::string transaction_id = record->GetTransactionId().CStr();
+	auto stream						 = std::static_pointer_cast<pub::FileStream>(_application->GetStream(stream_info->GetId()));
+	ASSERT_NE(stream, nullptr);
+
+	auto broken_files = TemporaryFiles();
+	ASSERT_EQ(broken_files.size(), 1u);
+	const auto before_failure = std::chrono::steady_clock::now();
+
+	// The writer cannot convert a packet without data, which fails the recording.
+	// The worker releases the packet once it has gone all the way.
+	auto broken = std::make_shared<MediaPacket>(
+		cmn::MediaType::Video, VIDEO_TRACK,
+		nullptr,
+		3000, 3000, 3000,
+		MediaPacketFlag::NoFlag,
+		cmn::BitstreamFormat::H264_ANNEXB, cmn::PacketType::NALU);
+	_application->OnSendFrame(stream_info, MakeVideoPacket(0, true));
+	_application->OnSendFrame(stream_info, broken);
+	ASSERT_TRUE(WaitUntil([&]() {
+		return broken.use_count() == 1;
+	}));
+
+	// The session opens another file by itself. The attempt is due after five seconds, so this wait has a bound of its own.
+	ASSERT_TRUE(WaitUntil(
+		[&]() {
+			_application->SessionUpdateByStream(stream, false);
+			auto files = TemporaryFiles();
+			return (files.size() == 1) && (files[0] != broken_files[0]);
+		},
+		std::chrono::seconds(30)));
+	// It did not do so before the attempt was due, and the broken file is deleted
+	EXPECT_GE(std::chrono::steady_clock::now() - before_failure, pub::FileRetry::MIN_INTERVAL);
+	EXPECT_FALSE(fs::exists(broken_files[0]));
+
+	auto last = MakeVideoPacket(11, false);
+	_application->OnSendFrame(stream_info, MakeVideoPacket(10, true));
+	_application->OnSendFrame(stream_info, last);
+	ASSERT_TRUE(WaitUntil([&]() {
+		return last.use_count() == 1;
+	}));
+
+	_application->OnStreamDeleted(stream_info);
+	ASSERT_TRUE(Finished(Run([this]() {
+		_publisher->Stop();
+	})));
+
+	// The broken file has no entry, so the same recording continues with its sequence
+	EXPECT_EQ(ReadElement(File(0, "xml"), "transactionId"), transaction_id);
+	EXPECT_EQ(RecordBytes(0), 2 * sizeof(PAYLOAD));
+	EXPECT_FALSE(fs::exists(File(1, "xml")));
+}
+
+// The first attempt follows the failure after five seconds, each further one after twice the delay, up to a minute
+TEST(FileRetryTest, DelayDoublesUpToAMinute)
+{
+	pub::FileRetry retry;
+	pub::FileRetry::TimePoint now{};
+
+	EXPECT_TRUE(retry.IsDue(now));
+
+	for (int delay : {5, 10, 20, 40, 60, 60})
+	{
+		retry.OnFailure(now);
+
+		EXPECT_FALSE(retry.IsDue(now + std::chrono::seconds(delay) - std::chrono::milliseconds(1))) << delay;
+		now += std::chrono::seconds(delay);
+		EXPECT_TRUE(retry.IsDue(now)) << delay;
+	}
+}
+
+// A recording that works again starts with the short delay at its next failure
+TEST(FileRetryTest, ResetStartsOver)
+{
+	pub::FileRetry retry;
+	pub::FileRetry::TimePoint now{};
+
+	retry.OnFailure(now);
+	retry.OnFailure(now);
+	retry.Reset();
+	EXPECT_TRUE(retry.IsDue(now));
+
+	retry.OnFailure(now);
+	EXPECT_FALSE(retry.IsDue(now + std::chrono::seconds(4)));
+	EXPECT_TRUE(retry.IsDue(now + std::chrono::seconds(5)));
 }
