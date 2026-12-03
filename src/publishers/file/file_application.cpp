@@ -226,12 +226,15 @@ namespace pub
 
 			// Note: If GetStream is called while the FileStream is deleteing, a lock occurs.
 			auto stream = std::static_pointer_cast<FileStream>(GetStream(userdata->GetStreamName()));
-			if (stream != nullptr && stream->GetState() == pub::Stream::State::STARTED)
+			// Read once, the stream may be started between the two checks. No stream is handled like a stopped one.
+			auto stream_state = (stream != nullptr) ? stream->GetState() : pub::Stream::State::STOPPED;
+			if (stream_state == pub::Stream::State::STARTED)
 			{
 				// If the stream is already exist, the session is controlled according to the user request.
 				SessionControllInternal(stream, userdata);
 			}
-			else
+			// A stream that is still CREATED may be starting, and its session then already records.
+			else if (stream_state != pub::Stream::State::CREATED)
 			{
 				// If the stream is not exist, the record state is set to ready until the stream is created.
 				userdata->SetState(info::Record::RecordState::Ready);
