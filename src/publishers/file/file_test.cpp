@@ -410,6 +410,17 @@ TEST_F(FilePublisherTest, StoppedSessionDoesNotStart)
 	EXPECT_FALSE(session->Start());
 }
 
+// A session that was stopped while it recorded does not report a start
+TEST_F(FilePublisherTest, StoppedSessionThatRecordedDoesNotStart)
+{
+	auto session = CreateSession(MakeRecord());
+	ASSERT_TRUE(session->Start());
+
+	session->Stop();
+
+	EXPECT_FALSE(session->Start());
+}
+
 // A record started by the API is used again when its stream returns, after its previous session has finished
 TEST_F(FilePublisherTest, RecordWaitsForItsPreviousSession)
 {
