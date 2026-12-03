@@ -335,4 +335,7 @@ TEST_F(FilePublisherTest, RecordOfAStartingStreamKeepsItsState)
 	ASSERT_EQ(_application->RecordStart(other)->GetCode(), pub::FilePublisher::FilePublisherStatusCode::Success);
 
 	EXPECT_EQ(record->GetState(), info::Record::RecordState::Recording);
+
+	// The stream is never started, so nothing else removes its session
+	stream->RemoveSession(_session->GetId());
 }
