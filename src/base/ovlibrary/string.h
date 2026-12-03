@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "./format_string.h"
@@ -195,6 +196,12 @@ namespace ov
 			return s1.UpperCaseString() < s2.UpperCaseString();
 		}
 	};
+
+	// Lets fmt (and spdlog) format an ov::String as it is, e.g. fmt::format("{}", string)
+	inline std::string_view format_as(const String &string)
+	{
+		return std::string_view(string.CStr(), string.GetLength());
+	}
 }  // namespace ov
 
 namespace std

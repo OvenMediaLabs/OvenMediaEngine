@@ -10,6 +10,7 @@
 
 #include <base/ovlibrary/string.h>
 #include <base/ovlibrary/data.h>
+#include <spdlog/fmt/fmt.h>
 
 // ---------------------------------------------------------------------------
 // Construction & basic access
@@ -436,4 +437,21 @@ TEST(OvString, ToDataExcludesNull)
 	auto data = s.ToData(false);
 	ASSERT_NE(data, nullptr);
 	EXPECT_EQ(data->GetLength(), 2u);
+}
+
+// ---------------------------------------------------------------------------
+// Formatting with fmt
+// ---------------------------------------------------------------------------
+
+TEST(OvString, FormatsWithFmt)
+{
+	ov::String s("value");
+	EXPECT_EQ(fmt::format("[{}] [{:>7}]", s, s), "[value] [  value]");
+
+	// The length of the string is used, not the first null character
+	ov::String with_null("ab", 2);
+	with_null.Append("\0c", 2);
+	EXPECT_EQ(fmt::format("{}", with_null), std::string("ab\0c", 4));
+
+	EXPECT_EQ(fmt::format("{}", ov::String()), "");
 }
