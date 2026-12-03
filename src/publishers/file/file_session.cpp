@@ -57,6 +57,12 @@ namespace pub
 			return true;
 		}
 
+		// Stop() is final and may have been called before this lock was taken.
+		if (_sender_stop_flag.load())
+		{
+			return false;
+		}
+
 		_is_splitting.store(false);
 
 		_found_first_keyframe = false;
@@ -68,10 +74,12 @@ namespace pub
 			record->SetNextScheduleTime({});
 		}
 
-		if (StartRecord() == false)
+		if (StartRecord() == false || StartSenderThread() == false)
 		{
 			logae("Failed to start recording. id(%d)", GetId());
 			SetState(SessionState::Error);
+			// Closes the file that was opened if the sender thread could not be created.
+			DestroyWriter();
 
 			if(record != nullptr)
 			{
@@ -86,6 +94,15 @@ namespace pub
 	}
 
 	bool FileSession::Stop()
+	{
+		// The sender thread writes the queued packets, then stops the record.
+		_sender_stop_flag = true;
+		_sender_packet_queue.InjectWakeup();
+
+		return true;
+	}
+
+	bool FileSession::StopInternal()
 	{
 		std::lock_guard<std::mutex> lock(_record_control_mutex);
 
@@ -369,7 +386,9 @@ namespace pub
 				logad("Replace the temporary file name with the target file name. from: %s, to: %s", tmp_output_path.CStr(), output_path.CStr());
 
 				// Append recorded information to the information file
-				if (FileExport::GetInstance()->ExportRecordToXml(info_path, record) == false)
+				// A file closed by a split is not the last one, even if the record was disabled meanwhile.
+				bool last_sequence = (_is_splitting.load() == false) && (record->GetEnable() == false);
+				if (FileExport::GetInstance()->ExportRecordToXml(info_path, record, last_sequence) == false)
 				{
 					logae("Failed to export xml file. path: %s", info_path.CStr());
 				}
@@ -396,6 +415,11 @@ namespace pub
 			return;
 		}
 
+		if (_sender_stop_flag.load())
+		{
+			return;
+		}
+
 		std::shared_ptr<MediaPacket> session_packet;
 
 		try
@@ -410,6 +434,98 @@ namespace pub
 		{
 			logaw("An incorrect type of packet was input from the stream. (%s)", e.what());
 
+			return;
+		}
+
+		_sender_packet_queue.Enqueue(std::move(session_packet));
+	}
+
+	bool FileSession::StartSenderThread()
+	{
+		auto stream = GetStream();
+		if (stream != nullptr)
+		{
+			auto urn = std::make_shared<info::ManagedQueue::URN>(
+				stream->GetApplicationInfo().GetVHostAppName(),
+				stream->GetName(),
+				"pub",
+				ov::String::FormatString("file_session_%u", GetId()).LowerCaseString());
+			_sender_packet_queue.SetUrn(urn);
+		}
+
+		// The thread keeps the session, which outlives its stream until the queued packets are written.
+		_sender_thread_count++;
+
+		try
+		{
+			std::thread sender_thread([session = GetSharedPtrAs<FileSession>()]() mutable {
+				session->SenderThread();
+				// The session is destroyed before WaitForSenderThreads() can return.
+				session.reset();
+				_sender_thread_count--;
+			});
+			pthread_setname_np(sender_thread.native_handle(), ov::String::FormatString("FileSess-%u", GetId()).CStr());
+			sender_thread.detach();
+		}
+		catch (const std::system_error &e)
+		{
+			_sender_thread_count--;
+
+			logae("Cannot create the sender thread: %s", e.what());
+
+			return false;
+		}
+
+		return true;
+	}
+
+	void FileSession::SenderThread()
+	{
+		ov::logger::ThreadHelper thread_helper;
+
+		while (_sender_stop_flag.load() == false || _sender_packet_queue.IsEmpty() == false)
+		{
+			auto item = _sender_packet_queue.Dequeue(100);
+			if (item.has_value() == false)
+			{
+				// Timeout or Stop is called.
+				continue;
+			}
+
+			auto session_packet = item.value();
+			if (session_packet == nullptr)
+			{
+				continue;
+			}
+
+			WritePacket(session_packet);
+		}
+
+		StopInternal();
+
+		// The stream is gone. A record that is still enabled waits for its next stream.
+		auto record = GetRecord();
+		if (record != nullptr && record->GetEnable() == true)
+		{
+			record->SetState(info::Record::RecordState::Ready);
+		}
+	}
+
+	std::atomic<uint32_t> FileSession::_sender_thread_count{0};
+
+	void FileSession::WaitForSenderThreads()
+	{
+		while (_sender_thread_count.load() > 0)
+		{
+			usleep(100 * 1000);	 // 100ms
+		}
+	}
+
+	void FileSession::WritePacket(const std::shared_ptr<MediaPacket> &session_packet)
+	{
+		// Without this check, a split would start a new file after a write error.
+		if (GetState() != SessionState::Started)
+		{
 			return;
 		}
 
@@ -474,6 +590,7 @@ namespace pub
 		if (_is_splitting.load())
 		{
 			Split();
+			_is_splitting.store(false);
 		}
 
 		auto writer = GetWriter();
