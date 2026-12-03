@@ -51,6 +51,7 @@ namespace cfg
 					CFG_DECLARE_CONST_REF_GETTER_OF(GetPlayoutDelay, _playout_delay)
 					CFG_DECLARE_CONST_REF_GETTER_OF(GetBandwidthEstimationType, _bandwidth_estimation_type)
 					CFG_DECLARE_CONST_REF_GETTER_OF(ShouldCreateDefaultPlaylist, _create_default_playlist)
+					CFG_DECLARE_CONST_REF_GETTER_OF(IsOriginMode, _origin_mode)
 
 				protected:
 					void MakeList() override
@@ -65,6 +66,8 @@ namespace cfg
 						Register<Optional>("PlayoutDelay", &_playout_delay);
 						Register<Optional>("JitterBuffer", &_jitter_buffer);
 						Register<Optional>("CreateDefaultPlaylist", &_create_default_playlist);
+						// Serves relays: every WHEP offer is rejected with a "406 Not Acceptable" counter-offer of the stream's own SDP
+						Register<Optional>("OriginMode", &_origin_mode);
 						Register<Optional>("BandwidthEstimation", &_bwe, [=]() -> std::shared_ptr<ConfigError> { return nullptr; }, [=]() -> std::shared_ptr<ConfigError> {
 								if (_bwe.UpperCaseString() == "REMB")
 								{
@@ -95,6 +98,7 @@ namespace cfg
 					PlayoutDelay _playout_delay;
 					bool _jitter_buffer			  = false;
 					bool _create_default_playlist = true;
+					bool _origin_mode			  = false;
 				};
 			}  // namespace pub
 		}  // namespace app

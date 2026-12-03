@@ -131,7 +131,7 @@ private:
 	bool ProcessTransportCc(const std::shared_ptr<RtcpInfo> &rtcp_info);
 	bool ProcessRemb(const std::shared_ptr<RtcpInfo> &rtcp_info);
 	bool IsSelectedPacket(const std::shared_ptr<const RtpPacket> &rtp_packet);
-	// Reads what the player's answer accepted of the offer this server sent (WebSocket signalling)
+	// Reads what the player's answer accepted of the offer this server sent (WebSocket signalling, WHEP counter-offer)
 	bool ApplyPeerAnswer(bool &transport_cc_enabled, bool &remb_enabled);
 	// Takes what this server's answer agreed with the player (WHEP)
 	bool ApplyNegotiation(bool &transport_cc_enabled, bool &remb_enabled);
@@ -153,7 +153,7 @@ private:
 	std::shared_ptr<const SessionDescription> _peer_sdp;
 	std::shared_ptr<IcePort> _ice_port;
 	std::shared_ptr<http::svr::ws::WebSocketSession> _ws_session;  // Signalling
-	// Set for a WHEP session only
+	// Set for a WHEP session that answered the player's offer; a counter-offered one sends in the stream's numbering
 	std::shared_ptr<const RtcNegotiation> _negotiation;
 	ov::String _whep_session_key;
 

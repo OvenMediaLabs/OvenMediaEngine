@@ -12,6 +12,7 @@
 #include <orchestrator/orchestrator.h>
 
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 #include "base/common_types.h"
@@ -76,6 +77,9 @@ public:
 											const std::shared_ptr<const SessionDescription> &patch) override;
 	WhipObserver::Answer OnSessionDelete(const std::shared_ptr<const http::svr::HttpRequest> &request,
 										 const ov::String &session_key) override;
+	WhipObserver::Answer OnSdpAnswer(const std::shared_ptr<const http::svr::HttpRequest> &request,
+									 const ov::String &session_id,
+									 const std::shared_ptr<const SessionDescription> &answer_sdp) override;
 
 protected:
 	bool StartSignallingServer(const cfg::Server &server_config, const cfg::bind::cmm::Webrtc &webrtc_bind_config);
@@ -140,6 +144,28 @@ private:
 		std::shared_ptr<const ac::RequestInfo> request_info;
 	};
 
+	// A counter-offer sent with "406 Not Acceptable", waiting for the player's answer
+	struct WhepCounterOffer
+	{
+		PlaybackRequest playback;
+		// The stream the offer was made from; one recreated under the same name has other SSRCs
+		std::weak_ptr<RtcStream> stream;
+		std::shared_ptr<const SessionDescription> offer_sdp;
+	};
+
+	WhipObserver::Answer CreateWhepCounterOffer(const PlaybackRequest &playback, const std::shared_ptr<RtcStream> &stream,
+												const std::shared_ptr<const SessionDescription> &file_sdp);
+	WhipObserver::Answer AcceptWhepAnswer(const ov::String &session_key, const WhepCounterOffer &counter_offer,
+										  const std::shared_ptr<const SessionDescription> &answer_sdp);
+	// Takes the counter-offer out of the pending ones; nullopt when there is none (answered, expired or never made)
+	std::optional<WhepCounterOffer> TakeWhepCounterOffer(const ov::String &session_key);
+	// Ends a counter-offer that will not be answered
+	void DiscardWhepCounterOffer(const WhepCounterOffer &counter_offer);
+	// Adds a created WHEP session to its stream and to the IcePort under `session_key`, with the session's own SDPs.
+	// On failure the session is ended, and the status and reason to answer with are returned.
+	std::pair<http::StatusCode, ov::String> StartWhepSession(const ov::String &session_key, const std::shared_ptr<RtcSession> &session,
+															 const PlaybackRequest &playback, IceSession::Role role);
+
 	//--------------------------------------------------------------------
 	// Implementation of Publisher
 	//--------------------------------------------------------------------
@@ -171,6 +197,8 @@ private:
 	// WHEP session key (in the session URL) -> session
 	std::mutex _whep_sessions_lock;
 	std::unordered_map<ov::String, WhepSession> _whep_sessions;
+	// WHEP session key -> counter-offer not answered yet; guarded by `_whep_sessions_lock`
+	std::unordered_map<ov::String, WhepCounterOffer> _whep_counter_offers;
 
 	// for special purpose log - Deprecated
 	// ov::DelayQueue _timer;
