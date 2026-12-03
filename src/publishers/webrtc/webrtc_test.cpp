@@ -257,3 +257,24 @@ TEST(RtcMasterPlaylist, AudioOnlyFallbackDisabledNoCrossAdd)
 	// ...but still available in its own audio-only playlist
 	EXPECT_TRUE(HasRendition(master.GetPlaylist(MediaCodecId::None, MediaCodecId::Opus), "audio"));
 }
+
+// A session that receives only one media falls back to a playlist with that media's codec,
+// while an exact match (such as an audio-only playlist) still wins
+TEST(RtcMasterPlaylist, GetPlaylistForOneMedia)
+{
+	RtcMasterPlaylist master("m", "m");
+	master.AddRendition(MakeRendition("video", MediaCodecId::H264, 2000000, MediaCodecId::Opus, 128000));
+
+	EXPECT_TRUE(HasRendition(master.GetPlaylist(MediaCodecId::None, MediaCodecId::Opus, /*none_matches_any=*/true), "video"));
+	EXPECT_TRUE(HasRendition(master.GetPlaylist(MediaCodecId::H264, MediaCodecId::None, /*none_matches_any=*/true), "video"));
+	EXPECT_EQ(master.GetPlaylist(MediaCodecId::Vp8, MediaCodecId::None, /*none_matches_any=*/true), nullptr);
+	EXPECT_EQ(master.GetPlaylist(MediaCodecId::None, MediaCodecId::Aac, /*none_matches_any=*/true), nullptr);
+	EXPECT_EQ(master.GetPlaylist(MediaCodecId::None, MediaCodecId::None, /*none_matches_any=*/true), nullptr);
+	// Both media asked for: no fallback to another combination
+	EXPECT_EQ(master.GetPlaylist(MediaCodecId::Vp8, MediaCodecId::Opus, /*none_matches_any=*/true), nullptr);
+
+	master.AddRendition(MakeRendition("audio", MediaCodecId::None, 0, MediaCodecId::Opus, 48000));
+	auto audio_playlist = master.GetPlaylist(MediaCodecId::None, MediaCodecId::Opus, /*none_matches_any=*/true);
+	EXPECT_TRUE(HasRendition(audio_playlist, "audio"));
+	EXPECT_FALSE(HasRendition(audio_playlist, "video"));
+}

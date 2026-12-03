@@ -349,7 +349,7 @@ std::shared_ptr<const RtcPlaylist> RtcStream::GetRtcPlaylist(const ov::String &f
 		return nullptr;
 	}
 
-	return master_rtc_playlist->GetPlaylist(video_codec_id, audio_codec_id);
+	return master_rtc_playlist->GetPlaylist(video_codec_id, audio_codec_id, /*none_matches_any=*/true);
 }
 
 std::shared_ptr<const RtcMasterPlaylist> RtcStream::GetRtcMasterPlaylist(const ov::String &file_name)

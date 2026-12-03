@@ -543,11 +543,20 @@ bool RtcSession::ApplyPeerAnswer(bool &transport_cc_enabled, bool &remb_enabled)
 	// For each "m=" line in the offer, there MUST be a corresponding "m=" line in the answer.
 	for (size_t i = 0; i < peer_media_desc_list.size(); i++)
 	{
-		auto peer_media_desc  = peer_media_desc_list[i];
-		auto offer_media_desc = offer_media_desc_list[i];
+		auto peer_media_desc	  = peer_media_desc_list[i];
+		auto offer_media_desc	  = offer_media_desc_list[i];
+
+		// Declined by the player: rejected (port 0), or accepted without receiving
+		const auto peer_direction = peer_media_desc->GetDirection();
+		if ((peer_media_desc->GetPort() == 0) ||
+			(peer_direction == MediaDescription::Direction::Inactive) ||
+			(peer_direction == MediaDescription::Direction::SendOnly))
+		{
+			continue;
+		}
 
 		// The first payload has the highest priority.
-		auto first_payload	  = peer_media_desc->GetFirstPayload();
+		auto first_payload = peer_media_desc->GetFirstPayload();
 		if (first_payload == nullptr)
 		{
 			logte("Failed to get the first Payload type of peer sdp");
@@ -596,6 +605,12 @@ bool RtcSession::ApplyPeerAnswer(bool &transport_cc_enabled, bool &remb_enabled)
 
 		transport_cc_enabled = transport_cc_enabled || media_transport_cc_enabled;
 		remb_enabled		 = remb_enabled || media_remb_enabled;
+	}
+
+	if ((_video_payload_type == 0) && (_audio_payload_type == 0))
+	{
+		logte("The answer accepts no media");
+		return false;
 	}
 
 	return true;
