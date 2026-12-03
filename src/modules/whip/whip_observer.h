@@ -67,6 +67,14 @@ public:
 									const ov::String &if_match,
 									const std::shared_ptr<const SessionDescription> &patch){ return {http::StatusCode::NoContent, ""}; }
 
+	// The player's SDP answer to a "406 Not Acceptable" counter-offer, sent by PATCH as `application/sdp` (WHEP)
+	virtual Answer OnSdpAnswer(const std::shared_ptr<const http::svr::HttpRequest> &request,
+							   const ov::String &session_id,
+							   const std::shared_ptr<const SessionDescription> &answer_sdp)
+	{
+		return {http::StatusCode::UnsupportedMediaType, "SDP answers are not accepted"};
+	}
+
 	virtual Answer OnSessionDelete(const std::shared_ptr<const http::svr::HttpRequest> &request,
 			const ov::String &session_key) = 0;
 };

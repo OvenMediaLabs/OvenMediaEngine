@@ -397,7 +397,8 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 		auto answer = observer->OnSdpOffer(request, offer_sdp);
 		response->SetStatusCode(answer._status_code);
 
-		if (answer._status_code == http::StatusCode::Created)
+		// 406 carries a counter-offer (WHEP), which the player answers by PATCH to the `Location`
+		if ((answer._status_code == http::StatusCode::Created) || ((answer._status_code == http::StatusCode::NotAcceptable) && (answer._sdp != nullptr)))
 		{
 			auto vhost_app_name = ocst::Orchestrator::GetInstance()->ResolveApplicationName(answer._vhost_name, answer._app_name);
 			if (vhost_app_name.IsValid() == false)
@@ -523,11 +524,18 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 			return http::svr::NextHandler::DoNotCall;
 		}
 
-		// Check if Content-Type is application/trickle-ice-sdpfrag
+		// The media type, without parameters such as `charset`
 		auto content_type = request->GetHeader("Content-Type");
-		if (content_type.IsEmpty() || content_type != "application/trickle-ice-sdpfrag")
+		if (auto params = content_type.IndexOf(';'); params >= 0)
 		{
-			logte("Content-Type is not application/trickle-ice-sdpfrag");
+			content_type = content_type.Substring(0, params);
+		}
+		content_type			 = content_type.Trim().LowerCaseString();
+
+		const bool is_sdp_answer = (content_type == "application/sdp");
+		if ((is_sdp_answer == false) && (content_type != "application/trickle-ice-sdpfrag"))
+		{
+			logte("Content-Type is neither application/trickle-ice-sdpfrag nor application/sdp: %s", content_type.CStr());
 		}
 
 		auto request_url = request->GetParsedUri();
@@ -572,6 +580,30 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 		}
 
 		logti("Received PATCH request: %s", data->ToString().CStr());
+
+		if (is_sdp_answer)
+		{
+			auto answer_sdp = std::make_shared<SessionDescription>(SessionDescription::SdpType::Answer);
+			if (answer_sdp->FromString(data->ToString()) == false)
+			{
+				logte("Could not parse SDP: %s", data->ToString().CStr());
+				response->SetStatusCode(http::StatusCode::BadRequest);
+				return http::svr::NextHandler::DoNotCall;
+			}
+
+			auto answer = observer->OnSdpAnswer(request, session_id, answer_sdp);
+			response->SetStatusCode(answer._status_code);
+
+			if (answer._error_message.IsEmpty() == false)
+			{
+				response->SetHeader("Content-Type", "text/plain");
+				response->AppendString(answer._error_message);
+			}
+
+			logti("%s Response: %s", _direction.UpperCaseString().CStr(), response->ToString().CStr());
+
+			return http::svr::NextHandler::DoNotCall;
+		}
 
 		// Parse SDP
 		auto patch_sdp = std::make_shared<SessionDescription>(SessionDescription::SdpType::Update);
