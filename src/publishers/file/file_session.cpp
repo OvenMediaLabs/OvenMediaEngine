@@ -51,16 +51,17 @@ namespace pub
 	{
 		std::lock_guard<std::mutex> lock(_record_control_mutex);
 
+		// Stop() is final and may have been called before this lock was taken.
+		// A stopped session stays started until its queue is written.
+		if (_sender_stop_flag.load())
+		{
+			return false;
+		}
+
 		// If the session is already started, return true to avoid restarting it.
 		if (GetState() == SessionState::Started)
 		{
 			return true;
-		}
-
-		// Stop() is final and may have been called before this lock was taken.
-		if (_sender_stop_flag.load())
-		{
-			return false;
 		}
 
 		// A session that has failed is started again, but not before its next attempt is due.
