@@ -426,10 +426,12 @@ make ${_J} && sudo make install_sw && rm -rf ${TEMP_PATH}/openssl
 ")
 
 # ---- libsrtp ----
+# --with-openssl-dir is passed only when OpenSSL is installed under ${PREFIX}/lib.
+# Otherwise (a matching system OpenSSL) configure rejects the directory, so it finds libcrypto via pkg-config.
 set(_install_libsrtp "
 mkdir -p ${TEMP_PATH}/srtp && cd ${TEMP_PATH}/srtp &&
 ome_fetch ${SRTP_SOURCE_URL} &&
-./configure --prefix=${PREFIX} --enable-openssl --with-openssl-dir=${PREFIX} &&
+./configure --prefix=${PREFIX} --enable-openssl $([ -f ${PREFIX}/lib/pkgconfig/libcrypto.pc ] && echo --with-openssl-dir=${PREFIX}) &&
 make ${_J} shared_library && sudo make install && rm -rf ${TEMP_PATH}/srtp
 ")
 
