@@ -375,9 +375,14 @@ namespace pub
 			if (record)
 			{
 				record->SetState(info::Record::RecordState::Stopping);
-				record->UpdateRecordStopTime();
-				record->SetOutputFilePath(GetOutputFilePath());
-				record->SetOutputInfoPath(GetOutputFileInfoPath());
+				// A file that could not be moved keeps the stop time and the paths of its first attempt
+				if (_is_file_closed == false)
+				{
+					record->UpdateRecordStopTime();
+					record->SetOutputFilePath(GetOutputFilePath());
+					record->SetOutputInfoPath(GetOutputFileInfoPath());
+					_is_file_closed = true;
+				}
 
 				// Create directory for recorded file
 				ov::String output_path = ov::PathManager::Combine(GetRootPath(), record->GetOutputFilePath());
@@ -807,6 +812,7 @@ namespace pub
 			// The temporary file is still there only if the recording has failed, and it is not complete then.
 			::unlink(_writer->GetUrl().CStr());
 			_writer = nullptr;
+			_is_file_closed = false;
 		}
 	}
 

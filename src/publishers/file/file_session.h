@@ -119,6 +119,9 @@ namespace pub
 		// The thread of a session that has failed keeps running, so a restart does not create another.
 		bool _sender_thread_started = false;
 
+		// Set by the first StopRecord() of a file, until the file is moved or discarded
+		bool _is_file_closed = false;
+
 		FileRetry _retry;
 		// Set when the session is started, until its first packet is written and ends a back-off
 		std::atomic<bool> _is_recovering{false};

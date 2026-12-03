@@ -532,6 +532,46 @@ TEST_F(FilePublisherTest, RecordingStartsAgainAfterAWriteError)
 	EXPECT_FALSE(fs::exists(File(1, "xml")));
 }
 
+// A complete file that could not be moved is moved by the next attempt, with the finish time of its first one
+TEST_F(FilePublisherTest, FileMovedByALaterAttemptKeepsItsFinishTime)
+{
+	auto stream_info = MakeStreamInfo();
+	auto record		 = MakeRecord();
+	record->SetInfoPath((_directory / "info" / "file_${Sequence}.xml").c_str());
+	// The directory of the info file cannot be created while a file has its name
+	std::ofstream(_directory / "info").put('x');
+
+	ASSERT_EQ(_application->RecordStart(record)->GetCode(), pub::FilePublisher::FilePublisherStatusCode::Success);
+	ASSERT_TRUE(_application->OnStreamCreated(stream_info));
+	ASSERT_TRUE(_application->OnStreamPrepared(stream_info));
+
+	auto stream = std::static_pointer_cast<pub::FileStream>(_application->GetStream(stream_info->GetId()));
+	ASSERT_NE(stream, nullptr);
+
+	// The split closes the first file and cannot move it
+	_application->OnSendFrame(stream_info, MakeVideoPacket(0, true));
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	_application->OnSendFrame(stream_info, MakeVideoPacket(1, false));
+	auto splitting = MakeVideoPacket(2, true);
+	_application->OnSendFrame(stream_info, splitting);
+	ASSERT_TRUE(WaitUntil([&]() {
+		return splitting.use_count() == 1;
+	}));
+	const auto failed = std::chrono::system_clock::now();
+
+	fs::remove(_directory / "info");
+	const auto info_file = _directory / "info" / "file_0.xml";
+	ASSERT_TRUE(WaitUntil(
+		[&]() {
+			_application->SessionUpdateByStream(stream, false);
+			return fs::exists(info_file);
+		},
+		std::chrono::seconds(30)));
+
+	EXPECT_TRUE(fs::exists(File(0, "ts")));
+	EXPECT_LE(ov::Converter::FromISO8601(ReadElement(info_file, "finishTime").c_str()), failed);
+}
+
 // The first attempt follows the failure after five seconds, each further one after twice the delay, up to a minute
 TEST(FileRetryTest, DelayDoublesUpToAMinute)
 {
