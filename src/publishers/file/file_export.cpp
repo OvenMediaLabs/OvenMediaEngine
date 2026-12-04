@@ -19,7 +19,8 @@ namespace pub
 
 	bool FileExport::ExportRecordToXml(const ov::String path, const std::shared_ptr<info::Record> &record, bool last_sequence)
 	{
-		std::shared_lock<std::shared_mutex> lock(_mutex);
+		// Exclusive, because the file is read, changed and written back
+		std::lock_guard<std::shared_mutex> lock(_mutex);
 
 		pugi::xml_document doc;
 
