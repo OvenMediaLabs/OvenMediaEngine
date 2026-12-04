@@ -399,8 +399,12 @@ namespace ffmpeg
 
 		if (!(av_format->oformat->flags & AVFMT_NOFILE))
 		{
+			// FFmpeg's file protocol polls the callback only between blocking write() calls, so a timeout can only drop the rest of a packet.
+			const char *protocol		= avio_find_protocol_name(av_format->url);
+			const bool is_file_protocol = (protocol != nullptr) && (strcmp(protocol, "file") == 0);
+
 			_last_packet_sent_time = std::chrono::steady_clock::now();
-			int error = avio_open2(&av_format->pb, av_format->url, AVIO_FLAG_WRITE, &_interrupt_cb, nullptr);
+			int error = avio_open2(&av_format->pb, av_format->url, AVIO_FLAG_WRITE, is_file_protocol ? nullptr : &_interrupt_cb, nullptr);
 			if (error < 0)
 			{
 				SetState(WriterStateError);

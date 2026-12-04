@@ -17,10 +17,15 @@
 
 #include <modules/ffmpeg/writer.h>
 
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <thread>
 #include <vector>
@@ -329,4 +334,75 @@ TEST(FfmpegWriter, ConcurrentSendPacketAndStopDoesNotCrash)
 
 	// Reaching here without a crash/hang is the assertion.
 	EXPECT_EQ(writer->GetState(), ffmpeg::Writer::WriterStateClosed);
+}
+
+// ---------------------------------------------------------------------------
+// Send timeout
+// ---------------------------------------------------------------------------
+
+// A FIFO goes through FFmpeg's file protocol, and its reader decides when write() returns.
+TEST(FfmpegWriter, SlowWriteToFileDoesNotFailPacket)
+{
+	TempFile fifo("ts");
+	if (::mkfifo(fifo.Path().CStr(), 0600) != 0)
+	{
+		GTEST_SKIP() << "mkfifo() failed in the temp directory: " << ::strerror(errno);
+	}
+
+	// O_NONBLOCK only lets this open() return before the writer exists; the reads below block.
+	int read_fd = ::open(fifo.Path().CStr(), O_RDONLY | O_NONBLOCK);
+	ASSERT_GE(read_fd, 0);
+	ASSERT_EQ(::fcntl(read_fd, F_SETFL, 0), 0);
+
+	auto writer = ffmpeg::Writer::Create();
+	writer->SetSendTimeout(50);
+	ASSERT_TRUE(writer->SetUrl(fifo.Path(), "mpegts"));
+	ASSERT_TRUE(writer->AddTrack(MakeVideoTrack(1)));
+	ASSERT_TRUE(writer->Start()) << writer->GetErrorMessage().CStr();
+
+	// Larger than the pipe, so write() blocks until the reader drains it.
+	std::vector<uint8_t> payload = {0x00, 0x00, 0x00, 0x01, 0x65};
+	payload.resize(1024 * 1024, 0x11);
+	auto packet = std::make_shared<MediaPacket>(
+		cmn::MediaType::Video, 1,
+		payload.data(), static_cast<int32_t>(payload.size()),
+		0, 0, 3000,
+		MediaPacketFlag::Key,
+		cmn::BitstreamFormat::H264_ANNEXB, cmn::PacketType::NALU);
+
+	std::atomic<bool> draining{false};
+	size_t received = 0;
+	std::thread reader([&]() {
+		// Read nothing for four times the send timeout after the first bytes arrive.
+		struct pollfd pending = {read_fd, POLLIN, 0};
+		::poll(&pending, 1, -1);
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		draining.store(true);
+
+		char buffer[65536];
+		ssize_t read_bytes;
+		while ((read_bytes = ::read(read_fd, buffer, sizeof(buffer))) != 0)
+		{
+			if (read_bytes > 0)
+			{
+				received += read_bytes;
+			}
+			else if (errno != EINTR)
+			{
+				break;
+			}
+		}
+	});
+
+	EXPECT_TRUE(writer->SendPacket(packet)) << writer->GetErrorMessage().CStr();
+	EXPECT_EQ(writer->GetState(), ffmpeg::Writer::WriterStateConnected);
+	// False means no write() was slow and nothing was tested.
+	EXPECT_TRUE(draining.load());
+
+	// Closing the write end gives the reader its end of file.
+	writer->Stop();
+	reader.join();
+	::close(read_fd);
+
+	EXPECT_GE(received, payload.size());
 }
