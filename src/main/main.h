@@ -16,7 +16,7 @@
 // Minor changes
 #define OME_VERSION_MINOR               21
 // Micro changes
-#define OME_VERSION_MICRO               0
+#define OME_VERSION_MICRO               3
 
 #define OME_STR_INTERNAL(x)             # x
 #define OME_STR(x)                      OME_STR_INTERNAL(x)
