@@ -3,6 +3,7 @@
 #include <base/info/media_track.h>
 #include <base/publisher/session.h>
 #include <modules/ffmpeg/writer.h>
+#include <modules/managed_queue/managed_queue.h>
 
 #include "base/info/record.h"
 
@@ -33,8 +34,17 @@ namespace pub
 		std::shared_ptr<info::Record> GetRecord();
 		
 		bool AddTrack(const ov::String output_format, const std::shared_ptr<const MediaTrack> &track);
+
+		// Returns when no session is writing its queued packets any more
+		static void WaitForSenderThreads();
 		
 	private:
+		bool StopInternal();
+
+		bool StartSenderThread();
+		void SenderThread();
+		void WritePacket(const std::shared_ptr<MediaPacket> &session_packet);
+
 		ov::String GetRootPath();
 		ov::String GetOutputTempFilePath(std::shared_ptr<info::Record> &record);
 		ov::String GetOutputFilePath();
@@ -61,5 +71,10 @@ namespace pub
 		std::atomic<bool> _found_first_keyframe = false;
 
 		std::atomic<bool> _is_splitting = false;
+
+		ov::ManagedQueue<std::shared_ptr<MediaPacket>> _sender_packet_queue;
+		// Never reset: a stop that arrives while Start() is running must not be lost.
+		std::atomic<bool> _sender_stop_flag{false};
+		static std::atomic<uint32_t> _sender_thread_count;
 	};
 }  // namespace pub

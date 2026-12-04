@@ -37,7 +37,22 @@ namespace pub
 
 	bool FilePublisher::Stop()
 	{
-		return Publisher::Stop();
+		std::shared_lock<std::shared_mutex> lock(_application_map_mutex);
+		auto applications = _applications;
+		lock.unlock();
+
+		auto result = Publisher::Stop();
+
+		// Publisher::Stop() only unregisters the applications, so a session that is still recording is stopped here.
+		for (const auto &item : applications)
+		{
+			item.second->Stop();
+		}
+
+		// The stopped sessions may still be writing the packets they were given.
+		FileSession::WaitForSenderThreads();
+
+		return result;
 	}
 
 	bool FilePublisher::OnCreateHost(const info::Host &host_info)
