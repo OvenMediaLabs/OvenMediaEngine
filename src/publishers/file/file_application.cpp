@@ -105,6 +105,9 @@ namespace pub
 		{
 			case pub::Session::SessionState::Ready:
 				[[fallthrough]];
+			// State of Record failed. It is started again when its next attempt is due.
+			case pub::Session::SessionState::Error:
+				[[fallthrough]];
 			case pub::Session::SessionState::Stopped:
 				if (session->Start() == true)
 				{
@@ -117,9 +120,6 @@ namespace pub
 				[[fallthrough]];
 			// State of Stopping
 			case pub::Session::SessionState::Stopping:
-				[[fallthrough]];
-			// State of Record failed
-			case pub::Session::SessionState::Error:
 				[[fallthrough]];
 			default:
 				break;
@@ -163,6 +163,13 @@ namespace pub
 			session = std::static_pointer_cast<FileSession>(stream->GetSession(userdata->GetSessionId()));
 			if (session == nullptr || userdata->GetSessionId() == 0)
 			{
+				// A record started by the API is used again by its next stream,
+				// while the session of the previous stream may still be writing with it.
+				if (_last_sessions[userdata->GetId()].expired() == false)
+				{
+					return;
+				}
+
 				session = stream->CreateSession();
 				// `CreateSession()` logs why it failed
 				if (session == nullptr)
@@ -171,6 +178,7 @@ namespace pub
 				}
 				userdata->SetSessionId(session->GetId());
 				session->SetRecord(userdata);
+				_last_sessions[userdata->GetId()] = session;
 			}
 		}
 
@@ -246,6 +254,11 @@ namespace pub
 				}
 
 				_record_info_list.DeleteByKey(userdata->GetId());
+
+				{
+					std::lock_guard<std::mutex> lock(_session_control_mutex);
+					_last_sessions.erase(userdata->GetId());
+				}
 			}
 		}
 	}
