@@ -8,6 +8,7 @@
 #include <base/info/application.h>
 #include <base/info/media_track.h>
 #include <gtest/gtest.h>
+#include <modules/bitstream/h264/h264_decoder_configuration_record.h>
 #include <modules/rtp_rtcp/rtp_header_extension/rtp_header_extension.h>
 #include <modules/sdp/sdp_regex_pattern.h>
 
@@ -103,6 +104,45 @@ namespace
 		return ov::String(kBrowserOffer).Replace("a=recvonly\r\n", "");
 	}
 
+	// The browser offer with H.264 payloads of the given profiles (100, 101, ...) listed before VP8, and no AV1
+	ov::String OfferWithH264First(const std::vector<ov::String> &profiles)
+	{
+		ov::String formats;
+		ov::String h264_lines;
+		int payload_type = 100;
+		for (const auto &profile : profiles)
+		{
+			formats.AppendFormat("%d ", payload_type);
+			h264_lines.AppendFormat("a=rtpmap:%d H264/90000\r\na=rtcp-fb:%d nack\r\na=fmtp:%d level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=%s\r\n",
+									payload_type, payload_type, payload_type, profile.CStr());
+			payload_type++;
+		}
+
+		ov::String offer;
+		for (const auto &line : ov::String(kBrowserOffer).Split("\r\n"))
+		{
+			if (line.IsEmpty() || (line.IndexOf(":45 ") >= 0) || (line.IndexOf(":46 ") >= 0))
+			{
+				continue;
+			}
+
+			if (line == "m=video 9 UDP/TLS/RTP/SAVPF 45 46 96 97")
+			{
+				offer.AppendFormat("m=video 9 UDP/TLS/RTP/SAVPF %s96 97\r\n", formats.CStr());
+			}
+			else if (line == "a=rtpmap:96 VP8/90000")
+			{
+				offer.AppendFormat("%s%s\r\n", h264_lines.CStr(), line.CStr());
+			}
+			else
+			{
+				offer.AppendFormat("%s\r\n", line.CStr());
+			}
+		}
+
+		return offer;
+	}
+
 	std::shared_ptr<SessionDescription> ParseOffer(const ov::String &text)
 	{
 		auto sdp = std::make_shared<SessionDescription>(SessionDescription::SdpType::Offer);
@@ -153,6 +193,22 @@ protected:
 		audio->SetChannelLayout(cmn::AudioChannel::Layout::LayoutStereo);
 		ASSERT_TRUE(stream->AddTrack(audio));
 
+		// A second video codec, so an offer can prefer H.264 over VP8
+		auto h264 = std::make_shared<MediaTrack>();
+		h264->SetId(3);
+		h264->SetMediaType(cmn::MediaType::Video);
+		h264->SetCodecId(cmn::MediaCodecId::H264);
+		h264->SetVariantName("video_h264");
+		h264->SetTimeBase(1, 90000);
+		h264->SetDecoderConfigurationRecord(std::make_shared<AVCDecoderConfigurationRecord>());
+		ASSERT_TRUE(stream->AddTrack(h264));
+
+		// The default playlist carries the first video track only, so this one lists both codecs
+		auto abr = std::make_shared<info::Playlist>("abr", "abr", false);
+		abr->AddRendition(std::make_shared<info::Rendition>("vp8", "video", "audio"));
+		abr->AddRendition(std::make_shared<info::Rendition>("h264", "video_h264", "audio"));
+		ASSERT_TRUE(stream->AddPlaylist(abr));
+
 		ASSERT_TRUE(stream->EnterStart());
 		ASSERT_NE(stream->GetSessionDescription(""), nullptr);
 	}
@@ -162,9 +218,11 @@ protected:
 		stream->EnterStop(pub::Stream::StopCause::ApplicationStopped);
 	}
 
-	std::shared_ptr<const RtcNegotiation> Answer(const ov::String &offer_text)
+	std::shared_ptr<const RtcNegotiation> Answer(const ov::String &offer_text, const ov::String &playlist = "")
 	{
-		return stream->NegotiateWhepAnswer(stream->GetSessionDescription(""), ParseOffer(offer_text), "srvufrag", {});
+		auto stream_sdp = stream->GetSessionDescription(playlist);
+		EXPECT_NE(stream_sdp, nullptr);
+		return stream->NegotiateWhepAnswer(stream_sdp, ParseOffer(offer_text), "srvufrag", {});
 	}
 
 	std::shared_ptr<RtcApplication> app;
@@ -238,6 +296,24 @@ TEST_F(RtcWhepAnswerTest, AnswersAnOfferWithoutDirectionAttributes)
 	ASSERT_NE(negotiation, nullptr);
 	EXPECT_NE(negotiation->video_payload_type, 0);
 	EXPECT_NE(negotiation->audio_payload_type, 0);
+}
+
+// The first codec the player lists wins; among its H.264 payloads the profile the stream advertises is preferred
+TEST_F(RtcWhepAnswerTest, KeepsThePlayersCodecPreference)
+{
+	const auto h264_pt = static_cast<uint8_t>(FixedRtcPayloadType::H264_PAYLOAD_TYPE);
+
+	// H.264 of another profile listed before VP8 is still H.264
+	auto negotiation   = Answer(OfferWithH264First({"64001f"}), "abr");
+	ASSERT_NE(negotiation, nullptr);
+	EXPECT_EQ(negotiation->video_payload_type, h264_pt);
+	EXPECT_EQ(FindMedia(negotiation->answer_sdp, MediaDescription::MediaType::Video)->GetFirstPayload()->GetId(), 100);
+
+	// Of two H.264 payloads the stream's profile wins over the first
+	negotiation = Answer(OfferWithH264First({"64001f", "42e01f"}), "abr");
+	ASSERT_NE(negotiation, nullptr);
+	EXPECT_EQ(negotiation->video_payload_type, h264_pt);
+	EXPECT_EQ(FindMedia(negotiation->answer_sdp, MediaDescription::MediaType::Video)->GetFirstPayload()->GetId(), 101);
 }
 
 TEST_F(RtcWhepAnswerTest, FailsWhenNothingCanBeSent)

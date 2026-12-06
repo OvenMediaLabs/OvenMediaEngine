@@ -612,12 +612,26 @@ namespace
 			   (codec != PayloadAttr::SupportCodec::RTX);
 	}
 
-	// Pairs the player's preferred codec with the codec the stream sends it as.
-	// For H.264 only `packetization-mode=1` is usable, and the profile the stream advertises is preferred.
+	// The stream's payload of `codec`, or nullptr
+	std::shared_ptr<const PayloadAttr> FindPayload(const std::shared_ptr<const MediaDescription> &media_desc, PayloadAttr::SupportCodec codec)
+	{
+		for (const auto &payload : media_desc->GetPayloadList())
+		{
+			if (payload->GetCodec() == codec)
+			{
+				return payload;
+			}
+		}
+
+		return nullptr;
+	}
+
+	// Pairs the player's preferred codec with the codec the stream sends it as: the first codec the player lists that the stream has.
+	// Of H.264 only `packetization-mode=1` is usable, and the profile the stream advertises is preferred among the player's H.264 payloads.
 	RtcNegotiation::CodecMatch ChooseCodec(const std::shared_ptr<const MediaDescription> &offer_media_desc,
 										   const std::shared_ptr<const MediaDescription> &stream_media_desc)
 	{
-		RtcNegotiation::CodecMatch fallback;
+		RtcNegotiation::CodecMatch h264_without_preferred_profile;
 
 		for (const auto &offer_payload : offer_media_desc->GetPayloadList())
 		{
@@ -626,37 +640,36 @@ namespace
 				continue;
 			}
 
-			for (const auto &stream_payload : stream_media_desc->GetPayloadList())
+			auto stream_payload = FindPayload(stream_media_desc, offer_payload->GetCodec());
+			if (stream_payload == nullptr)
 			{
-				if (stream_payload->GetCodec() != offer_payload->GetCodec())
-				{
-					continue;
-				}
+				continue;
+			}
 
-				if (offer_payload->GetCodec() != PayloadAttr::SupportCodec::H264)
-				{
-					return {offer_payload, stream_payload};
-				}
+			if (offer_payload->GetCodec() != PayloadAttr::SupportCodec::H264)
+			{
+				// H.264 the player listed before this codec wins, even without the preferred profile
+				return (h264_without_preferred_profile.offer_payload != nullptr) ? h264_without_preferred_profile : RtcNegotiation::CodecMatch{offer_payload, stream_payload};
+			}
 
-				auto offer_fmtp = offer_payload->GetFmtp().LowerCaseString();
-				if (offer_fmtp.IndexOf("packetization-mode=1") < 0)
-				{
-					continue;
-				}
+			auto offer_fmtp = offer_payload->GetFmtp().LowerCaseString();
+			if (offer_fmtp.IndexOf("packetization-mode=1") < 0)
+			{
+				continue;
+			}
 
-				if (offer_fmtp.IndexOf("profile-level-id=42e01f") >= 0)
-				{
-					return {offer_payload, stream_payload};
-				}
+			if (offer_fmtp.IndexOf("profile-level-id=42e01f") >= 0)
+			{
+				return {offer_payload, stream_payload};
+			}
 
-				if (fallback.offer_payload == nullptr)
-				{
-					fallback = {offer_payload, stream_payload};
-				}
+			if (h264_without_preferred_profile.offer_payload == nullptr)
+			{
+				h264_without_preferred_profile = {offer_payload, stream_payload};
 			}
 		}
 
-		return fallback;
+		return h264_without_preferred_profile;
 	}
 
 	// The m-line of `media_type` in `sdp`, or nullptr
