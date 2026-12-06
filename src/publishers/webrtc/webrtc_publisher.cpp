@@ -797,10 +797,16 @@ WhipObserver::Answer WebRtcPublisher::OnSdpOffer(const std::shared_ptr<const htt
 		return {playback.status_code, playback.reason};
 	}
 
+	// An admitted offer that ends without a session is closed here, on the HTTP worker, as WebSocket signalling closes on its own thread
+	auto close_admission = [&]() {
+		SendCloseAdmissionWebhooks(playback.request_info);
+	};
+
 	auto application = GetApplicationByName(playback.vhost_app_name);
 	auto stream		 = GetPlayableStream(playback);
 	if ((application == nullptr) || (stream == nullptr))
 	{
+		close_admission();
 		return {http::StatusCode::NotFound, "Could not find the stream"};
 	}
 
@@ -808,6 +814,7 @@ WhipObserver::Answer WebRtcPublisher::OnSdpOffer(const std::shared_ptr<const htt
 	if (file_sdp == nullptr)
 	{
 		logte("Cannot find file (%s/%s/%s)", playback.vhost_app_name.CStr(), playback.stream_name.CStr(), playback.file_name.CStr());
+		close_admission();
 		return {http::StatusCode::NotFound, "Could not find the playlist"};
 	}
 
@@ -823,6 +830,7 @@ WhipObserver::Answer WebRtcPublisher::OnSdpOffer(const std::shared_ptr<const htt
 	auto negotiation = stream->NegotiateWhepAnswer(file_sdp, offer_sdp, _ice_port->GenerateUfrag(), ice_candidates);
 	if (negotiation == nullptr)
 	{
+		close_admission();
 		return {http::StatusCode::BadRequest, "No media in the offer can be sent"};
 	}
 
@@ -832,6 +840,7 @@ WhipObserver::Answer WebRtcPublisher::OnSdpOffer(const std::shared_ptr<const htt
 	if (session == nullptr)
 	{
 		logte("Cannot create session for (%s/%s/%s)", playback.vhost_app_name.CStr(), playback.stream_name.CStr(), playback.file_name.CStr());
+		close_admission();
 		return {http::StatusCode::InternalServerError, "Could not create the session"};
 	}
 
@@ -871,17 +880,8 @@ WhipObserver::Answer WebRtcPublisher::OnTrickleCandidate(const std::shared_ptr<c
 WhipObserver::Answer WebRtcPublisher::OnSessionDelete(const std::shared_ptr<const http::svr::HttpRequest> &request,
 													  const ov::String &session_key)
 {
-	std::shared_ptr<RtcSession> session;
-	{
-		std::lock_guard<std::mutex> lock(_whep_sessions_lock);
-		auto it = _whep_sessions.find(session_key);
-		if (it != _whep_sessions.end())
-		{
-			session = it->second.session;
-		}
-	}
-
-	if (session == nullptr)
+	auto whep_session = TakeWhepSession(session_key);
+	if (whep_session.has_value() == false)
 	{
 		auto counter_offer = TakeWhepCounterOffer(session_key);
 		if (counter_offer.has_value() == false)
@@ -895,9 +895,12 @@ WhipObserver::Answer WebRtcPublisher::OnSessionDelete(const std::shared_ptr<cons
 		return {http::StatusCode::OK, counter_offer->playback.final_url->Host(), counter_offer->playback.final_url->App()};
 	}
 
-	auto final_url = session->GetFinalUrl();
+	const auto &session = whep_session->session;
+	auto final_url		= session->GetFinalUrl();
 
-	DisconnectWhepSession(session, true);
+	// Closed before the response, as WebSocket signalling does, so the player's next offer cannot overtake it at the control server
+	SendCloseAdmissionWebhooks(whep_session->request_info);
+	DisconnectWhepSessionInternal(session, true);
 
 	return {http::StatusCode::OK, final_url->Host(), final_url->App()};
 }
@@ -1046,7 +1049,8 @@ std::optional<WebRtcPublisher::WhepCounterOffer> WebRtcPublisher::TakeWhepCounte
 void WebRtcPublisher::DiscardWhepCounterOffer(const WhepCounterOffer &counter_offer)
 {
 	_ice_port->ReleaseOfferUfrag(counter_offer.offer_sdp->GetIceUfrag());
-	PostCloseAdmissionWebhooks(counter_offer.playback.request_info);
+	// On an HTTP worker or the expiry task, neither of which has to hand the closing off
+	SendCloseAdmissionWebhooks(counter_offer.playback.request_info);
 }
 
 std::pair<http::StatusCode, ov::String> WebRtcPublisher::StartWhepSession(const ov::String &session_key, const std::shared_ptr<RtcSession> &session,
@@ -1066,11 +1070,8 @@ std::pair<http::StatusCode, ov::String> WebRtcPublisher::StartWhepSession(const 
 
 	if (stream->AddSession(session) == false)
 	{
-		{
-			std::lock_guard<std::mutex> lock(_whep_sessions_lock);
-			_whep_sessions.erase(session_key);
-		}
-		PostCloseAdmissionWebhooks(playback.request_info);
+		TakeWhepSession(session_key);
+		SendCloseAdmissionWebhooks(playback.request_info);
 		session->Stop();
 		return {http::StatusCode::InternalServerError, "Could not add the session"};
 	}
@@ -1087,23 +1088,24 @@ std::pair<http::StatusCode, ov::String> WebRtcPublisher::StartWhepSession(const 
 	return {http::StatusCode::OK, ""};
 }
 
-bool WebRtcPublisher::DisconnectWhepSession(const std::shared_ptr<RtcSession> &session, bool remove_ice_session)
+std::optional<WebRtcPublisher::WhepSession> WebRtcPublisher::TakeWhepSession(const ov::String &session_key)
 {
-	std::shared_ptr<const ac::RequestInfo> request_info;
-	{
-		std::lock_guard<std::mutex> lock(_whep_sessions_lock);
-		auto it = _whep_sessions.find(session->GetWhepSessionKey());
-		if (it == _whep_sessions.end())
-		{
-			return false;
-		}
+	std::lock_guard<std::mutex> lock(_whep_sessions_lock);
 
-		request_info = it->second.request_info;
-		_whep_sessions.erase(it);
+	auto it = _whep_sessions.find(session_key);
+	if (it == _whep_sessions.end())
+	{
+		return std::nullopt;
 	}
 
-	PostCloseAdmissionWebhooks(request_info);
+	auto whep_session = std::move(it->second);
+	_whep_sessions.erase(it);
 
+	return whep_session;
+}
+
+void WebRtcPublisher::DisconnectWhepSessionInternal(const std::shared_ptr<RtcSession> &session, bool remove_ice_session)
+{
 	DisconnectSessionInternal(session);
 
 	if (remove_ice_session)
@@ -1115,6 +1117,18 @@ bool WebRtcPublisher::DisconnectWhepSession(const std::shared_ptr<RtcSession> &s
 		// Removed by the IcePort's next timer, which notifies `Closed` once more
 		_ice_port->DisconnectSession(session->GetIceSessionId());
 	}
+}
+
+bool WebRtcPublisher::DisconnectWhepSession(const std::shared_ptr<RtcSession> &session, bool remove_ice_session)
+{
+	auto whep_session = TakeWhepSession(session->GetWhepSessionKey());
+	if (whep_session.has_value() == false)
+	{
+		return false;
+	}
+
+	PostCloseAdmissionWebhooks(whep_session->request_info);
+	DisconnectWhepSessionInternal(session, remove_ice_session);
 
 	return true;
 }

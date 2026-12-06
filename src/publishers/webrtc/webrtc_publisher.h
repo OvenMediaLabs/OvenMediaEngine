@@ -105,10 +105,8 @@ private:
 	bool DisconnectSessionInternal(const std::shared_ptr<RtcSession> &session);
 	// Monitoring for a session that has just been added to its stream
 	void OnSessionConnected(const std::shared_ptr<RtcStream> &stream, const std::shared_ptr<RtcSession> &session);
-	// Ends a WHEP session; returns false when it has already ended.
-	// `remove_ice_session` removes the ICE session at once; otherwise it is only marked, as within an IcePort callback
-	bool DisconnectWhepSession(const std::shared_ptr<RtcSession> &session, bool remove_ice_session);
-	// The closing is sent off the calling thread, which may be the ICE timer or a stream being deleted
+	// For a thread that must not wait on the control server (the ICE timer, a stream being deleted).
+	// An HTTP handler sends the closing in place, as WebSocket signalling does, so the player's next offer cannot overtake it
 	void PostCloseAdmissionWebhooks(const std::shared_ptr<const ac::RequestInfo> &request_info);
 
 	// The outcome of access control for a playback request (WebSocket or WHEP)
@@ -144,6 +142,15 @@ private:
 		std::shared_ptr<const ac::RequestInfo> request_info;
 	};
 
+	// Takes a session out of `_whep_sessions`; nullopt when it has already ended
+	std::optional<WhepSession> TakeWhepSession(const ov::String &session_key);
+	// Removes a WHEP session from its stream and the IcePort.
+	// `remove_ice_session` removes the ICE session at once; otherwise it is only marked, as within an IcePort callback
+	void DisconnectWhepSessionInternal(const std::shared_ptr<RtcSession> &session, bool remove_ice_session);
+	// Ends a WHEP session from a thread that must not wait on the control server, with the closing posted.
+	// Returns false when the session has already ended
+	bool DisconnectWhepSession(const std::shared_ptr<RtcSession> &session, bool remove_ice_session);
+
 	// A counter-offer sent with "406 Not Acceptable", waiting for the player's answer
 	struct WhepCounterOffer
 	{
@@ -159,7 +166,7 @@ private:
 										  const std::shared_ptr<const SessionDescription> &answer_sdp);
 	// Takes the counter-offer out of the pending ones; nullopt when there is none (answered, expired or never made)
 	std::optional<WhepCounterOffer> TakeWhepCounterOffer(const ov::String &session_key);
-	// Ends a counter-offer that will not be answered
+	// Ends a counter-offer that will not be answered; the closing is sent in place (an HTTP worker or the expiry task)
 	void DiscardWhepCounterOffer(const WhepCounterOffer &counter_offer);
 	// Adds a created WHEP session to its stream and to the IcePort under `session_key`, with the session's own SDPs.
 	// On failure the session is ended, and the status and reason to answer with are returned.
