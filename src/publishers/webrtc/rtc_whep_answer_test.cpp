@@ -97,6 +97,12 @@ namespace
 		return offer;
 	}
 
+	// The browser offer with no direction attribute on either m-line
+	ov::String OfferWithoutDirections()
+	{
+		return ov::String(kBrowserOffer).Replace("a=recvonly\r\n", "");
+	}
+
 	std::shared_ptr<SessionDescription> ParseOffer(const ov::String &text)
 	{
 		auto sdp = std::make_shared<SessionDescription>(SessionDescription::SdpType::Offer);
@@ -223,6 +229,15 @@ TEST_F(RtcWhepAnswerTest, RejectsAMediaWithNoCommonCodec)
 
 	// A rejected m-line is left out of BUNDLE
 	EXPECT_NE(answer->ToString().IndexOf("a=group:BUNDLE 0\r\n"), -1);
+}
+
+// An m-line without a direction attribute is sendrecv (RFC 3264), so the player can receive
+TEST_F(RtcWhepAnswerTest, AnswersAnOfferWithoutDirectionAttributes)
+{
+	auto negotiation = Answer(OfferWithoutDirections());
+	ASSERT_NE(negotiation, nullptr);
+	EXPECT_NE(negotiation->video_payload_type, 0);
+	EXPECT_NE(negotiation->audio_payload_type, 0);
 }
 
 TEST_F(RtcWhepAnswerTest, FailsWhenNothingCanBeSent)

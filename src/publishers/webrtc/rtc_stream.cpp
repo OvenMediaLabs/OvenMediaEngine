@@ -720,9 +720,9 @@ std::shared_ptr<const RtcNegotiation> RtcStream::NegotiateWhepAnswer(const std::
 		const bool is_video			= (media_type == MediaDescription::MediaType::Video);
 		const bool is_audio			= (media_type == MediaDescription::MediaType::Audio);
 
-		// WHEP: one track per kind, and the player must be able to receive
+		// WHEP: one track per kind, and the player must be able to receive; an m-line without a direction is sendrecv (RFC 3264)
 		const auto offer_direction	= offer_media_desc->GetDirection();
-		const bool receivable		= (offer_direction == MediaDescription::Direction::RecvOnly) || (offer_direction == MediaDescription::Direction::SendRecv);
+		const bool receivable		= (offer_direction != MediaDescription::Direction::SendOnly) && (offer_direction != MediaDescription::Direction::Inactive);
 		const bool already_accepted = (is_video && (negotiation->video_payload_type != 0)) || (is_audio && (negotiation->audio_payload_type != 0));
 
 		auto stream_media_desc		= FindMediaDescription(stream_sdp, media_type);
