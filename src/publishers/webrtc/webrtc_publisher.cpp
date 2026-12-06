@@ -834,18 +834,22 @@ WhipObserver::Answer WebRtcPublisher::OnSdpOffer(const std::shared_ptr<const htt
 		return {http::StatusCode::BadRequest, "No media in the offer can be sent"};
 	}
 
+	// Knowing the key is what authorizes a DELETE
+	auto session_key	= ov::Random::GenerateSecureString(32);
+	ReserveWhepSession(session_key, playback.request_info);
+
 	auto ice_session_id = _ice_port->IssueUniqueSessionId();
 	// The local SDP is this server's answer and the peer SDP is the player's offer
 	auto session		= RtcSession::Create(Publisher::GetSharedPtrAs<WebRtcPublisher>(), application, stream, playback.file_name, negotiation->answer_sdp, offer_sdp, _ice_port, ice_session_id, nullptr, negotiation);
 	if (session == nullptr)
 	{
 		logte("Cannot create session for (%s/%s/%s)", playback.vhost_app_name.CStr(), playback.stream_name.CStr(), playback.file_name.CStr());
-		close_admission();
+		if (TakeWhepSession(session_key).has_value())
+		{
+			close_admission();
+		}
 		return {http::StatusCode::InternalServerError, "Could not create the session"};
 	}
-
-	// Knowing the key is what authorizes a DELETE
-	auto session_key		   = ov::Random::GenerateSecureString(32);
 
 	// The player offered, so it is the controlling agent
 	auto [status_code, reason] = StartWhepSession(session_key, session, playback, IceSession::Role::CONTROLLED);
@@ -895,12 +899,16 @@ WhipObserver::Answer WebRtcPublisher::OnSessionDelete(const std::shared_ptr<cons
 		return {http::StatusCode::OK, counter_offer->playback.final_url->Host(), counter_offer->playback.final_url->App()};
 	}
 
-	const auto &session = whep_session->session;
-	auto final_url		= session->GetFinalUrl();
+	auto final_url = whep_session->request_info->GetBackendUrl();
 
 	// Closed before the response, as WebSocket signalling does, so the player's next offer cannot overtake it at the control server
 	SendCloseAdmissionWebhooks(whep_session->request_info);
-	DisconnectWhepSessionInternal(session, true);
+
+	// A session still being started (a DELETE racing the answer to a counter-offer) is undone by `StartWhepSession`
+	if (whep_session->started)
+	{
+		DisconnectWhepSessionInternal(whep_session->session, true);
+	}
 
 	return {http::StatusCode::OK, final_url->Host(), final_url->App()};
 }
@@ -915,6 +923,9 @@ WhipObserver::Answer WebRtcPublisher::OnSdpAnswer(const std::shared_ptr<const ht
 		logtw("Could not find the WHEP counter-offer: %s", session_id.CStr());
 		return {http::StatusCode::NotFound, "Could not find the counter-offer"};
 	}
+
+	// The player holds the key, so it stays known while the answer is applied and a DELETE meanwhile is seen
+	ReserveWhepSession(session_id, counter_offer->playback.request_info);
 
 	auto answer = AcceptWhepAnswer(session_id, *counter_offer, answer_sdp);
 
@@ -994,9 +1005,17 @@ WhipObserver::Answer WebRtcPublisher::AcceptWhepAnswer(const ov::String &session
 	const auto &playback  = counter_offer.playback;
 	const auto &offer_sdp = counter_offer.offer_sdp;
 
+	// The entry was reserved by the caller, who also releases the ufrag; whoever takes the entry sends the closing
+	auto close_admission  = [&]() {
+		 if (TakeWhepSession(session_key).has_value())
+		 {
+			 SendCloseAdmissionWebhooks(playback.request_info);
+		 }
+	};
+
 	if (answer_sdp->GetMediaList().size() != offer_sdp->GetMediaList().size())
 	{
-		DiscardWhepCounterOffer(counter_offer);
+		close_admission();
 		return {http::StatusCode::BadRequest, "The answer must have an m-line for each m-line of the offer"};
 	}
 
@@ -1004,7 +1023,7 @@ WhipObserver::Answer WebRtcPublisher::AcceptWhepAnswer(const ov::String &session
 	auto stream		 = counter_offer.stream.lock();
 	if ((application == nullptr) || (stream == nullptr) || (GetStream(playback.vhost_app_name, playback.stream_name) != stream))
 	{
-		DiscardWhepCounterOffer(counter_offer);
+		close_admission();
 		return {http::StatusCode::NotFound, "The stream has ended"};
 	}
 
@@ -1014,7 +1033,7 @@ WhipObserver::Answer WebRtcPublisher::AcceptWhepAnswer(const ov::String &session
 	if (session == nullptr)
 	{
 		logtw("Could not accept the WHEP answer for %s/%s/%s", playback.vhost_app_name.CStr(), playback.stream_name.CStr(), playback.file_name.CStr());
-		DiscardWhepCounterOffer(counter_offer);
+		close_admission();
 		return {http::StatusCode::BadRequest, "The answer does not accept the offer"};
 	}
 
@@ -1062,16 +1081,20 @@ std::pair<http::StatusCode, ov::String> WebRtcPublisher::StartWhepSession(const 
 	session->SetRequestedUrl(playback.requested_url);
 	session->SetFinalUrl(playback.final_url);
 
-	// Registered before the stream has it, so a stream deleted meanwhile still finds it
+	// Reserved before the session was created; a DELETE meanwhile took the entry and sent the closing
+	if (RegisterWhepSession(session_key, session) == false)
 	{
-		std::lock_guard<std::mutex> lock(_whep_sessions_lock);
-		_whep_sessions[session_key] = {session, playback.request_info};
+		session->Stop();
+		return {http::StatusCode::NotFound, "The session has ended"};
 	}
 
+	// Whoever takes the entry sends the closing
 	if (stream->AddSession(session) == false)
 	{
-		TakeWhepSession(session_key);
-		SendCloseAdmissionWebhooks(playback.request_info);
+		if (TakeWhepSession(session_key).has_value())
+		{
+			SendCloseAdmissionWebhooks(playback.request_info);
+		}
 		session->Stop();
 		return {http::StatusCode::InternalServerError, "Could not add the session"};
 	}
@@ -1081,11 +1104,44 @@ std::pair<http::StatusCode, ov::String> WebRtcPublisher::StartWhepSession(const 
 	auto ice_timeout = session->GetApplication()->GetConfig().GetPublishers().GetWebrtcPublisher().GetTimeout();
 	if (_ice_port->AddSession(IcePortObserver::GetSharedPtr(), session->GetIceSessionId(), role, session->GetOfferSDP(), session->GetPeerSDP(), ice_timeout, playback.session_life_time, session) == false)
 	{
-		DisconnectWhepSession(session, false);
+		if (TakeWhepSession(session_key).has_value())
+		{
+			SendCloseAdmissionWebhooks(playback.request_info);
+		}
+		DisconnectWhepSessionInternal(session, false);
 		return {http::StatusCode::InternalServerError, "Could not add the ICE session"};
 	}
 
+	// An entry taken meanwhile (a DELETE racing the answer to a counter-offer, the stream deleted) had its closing sent
+	// by the taker, who left the session to this thread
+	if (MarkWhepSessionStarted(session_key, session) == false)
+	{
+		DisconnectWhepSessionInternal(session, true);
+		return {http::StatusCode::NotFound, "The session has ended"};
+	}
+
 	return {http::StatusCode::OK, ""};
+}
+
+void WebRtcPublisher::ReserveWhepSession(const ov::String &session_key, const std::shared_ptr<const ac::RequestInfo> &request_info)
+{
+	std::lock_guard<std::mutex> lock(_whep_sessions_lock);
+	_whep_sessions[session_key] = {nullptr, request_info};
+}
+
+bool WebRtcPublisher::RegisterWhepSession(const ov::String &session_key, const std::shared_ptr<RtcSession> &session)
+{
+	std::lock_guard<std::mutex> lock(_whep_sessions_lock);
+
+	auto it = _whep_sessions.find(session_key);
+	if (it == _whep_sessions.end())
+	{
+		return false;
+	}
+
+	it->second.session = session;
+
+	return true;
 }
 
 std::optional<WebRtcPublisher::WhepSession> WebRtcPublisher::TakeWhepSession(const ov::String &session_key)
@@ -1102,6 +1158,21 @@ std::optional<WebRtcPublisher::WhepSession> WebRtcPublisher::TakeWhepSession(con
 	_whep_sessions.erase(it);
 
 	return whep_session;
+}
+
+bool WebRtcPublisher::MarkWhepSessionStarted(const ov::String &session_key, const std::shared_ptr<RtcSession> &session)
+{
+	std::lock_guard<std::mutex> lock(_whep_sessions_lock);
+
+	auto it = _whep_sessions.find(session_key);
+	if ((it == _whep_sessions.end()) || (it->second.session != session))
+	{
+		return false;
+	}
+
+	it->second.started = true;
+
+	return true;
 }
 
 void WebRtcPublisher::DisconnectWhepSessionInternal(const std::shared_ptr<RtcSession> &session, bool remove_ice_session)
@@ -1128,7 +1199,12 @@ bool WebRtcPublisher::DisconnectWhepSession(const std::shared_ptr<RtcSession> &s
 	}
 
 	PostCloseAdmissionWebhooks(whep_session->request_info);
-	DisconnectWhepSessionInternal(session, remove_ice_session);
+
+	// A session still being started is undone by `StartWhepSession`
+	if (whep_session->started)
+	{
+		DisconnectWhepSessionInternal(session, remove_ice_session);
+	}
 
 	return true;
 }

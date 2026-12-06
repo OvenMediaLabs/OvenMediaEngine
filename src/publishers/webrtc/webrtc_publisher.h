@@ -137,13 +137,23 @@ private:
 
 	struct WhepSession
 	{
+		// Null while the answer is being applied: the player holds the key before the session exists
 		std::shared_ptr<RtcSession> session;
 		// For the closing of AdmissionWebhooks
 		std::shared_ptr<const ac::RequestInfo> request_info;
+		// Set once the session is in its stream and the IcePort. Whoever takes the entry sends the closing;
+		// a session taken before this is set is undone by `StartWhepSession` itself
+		bool started = false;
 	};
 
+	// Puts the key in `_whep_sessions` before the session exists, so a DELETE racing the answer finds it
+	void ReserveWhepSession(const ov::String &session_key, const std::shared_ptr<const ac::RequestInfo> &request_info);
+	// Registers the session under its reserved key; false when the entry was taken meanwhile
+	bool RegisterWhepSession(const ov::String &session_key, const std::shared_ptr<RtcSession> &session);
 	// Takes a session out of `_whep_sessions`; nullopt when it has already ended
 	std::optional<WhepSession> TakeWhepSession(const ov::String &session_key);
+	// Marks the session started; false when its entry was taken meanwhile
+	bool MarkWhepSessionStarted(const ov::String &session_key, const std::shared_ptr<RtcSession> &session);
 	// Removes a WHEP session from its stream and the IcePort.
 	// `remove_ice_session` removes the ICE session at once; otherwise it is only marked, as within an IcePort callback
 	void DisconnectWhepSessionInternal(const std::shared_ptr<RtcSession> &session, bool remove_ice_session);
@@ -168,7 +178,7 @@ private:
 	std::optional<WhepCounterOffer> TakeWhepCounterOffer(const ov::String &session_key);
 	// Ends a counter-offer that will not be answered; the closing is sent in place (an HTTP worker or the expiry task)
 	void DiscardWhepCounterOffer(const WhepCounterOffer &counter_offer);
-	// Adds a created WHEP session to its stream and to the IcePort under `session_key`, with the session's own SDPs.
+	// Adds a created WHEP session to its stream and to the IcePort under the reserved `session_key`, with the session's own SDPs.
 	// On failure the session is ended, and the status and reason to answer with are returned.
 	std::pair<http::StatusCode, ov::String> StartWhepSession(const ov::String &session_key, const std::shared_ptr<RtcSession> &session,
 															 const PlaybackRequest &playback, IceSession::Role role);
