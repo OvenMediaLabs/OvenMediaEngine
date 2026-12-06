@@ -917,15 +917,13 @@ WhipObserver::Answer WebRtcPublisher::OnSdpAnswer(const std::shared_ptr<const ht
 												  const ov::String &session_id,
 												  const std::shared_ptr<const SessionDescription> &answer_sdp)
 {
-	auto counter_offer = TakeWhepCounterOffer(session_id);
+	// The player holds the key, so it stays known while the answer is applied and a DELETE meanwhile is seen
+	auto counter_offer = TakeWhepCounterOffer(session_id, /*reserve_session=*/true);
 	if (counter_offer.has_value() == false)
 	{
 		logtw("Could not find the WHEP counter-offer: %s", session_id.CStr());
 		return {http::StatusCode::NotFound, "Could not find the counter-offer"};
 	}
-
-	// The player holds the key, so it stays known while the answer is applied and a DELETE meanwhile is seen
-	ReserveWhepSession(session_id, counter_offer->playback.request_info);
 
 	auto answer = AcceptWhepAnswer(session_id, *counter_offer, answer_sdp);
 
@@ -1049,7 +1047,7 @@ WhipObserver::Answer WebRtcPublisher::AcceptWhepAnswer(const ov::String &session
 	return answer;
 }
 
-std::optional<WebRtcPublisher::WhepCounterOffer> WebRtcPublisher::TakeWhepCounterOffer(const ov::String &session_key)
+std::optional<WebRtcPublisher::WhepCounterOffer> WebRtcPublisher::TakeWhepCounterOffer(const ov::String &session_key, bool reserve_session)
 {
 	std::lock_guard<std::mutex> lock(_whep_sessions_lock);
 
@@ -1061,6 +1059,11 @@ std::optional<WebRtcPublisher::WhepCounterOffer> WebRtcPublisher::TakeWhepCounte
 
 	auto counter_offer = std::move(it->second);
 	_whep_counter_offers.erase(it);
+
+	if (reserve_session)
+	{
+		_whep_sessions[session_key] = {nullptr, counter_offer.playback.request_info};
+	}
 
 	return counter_offer;
 }

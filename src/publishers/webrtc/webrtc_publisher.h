@@ -174,8 +174,9 @@ private:
 												const std::shared_ptr<const SessionDescription> &file_sdp);
 	WhipObserver::Answer AcceptWhepAnswer(const ov::String &session_key, const WhepCounterOffer &counter_offer,
 										  const std::shared_ptr<const SessionDescription> &answer_sdp);
-	// Takes the counter-offer out of the pending ones; nullopt when there is none (answered, expired or never made)
-	std::optional<WhepCounterOffer> TakeWhepCounterOffer(const ov::String &session_key);
+	// Takes the counter-offer out of the pending ones; nullopt when there is none (answered, expired or never made).
+	// With `reserve_session` the key moves to `_whep_sessions` in the same step, so a DELETE in between still finds it
+	std::optional<WhepCounterOffer> TakeWhepCounterOffer(const ov::String &session_key, bool reserve_session = false);
 	// Ends a counter-offer that will not be answered; the closing is sent in place (an HTTP worker or the expiry task)
 	void DiscardWhepCounterOffer(const WhepCounterOffer &counter_offer);
 	// Adds a created WHEP session to its stream and to the IcePort under the reserved `session_key`, with the session's own SDPs.
