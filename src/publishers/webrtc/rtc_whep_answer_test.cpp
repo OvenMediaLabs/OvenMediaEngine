@@ -314,6 +314,20 @@ TEST_F(RtcWhepAnswerTest, KeepsThePlayersCodecPreference)
 	ASSERT_NE(negotiation, nullptr);
 	EXPECT_EQ(negotiation->video_payload_type, h264_pt);
 	EXPECT_EQ(FindMedia(negotiation->answer_sdp, MediaDescription::MediaType::Video)->GetFirstPayload()->GetId(), 101);
+
+	// ... even when it is listed after another codec
+	auto offer = OfferWithH264First({"64001f", "42e01f"}).Replace("m=video 9 UDP/TLS/RTP/SAVPF 100 101 96 97", "m=video 9 UDP/TLS/RTP/SAVPF 100 96 97 101");
+	negotiation = Answer(offer, "abr");
+	ASSERT_NE(negotiation, nullptr);
+	EXPECT_EQ(negotiation->video_payload_type, h264_pt);
+	EXPECT_EQ(FindMedia(negotiation->answer_sdp, MediaDescription::MediaType::Video)->GetFirstPayload()->GetId(), 101);
+
+	// VP8 listed first stays VP8
+	offer = OfferWithH264First({"42e01f"}).Replace("m=video 9 UDP/TLS/RTP/SAVPF 100 96 97", "m=video 9 UDP/TLS/RTP/SAVPF 96 97 100");
+	negotiation = Answer(offer, "abr");
+	ASSERT_NE(negotiation, nullptr);
+	EXPECT_EQ(negotiation->video_payload_type, static_cast<uint8_t>(FixedRtcPayloadType::VP8_PAYLOAD_TYPE));
+	EXPECT_EQ(FindMedia(negotiation->answer_sdp, MediaDescription::MediaType::Video)->GetFirstPayload()->GetId(), 96);
 }
 
 TEST_F(RtcWhepAnswerTest, FailsWhenNothingCanBeSent)
