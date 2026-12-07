@@ -19,6 +19,29 @@ WhipServer::WhipServer(const cfg::bind::cmm::Webrtc &webrtc_bind_cfg, const ov::
 {
 }
 
+namespace
+{
+	// An entity-tag is a quoted string on the wire (RFC 9110 section 8.8.3); the observers see the bare value
+	ov::String QuotedEntityTag(const ov::String &entity_tag)
+	{
+		return ov::String::FormatString("\"%s\"", entity_tag.CStr());
+	}
+
+	ov::String BareEntityTag(const ov::String &header_value)
+	{
+		auto value = header_value.Trim();
+		if (value.HasPrefix("W/"))
+		{
+			value = value.Substring(2);
+		}
+		if ((value.GetLength() >= 2) && value.HasPrefix('"') && value.HasSuffix('"'))
+		{
+			value = value.Substring(1, value.GetLength() - 2);
+		}
+		return value;
+	}
+}  // namespace
+
 bool WhipServer::PrepareForTCPRelay()
 {
 	// For internal TURN/TCP relay configuration
@@ -417,7 +440,7 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 
 			// Set SDP
 			response->SetHeader("Content-Type", "application/sdp");
-			response->SetHeader("ETag", answer._entity_tag);
+			response->SetHeader("ETag", QuotedEntityTag(answer._entity_tag));
 			response->SetHeader("Location", ov::String::FormatString("/%s/%s/%s?direction=%s", requested_url->App().CStr(), requested_url->Stream().CStr(), answer._session_id.CStr(), _direction.CStr()));
 
 			// Add ICE Server Link headers if TcpRelay is configured.
@@ -569,7 +592,7 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 			return http::svr::NextHandler::DoNotCall;
 		}
 
-		auto if_match = request->GetHeader("If-Match");
+		auto if_match = BareEntityTag(request->GetHeader("If-Match"));
 
 		auto data = request->GetRequestBody();
 		if (data == nullptr)
@@ -621,7 +644,7 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 
 		if (answer._entity_tag.IsEmpty() == false)
 		{
-			response->SetHeader("ETag", answer._entity_tag);
+			response->SetHeader("ETag", QuotedEntityTag(answer._entity_tag));
 		}
 
 		if (answer._status_code == http::StatusCode::OK)
