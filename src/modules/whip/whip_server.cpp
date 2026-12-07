@@ -431,6 +431,11 @@ std::shared_ptr<WhipInterceptor> WhipServer::CreateInterceptor()
 				return http::svr::NextHandler::DoNotCall;
 			}
 
+			if (answer._status_code == http::StatusCode::NotAcceptable)
+			{
+				exchange->MarkStatusAsSuccess();
+			}
+
 			// Set CORS header in response
 			_cors_manager.SetupHttpCorsHeader(vhost_app_name, request, response, {http::Method::Post});
 

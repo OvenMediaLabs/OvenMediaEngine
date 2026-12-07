@@ -55,7 +55,8 @@ namespace http
 			// print debug info
 			// 200 / 300 are not error
 			if ((static_cast<int>(GetResponse()->GetStatusCode()) / 100) != 2 &&
-				(static_cast<int>(GetResponse()->GetStatusCode()) / 100) != 3)
+				(static_cast<int>(GetResponse()->GetStatusCode()) / 100) != 3 &&
+				(_status_is_success == false))
 			{
 				logte("\n%s", GetDebugInfo().CStr());
 			}
@@ -79,6 +80,11 @@ namespace http
 
 			_status = Status::Completed;
 			_connection->OnExchangeCompleted(GetSharedPtr());
+		}
+
+		void HttpExchange::MarkStatusAsSuccess()
+		{
+			_status_is_success = true;
 		}
 
 		ov::String HttpExchange::ToString() const
