@@ -150,6 +150,7 @@ private:
 	void ReserveWhepSession(const ov::String &session_key, const std::shared_ptr<const ac::RequestInfo> &request_info);
 	// Registers the session under its reserved key; false when the entry was taken meanwhile
 	bool RegisterWhepSession(const ov::String &session_key, const std::shared_ptr<RtcSession> &session);
+	bool HasWhepSession(const ov::String &session_key);
 	// Takes a session out of `_whep_sessions`; nullopt when it has already ended
 	std::optional<WhepSession> TakeWhepSession(const ov::String &session_key);
 	// Marks the session started; false when its entry was taken meanwhile

@@ -934,6 +934,12 @@ WhipObserver::Answer WebRtcPublisher::OnSdpAnswer(const std::shared_ptr<const ht
 	auto counter_offer = TakeWhepCounterOffer(session_id, /*reserve_session=*/true);
 	if (counter_offer.has_value() == false)
 	{
+		if (HasWhepSession(session_id))
+		{
+			// The session exists but has no offer to answer, so the request cannot be applied to it (draft-ietf-wish-whep section 4.1.1)
+			return {http::StatusCode::UnprocessableContent, "The session is already established"};
+		}
+
 		logtw("Could not find the WHEP counter-offer: %s", session_id.CStr());
 		return {http::StatusCode::NotFound, "Could not find the counter-offer"};
 	}
@@ -1160,6 +1166,12 @@ bool WebRtcPublisher::RegisterWhepSession(const ov::String &session_key, const s
 	it->second.session = session;
 
 	return true;
+}
+
+bool WebRtcPublisher::HasWhepSession(const ov::String &session_key)
+{
+	std::lock_guard<std::mutex> lock(_whep_sessions_lock);
+	return _whep_sessions.find(session_key) != _whep_sessions.end();
 }
 
 std::optional<WebRtcPublisher::WhepSession> WebRtcPublisher::TakeWhepSession(const ov::String &session_key)
