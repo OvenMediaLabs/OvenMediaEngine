@@ -271,6 +271,19 @@ TEST_F(RtcWhepAnswerTest, AnswersInThePlayersNumbering)
 	EXPECT_EQ(answer->GetIceUfrag(), "srvufrag");
 }
 
+// An id above 14 needs the two-byte extension header, which is what the stream packetizes with
+TEST_F(RtcWhepAnswerTest, KeepsAnExtensionIdAbove14)
+{
+	auto negotiation = Answer(ov::String(kBrowserOffer).Replace("a=extmap:3 ", "a=extmap:15 "));
+	ASSERT_NE(negotiation, nullptr);
+
+	auto video = FindMedia(negotiation->answer_sdp, MediaDescription::MediaType::Video);
+	ASSERT_NE(video, nullptr);
+	EXPECT_EQ(video->GetExtmapItem(15), "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01");
+	EXPECT_EQ(negotiation->video_extension_id_map.at(RTP_HEADER_EXTENSION_TRANSPORT_CC_ID), 15);
+	EXPECT_TRUE(negotiation->video_transport_cc_enabled);
+}
+
 TEST_F(RtcWhepAnswerTest, RejectsAMediaWithNoCommonCodec)
 {
 	// Video offers AV1 only, which the stream does not have
