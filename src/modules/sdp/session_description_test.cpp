@@ -105,6 +105,44 @@ TEST_F(SdpTest, ParseFingerprint)
 	EXPECT_FALSE(fingerprint.IsEmpty());
 }
 
+// A Firefox answer that rejects the first m-line carries no ICE or DTLS attributes on it (SdpHelper::DisableMsection)
+static const char *kAnswerWithRejectedFirstMedia =
+	"v=0\r\n"
+	"o=- 1882243660 0 IN IP4 0.0.0.0\r\n"
+	"s=-\r\n"
+	"t=0 0\r\n"
+	"a=group:BUNDLE 1\r\n"
+	"a=ice-options:trickle\r\n"
+	"a=msid-semantic:WMS *\r\n"
+	"m=video 0 UDP/TLS/RTP/SAVPF 120\r\n"
+	"c=IN IP4 0.0.0.0\r\n"
+	"a=inactive\r\n"
+	"a=mid:0\r\n"
+	"a=rtpmap:120 VP8/90000\r\n"
+	"m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+	"c=IN IP4 0.0.0.0\r\n"
+	"a=recvonly\r\n"
+	"a=fingerprint:sha-256 D7:81:CF:01:46:FB:2D:93:8E:04:AF:47:76:0A:88:08:FF:73:37:C6:A7:45:0B:31:FE:12:49:DE:A7:E4:1F:3A\r\n"
+	"a=ice-pwd:0123456789abcdef0123456789abcdef\r\n"
+	"a=ice-ufrag:ff00ff00\r\n"
+	"a=mid:1\r\n"
+	"a=rtcp-mux\r\n"
+	"a=rtpmap:111 opus/48000/2\r\n"
+	"a=setup:active\r\n";
+
+TEST_F(SdpTest, SessionCredentialsComeFromTheFirstMediaThatHasThem)
+{
+	auto sdp = std::make_shared<SessionDescription>(SessionDescription::SdpType::Answer);
+	ASSERT_TRUE(sdp->FromString(kAnswerWithRejectedFirstMedia));
+	ASSERT_EQ(sdp->GetMediaList().size(), 2u);
+	EXPECT_EQ(sdp->GetFirstMedia()->GetPort(), 0);
+
+	EXPECT_STREQ(sdp->GetIceUfrag().CStr(), "ff00ff00");
+	EXPECT_STREQ(sdp->GetIcePwd().CStr(), "0123456789abcdef0123456789abcdef");
+	EXPECT_STREQ(sdp->GetFingerprintAlgorithm().CStr(), "sha-256");
+	EXPECT_FALSE(sdp->GetFingerprintValue().IsEmpty());
+}
+
 TEST_F(SdpTest, ParseMediaDescriptionCount)
 {
 	auto sdp = MakeOffer();
