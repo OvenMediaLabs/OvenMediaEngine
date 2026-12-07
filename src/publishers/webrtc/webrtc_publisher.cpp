@@ -185,13 +185,26 @@ bool WebRtcPublisher::Stop()
 		_whep_server->Stop();
 	}
 
-	auto result = Publisher::Stop();
+	// No request arrives any more, and the streams stop without `DeleteStream()`, so what was admitted is closed here
+	std::unordered_map<ov::String, WhepSession> whep_sessions;
+	std::unordered_map<ov::String, WhepCounterOffer> whep_counter_offers;
+	{
+		std::lock_guard<std::mutex> lock(_whep_sessions_lock);
+		whep_sessions.swap(_whep_sessions);
+		whep_counter_offers.swap(_whep_counter_offers);
+	}
 
-	std::lock_guard<std::mutex> lock(_whep_sessions_lock);
-	_whep_sessions.clear();
-	_whep_counter_offers.clear();
+	for (const auto &[session_key, counter_offer] : whep_counter_offers)
+	{
+		DiscardWhepCounterOffer(counter_offer);
+	}
 
-	return result;
+	for (const auto &[session_key, whep_session] : whep_sessions)
+	{
+		SendCloseAdmissionWebhooks(whep_session.request_info);
+	}
+
+	return Publisher::Stop();
 }
 
 bool WebRtcPublisher::DisconnectSessionInternal(const std::shared_ptr<RtcSession> &session)
