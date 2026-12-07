@@ -555,6 +555,10 @@ bool IcePort::AddSession(const std::shared_ptr<IcePortObserver> &observer, sessi
 	{
 		OV_ASSERT(false, "Duplicated ufrag: %s:%s, session_id: %d", local_ufrag.CStr(), peer_ufrag.CStr(), session_id);
 		logte("Duplicated ufrag: %s:%s, session_id: %d", local_ufrag.CStr(), peer_ufrag.CStr(), session_id);
+
+		// Only the id entry is taken back: `RemoveSession()` would erase the ufrag, which belongs to the existing session
+		std::lock_guard<std::shared_mutex> lock_guard(_ice_sessions_with_id_lock);
+		_ice_seesions_with_id.erase(session_id);
 		return false;
 	}
 
