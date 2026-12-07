@@ -942,6 +942,8 @@ WhipObserver::Answer WebRtcPublisher::CreateWhepCounterOffer(const PlaybackReque
 	// The same offer as WebSocket signalling gives, in the stream's own numbering
 	auto offer_sdp		= std::make_shared<SessionDescription>(*file_sdp);
 	offer_sdp->SetOrigin("OvenMediaEngine", ov::Unique::GenerateUint32(), 2, "IN", 4, "127.0.0.1");
+	// Its own password, not the one the copied playlist SDP gives every session (RFC 8445 section 5.4)
+	offer_sdp->SetIcePwd(ov::Random::GenerateSecureString(32));
 	offer_sdp->SetIceUfrag(_ice_port->ReserveOfferUfrag(offer_sdp->GetIcePwd()));
 
 	// WebSocket signalling sends the candidates beside the SDP; over WHEP they go in each m-line

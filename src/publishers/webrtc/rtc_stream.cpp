@@ -731,7 +731,7 @@ std::shared_ptr<const RtcNegotiation> RtcStream::NegotiateWhepAnswer(const std::
 	answer_sdp->SetMsidSemantic("WMS", _msid);
 	answer_sdp->SetFingerprint("sha-256", _certificate->GetFingerprint("sha-256"));
 	answer_sdp->SetIceUfrag(ice_ufrag);
-	answer_sdp->SetIcePwd(ov::Random::GenerateString(32));
+	answer_sdp->SetIcePwd(ov::Random::GenerateSecureString(32));
 
 	for (const auto &offer_media_desc : offer_sdp->GetMediaList())
 	{
