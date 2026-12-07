@@ -884,19 +884,19 @@ WhipObserver::Answer WebRtcPublisher::OnTrickleCandidate(const std::shared_ptr<c
 WhipObserver::Answer WebRtcPublisher::OnSessionDelete(const std::shared_ptr<const http::svr::HttpRequest> &request,
 													  const ov::String &session_key)
 {
-	auto whep_session = TakeWhepSession(session_key);
-	if (whep_session.has_value() == false)
+	// The counter-offer first: a PATCH moves the key to the sessions in one step, so the key is found in one of the two whichever runs first
+	if (auto counter_offer = TakeWhepCounterOffer(session_key); counter_offer.has_value())
 	{
-		auto counter_offer = TakeWhepCounterOffer(session_key);
-		if (counter_offer.has_value() == false)
-		{
-			logtw("Could not find the WHEP session: %s", session_key.CStr());
-			return {http::StatusCode::NotFound, "Could not find the session"};
-		}
-
 		DiscardWhepCounterOffer(*counter_offer);
 
 		return {http::StatusCode::OK, counter_offer->playback.final_url->Host(), counter_offer->playback.final_url->App()};
+	}
+
+	auto whep_session = TakeWhepSession(session_key);
+	if (whep_session.has_value() == false)
+	{
+		logtw("Could not find the WHEP session: %s", session_key.CStr());
+		return {http::StatusCode::NotFound, "Could not find the session"};
 	}
 
 	auto final_url = whep_session->request_info->GetBackendUrl();
