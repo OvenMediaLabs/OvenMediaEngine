@@ -46,5 +46,7 @@ namespace pub
 	private:
 		FileUserdataSets _record_info_list;
 		std::mutex _session_control_mutex;
+		// <record_id, the last session created for the record>
+		std::map<ov::String, std::weak_ptr<FileSession>> _last_sessions;
 	};
 }  // namespace pub

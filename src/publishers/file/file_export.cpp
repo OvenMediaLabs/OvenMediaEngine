@@ -17,9 +17,10 @@ namespace pub
 	{
 	}
 
-	bool FileExport::ExportRecordToXml(const ov::String path, const std::shared_ptr<info::Record> &record)
+	bool FileExport::ExportRecordToXml(const ov::String path, const std::shared_ptr<info::Record> &record, bool last_sequence)
 	{
-		std::shared_lock<std::shared_mutex> lock(_mutex);
+		// Exclusive, because the file is read, changed and written back
+		std::lock_guard<std::shared_mutex> lock(_mutex);
 
 		pugi::xml_document doc;
 
@@ -51,7 +52,7 @@ namespace pub
 		item.append_child("recordTime").append_child(pugi::node_pcdata).set_value(std::to_string(record->GetRecordTime()).c_str());
 
 		item.append_child("sequence").append_child(pugi::node_pcdata).set_value(std::to_string(record->GetSequence()).c_str());
-		item.append_child("lastSequence").append_child(pugi::node_pcdata).set_value((record->GetEnable() == false) ? "true" : "false");
+		item.append_child("lastSequence").append_child(pugi::node_pcdata).set_value(last_sequence ? "true" : "false");
 
 		item.append_child("createdTime").append_child(pugi::node_pcdata).set_value(ov::Converter::ToISO8601String(record->GetCreatedTime()).CStr());
 		item.append_child("startTime").append_child(pugi::node_pcdata).set_value(ov::Converter::ToISO8601String(record->GetRecordStartTime()).CStr());

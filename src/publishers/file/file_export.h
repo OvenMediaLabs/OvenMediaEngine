@@ -11,7 +11,7 @@ namespace pub
 		FileExport();
 		~FileExport();
 
-		bool ExportRecordToXml(const ov::String path, const std::shared_ptr<info::Record> &record);
+		bool ExportRecordToXml(const ov::String path, const std::shared_ptr<info::Record> &record, bool last_sequence);
 
 		std::shared_mutex _mutex;
 		;
