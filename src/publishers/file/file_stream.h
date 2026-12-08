@@ -8,6 +8,8 @@
 #include "file_session.h"
 #include "monitoring/monitoring.h"
 
+#define MAX_INITIAL_MEDIA_PACKET_BUFFER_SIZE 10000
+
 namespace pub
 {
 	class FileStream final : public pub::Stream
@@ -31,6 +33,11 @@ namespace pub
 	private:
 		bool Start() override;
 		bool Stop() override;
+
+		void BufferMediaPacketUntilReadyToPlay(const std::shared_ptr<MediaPacket> &media_packet);
+		bool SendBufferedPackets();
+
+		ov::Queue<std::shared_ptr<MediaPacket>> _initial_media_packet_buffer;
 
 		// Rate-limits the periodic session-retry in SendFrame() to one thread per interval.
 		ov::IntervalGate _stream_interval_gate{5000};
