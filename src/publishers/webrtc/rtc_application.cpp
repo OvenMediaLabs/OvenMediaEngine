@@ -14,9 +14,10 @@
 std::shared_ptr<RtcApplication> RtcApplication::Create(const std::shared_ptr<pub::Publisher> &publisher,
 													   const info::Application &application_info,
 													   const std::shared_ptr<IcePort> &ice_port,
-													   const std::shared_ptr<RtcSignallingServer> &rtc_signalling)
+													   const std::shared_ptr<RtcSignallingServer> &rtc_signalling,
+													   const WhepSessionCloser &whep_session_closer)
 {
-	auto application = std::make_shared<RtcApplication>(publisher, application_info, ice_port, rtc_signalling);
+	auto application = std::make_shared<RtcApplication>(publisher, application_info, ice_port, rtc_signalling, whep_session_closer);
 	application->Start();
 	return application;
 }
@@ -24,11 +25,13 @@ std::shared_ptr<RtcApplication> RtcApplication::Create(const std::shared_ptr<pub
 RtcApplication::RtcApplication(const std::shared_ptr<pub::Publisher> &publisher,
 							   const info::Application &application_info,
 							   const std::shared_ptr<IcePort> &ice_port,
-							   const std::shared_ptr<RtcSignallingServer> &rtc_signalling)
+							   const std::shared_ptr<RtcSignallingServer> &rtc_signalling,
+							   const WhepSessionCloser &whep_session_closer)
 	: Application(publisher, application_info)
 {
-	_ice_port		= ice_port;
-	_rtc_signalling = rtc_signalling;
+	_ice_port			 = ice_port;
+	_rtc_signalling		 = rtc_signalling;
+	_whep_session_closer = whep_session_closer;
 }
 
 RtcApplication::~RtcApplication()
@@ -39,6 +42,19 @@ RtcApplication::~RtcApplication()
 
 std::shared_ptr<Certificate> RtcApplication::GetCertificate()
 {
+	std::call_once(_certificate_once, [this]() {
+		auto certificate = std::make_shared<Certificate>();
+
+		auto error		 = certificate->Generate();
+		if (error != nullptr)
+		{
+			logte("Cannot create certificate: %s", error->What());
+			return;
+		}
+
+		_certificate = certificate;
+	});
+
 	return _certificate;
 }
 
@@ -65,6 +81,15 @@ bool RtcApplication::DeleteStream(const std::shared_ptr<info::Stream> &info)
 		auto session = std::static_pointer_cast<RtcSession>(it->second);
 		it++;
 
+		if (session->IsWhep())
+		{
+			if (_whep_session_closer != nullptr)
+			{
+				_whep_session_closer(session);
+			}
+			continue;
+		}
+
 		_ice_port->RemoveSession(session->GetIceSessionId());
 
 		_rtc_signalling->Disconnect(GetVHostAppName(), stream->GetName(), session->GetPeerSDP());
@@ -77,16 +102,9 @@ bool RtcApplication::DeleteStream(const std::shared_ptr<info::Stream> &info)
 
 bool RtcApplication::Start()
 {
-	if (_certificate == nullptr)
+	if (GetCertificate() == nullptr)
 	{
-		_certificate = std::make_shared<Certificate>();
-
-		auto error	 = _certificate->Generate();
-		if (error != nullptr)
-		{
-			logte("Cannot create certificate: %s", error->What());
-			return false;
-		}
+		return false;
 	}
 
 	return Application::Start();

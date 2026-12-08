@@ -92,6 +92,9 @@ public:
 	// must call before setting extentions, payload, padding
 	void		SetCsrcs(const std::vector<uint32_t>& csrcs);
 	void		SetExtensions(const RtpHeaderExtensions& extensions);
+	// Renumbers the extension elements written by `SetExtensions()` in place.
+	// An element whose id is missing from `id_map`, or maps to 0, is overwritten with padding (RFC 8285 section 4.2).
+	void		RemapExtensionIds(const std::map<uint8_t, uint8_t> &id_map);
 
 	size_t		HeadersSize() const;
 	size_t		PayloadSize() const;

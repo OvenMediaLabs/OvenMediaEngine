@@ -321,7 +321,8 @@ public:
 			}
 		}
 
-		auto playlist		  = GetPlaylist(video_codec_id, audio_codec_id);
+		auto it				  = _playlist_map.find(GetPlaylistKey(video_codec_id, audio_codec_id));
+		auto playlist		  = (it != _playlist_map.end()) ? it->second : nullptr;
 		bool created_playlist = (playlist == nullptr);
 		if (created_playlist)
 		{
@@ -365,29 +366,29 @@ public:
 		return _payload_track_map;
 	}
 
-	// Get Playlist
-	std::shared_ptr<const RtcPlaylist> GetPlaylist(cmn::MediaCodecId video_codec_id, cmn::MediaCodecId audio_codec_id) const
+	// Exact match first. With `none_matches_any`, a `None` codec (a media the session does not receive) matches any codec; both `None` match nothing.
+	std::shared_ptr<const RtcPlaylist> GetPlaylist(cmn::MediaCodecId video_codec_id, cmn::MediaCodecId audio_codec_id, bool none_matches_any = false) const
 	{
 		auto it = _playlist_map.find(GetPlaylistKey(video_codec_id, audio_codec_id));
-		if (it == _playlist_map.end())
+		if (it != _playlist_map.end())
+		{
+			return it->second;
+		}
+
+		if ((none_matches_any == false) || ((video_codec_id == cmn::MediaCodecId::None) == (audio_codec_id == cmn::MediaCodecId::None)))
 		{
 			return nullptr;
 		}
 
-		auto playlist = it->second;
-
-		return playlist;
-	}
-
-	std::shared_ptr<RtcPlaylist> GetPlaylist(cmn::MediaCodecId video_codec_id, cmn::MediaCodecId audio_codec_id)
-	{
-		auto it = _playlist_map.find(GetPlaylistKey(video_codec_id, audio_codec_id));
-		if (it == _playlist_map.end())
+		for (const auto &[key, candidate] : _playlist_map)
 		{
-			return nullptr;
+			if ((video_codec_id != cmn::MediaCodecId::None) ? (candidate->GetVideoCodecId() == video_codec_id) : (candidate->GetAudioCodecId() == audio_codec_id))
+			{
+				return candidate;
+			}
 		}
 
-		return it->second;
+		return nullptr;
 	}
 
 private:

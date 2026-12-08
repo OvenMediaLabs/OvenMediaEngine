@@ -43,6 +43,8 @@ namespace http
 
 			// Terminate
 			void Release();
+			// A status outside 2xx/3xx that the protocol defines as a successful step, such as a WHEP 406 counter-offer, is not an error to log
+			void MarkStatusAsSuccess();
 			
 			// Get Status
 			Status GetStatus() const;
@@ -112,6 +114,7 @@ namespace http
 			// The socket thread (`Release()` of a reset stream) and a publisher thread both write the status
 			std::atomic<Status> _status = Status::None;
 			bool _keep_alive = true; // HTTP/1.1 default
+			bool _status_is_success = false;
 			// The extra is read from other threads, such as a scan over every connection
 			mutable std::mutex _extra_mutex;
 			std::any _extra;

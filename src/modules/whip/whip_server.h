@@ -16,7 +16,8 @@
 class WhipServer : public ov::EnableSharedFromThis<WhipServer>
 {
 public:
-	WhipServer(const cfg::bind::cmm::Webrtc &webrtc_bind_cfg);
+	// `direction` is `whip` for ingest or `whep` for playback; requests are routed by `?direction=<direction>`
+	WhipServer(const cfg::bind::cmm::Webrtc &webrtc_bind_cfg, const ov::String &direction = "whip");
 
 	bool Start(
 		const std::shared_ptr<WhipObserver> &observer,
@@ -72,6 +73,7 @@ private:
 	ov::String GetIceServerLinkValue(const ov::String &URL, const ov::String &username, const ov::String &credential);
 
 	const cfg::bind::cmm::Webrtc _webrtc_bind_cfg;
+	const ov::String _direction;
 
 	// Accessed only via `std::atomic_load`/`std::atomic_store`: `Stop()` writes `nullptr`
 	// while interceptor lambdas read from HTTP worker threads (TSA cannot model this)

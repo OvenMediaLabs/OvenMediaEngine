@@ -37,6 +37,25 @@ namespace ov
 		return random_str;
 	}
 
+	// Not GenerateString(): its output is fixed by one 32-bit seed (at most 2^32 keys), never repeats
+	// a character and stops at 62 characters. Here each character is drawn from std::random_device.
+	String Random::GenerateSecureString(uint32_t length)
+	{
+		static constexpr char alphabet[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+		std::random_device rd;
+		std::uniform_int_distribution<size_t> dist(0, sizeof(alphabet) - 2);
+
+		std::string str;
+		str.reserve(length);
+		for (uint32_t i = 0; i < length; i++)
+		{
+			str.push_back(alphabet[dist(rd)]);
+		}
+
+		return str.c_str();
+	}
+
 	void Random::Fill(void *buffer, size_t length)
 	{
 		static thread_local std::mt19937 generator([] {

@@ -46,10 +46,16 @@ bool SessionDescription::UpdateData(ov::String &sdp)
 	);
 
 	// Append all media lines to a=group:BUNDLE (Currently, OME only supports BUNDLE only)
+	// A rejected media line (port 0) is left out of the groups (RFC 9143 section 7.3.3)
 	sdp += "a=group:BUNDLE";
 
 	for(auto &media_description : _media_list)
 	{
+		if (media_description->GetPort() == 0)
+		{
+			continue;
+		}
+
 		sdp.AppendFormat(" %s", media_description->GetMid().value_or("").CStr());
 	}
 
@@ -57,6 +63,11 @@ bool SessionDescription::UpdateData(ov::String &sdp)
 	sdp += "a=group:LS";
 	for(auto &media_description : _media_list)
 	{
+		if (media_description->GetPort() == 0)
+		{
+			continue;
+		}
+
 		sdp.AppendFormat(" %s", media_description->GetMid().value_or("").CStr());
 	}
 
@@ -556,83 +567,52 @@ const std::shared_ptr<const MediaDescription> SessionDescription::GetFirstMedia(
 	return nullptr;
 }
 
-// 아래 값은 Session Level에 없으면 첫번째 m= line에서 값을 가져와야 한다.
+namespace
+{
+	// Without a session-level value, the first m-line that carries one: the m-lines of a BUNDLE group share it,
+	// and a rejected m-line may carry none (RFC 8829 section 5.3.1)
+	template <typename Getter>
+	ov::String FirstMediaValue(const std::vector<std::shared_ptr<const MediaDescription>> &media_list, Getter getter)
+	{
+		for (const auto &media : media_list)
+		{
+			ov::String value = (media.get()->*getter)();
+			if (value.IsEmpty() == false)
+			{
+				return value;
+			}
+		}
+
+		return {};
+	}
+}  // namespace
+
 ov::String SessionDescription::GetFingerprintAlgorithm() const
 {
 	ov::String value = CommonAttr::GetFingerprintAlgorithm();
-
-	if(value.IsEmpty())
-	{
-		auto media = GetFirstMedia();
-		if(media != nullptr)
-		{
-			value = media->GetFingerprintAlgorithm();
-		}
-	}
-
-	return value;
+	return value.IsEmpty() ? FirstMediaValue(_media_list, &MediaDescription::GetFingerprintAlgorithm) : value;
 }
 
 ov::String SessionDescription::GetFingerprintValue() const
 {
 	ov::String value = CommonAttr::GetFingerprintValue();
-
-	if(value.IsEmpty())
-	{
-		auto media = GetFirstMedia();
-		if(media != nullptr)
-		{
-			value = media->GetFingerprintValue();
-		}
-	}
-
-	return value;
+	return value.IsEmpty() ? FirstMediaValue(_media_list, &MediaDescription::GetFingerprintValue) : value;
 }
 
 ov::String SessionDescription::GetIceOption() const
 {
 	ov::String value = CommonAttr::GetIceOption();
-
-	if(value.IsEmpty())
-	{
-		auto media = GetFirstMedia();
-		if(media != nullptr)
-		{
-			value = media->GetIceOption();
-		}
-	}
-
-	return value;
+	return value.IsEmpty() ? FirstMediaValue(_media_list, &MediaDescription::GetIceOption) : value;
 }
 
 ov::String SessionDescription::GetIceUfrag() const
 {
 	ov::String value = CommonAttr::GetIceUfrag();
-
-	if(value.IsEmpty())
-	{
-		auto media = GetFirstMedia();
-		if(media != nullptr)
-		{
-			value = media->GetIceUfrag();
-		}
-	}
-
-	return value;
+	return value.IsEmpty() ? FirstMediaValue(_media_list, &MediaDescription::GetIceUfrag) : value;
 }
 
 ov::String SessionDescription::GetIcePwd() const
 {
 	ov::String value = CommonAttr::GetIcePwd();
-
-	if(value.IsEmpty())
-	{
-		auto media = GetFirstMedia();
-		if(media != nullptr)
-		{
-			value = media->GetIcePwd();
-		}
-	}
-
-	return value;
+	return value.IsEmpty() ? FirstMediaValue(_media_list, &MediaDescription::GetIcePwd) : value;
 }

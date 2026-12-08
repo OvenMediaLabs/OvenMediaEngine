@@ -29,11 +29,12 @@ std::shared_ptr<RtcSession> RtcSession::Create(const std::shared_ptr<WebRtcPubli
 											   const std::shared_ptr<const SessionDescription> &peer_sdp,
 											   const std::shared_ptr<IcePort> &ice_port,
 											   session_id_t ice_session_id,
-											   const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session)
+											   const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session,
+											   const std::shared_ptr<const RtcNegotiation> &negotiation)
 {
 	// Session Id of the offer sdp is unique value
 	auto session_info = info::Session(*std::static_pointer_cast<info::Stream>(stream), offer_sdp->GetSessionId());
-	auto session	  = std::make_shared<RtcSession>(session_info, publisher, application, stream, file_name, offer_sdp, peer_sdp, ice_port, ice_session_id, ws_session);
+	auto session	  = std::make_shared<RtcSession>(session_info, publisher, application, stream, file_name, offer_sdp, peer_sdp, ice_port, ice_session_id, ws_session, negotiation);
 	if (!session->Start())
 	{
 		return nullptr;
@@ -50,7 +51,8 @@ RtcSession::RtcSession(const info::Session &session_info,
 					   const std::shared_ptr<const SessionDescription> &peer_sdp,
 					   const std::shared_ptr<IcePort> &ice_port,
 					   session_id_t ice_session_id,
-					   const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session)
+					   const std::shared_ptr<http::svr::ws::WebSocketSession> &ws_session,
+					   const std::shared_ptr<const RtcNegotiation> &negotiation)
 	: Session(session_info, application, stream), Node(NodeType::Edge)
 {
 	_publisher		= publisher;
@@ -59,6 +61,7 @@ RtcSession::RtcSession(const info::Session &session_info,
 	_ice_port		= ice_port;
 	_ice_session_id = ice_session_id;
 	_ws_session		= ws_session;
+	_negotiation	= negotiation;
 	_file_name		= file_name;
 }
 
@@ -82,15 +85,6 @@ bool RtcSession::Start()
 	logtd("%s\n", _offer_sdp->ToString().CStr());
 	logtd("[WebRTC Publisher] AnswerSDP");
 	logtd("%s", _peer_sdp->ToString().CStr());
-
-	auto offer_media_desc_list = _offer_sdp->GetMediaList();
-	auto peer_media_desc_list  = _peer_sdp->GetMediaList();
-
-	if (offer_media_desc_list.size() != peer_media_desc_list.size())
-	{
-		logte("m= line of answer does not correspond with offer");
-		return false;
-	}
 
 	// Create nodes
 
@@ -116,63 +110,10 @@ bool RtcSession::Start()
 
 	bool transport_cc_enabled = false;
 	bool remb_enabled = false;
-	// RFC3264
-	// For each "m=" line in the offer, there MUST be a corresponding "m=" line in the answer.
-	for (size_t i = 0; i < peer_media_desc_list.size(); i++)
+
+	if (((_negotiation != nullptr) ? ApplyNegotiation(transport_cc_enabled, remb_enabled) : ApplyPeerAnswer(transport_cc_enabled, remb_enabled)) == false)
 	{
-		auto peer_media_desc  = peer_media_desc_list[i];
-		auto offer_media_desc = offer_media_desc_list[i];
-
-		// The first payload has the highest priority.
-		auto first_payload	  = peer_media_desc->GetFirstPayload();
-		if (first_payload == nullptr)
-		{
-			logte("Failed to get the first Payload type of peer sdp");
-			return false;
-		}
-
-		bool media_transport_cc_enabled = peer_media_desc->GetExtmapItem(RTP_HEADER_EXTENSION_TRANSPORT_CC_ID).IsEmpty() == false;
-		media_transport_cc_enabled = media_transport_cc_enabled || first_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc);
-
-		bool media_remb_enabled = first_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::GoogRemb);
-
-		if (peer_media_desc->GetMediaType() == MediaDescription::MediaType::Audio)
-		{
-			_audio_payload_type = first_payload->GetId();
-			_audio_ssrc			= offer_media_desc->GetSsrc().value_or(0);
-			_rtp_rtcp->AddRtpSender(_audio_payload_type, _audio_ssrc, first_payload->GetCodecRate(), offer_media_desc->GetCname().value_or(""));
-			_audio_transport_cc_enabled = media_transport_cc_enabled;
-		}
-		else
-		{
-			_video_payload_type = first_payload->GetId();
-			_video_ssrc = offer_media_desc->GetSsrc().value_or(0);
-			_rtp_rtcp->AddRtpSender(_video_payload_type, _video_ssrc, first_payload->GetCodecRate(), offer_media_desc->GetCname().value_or(""));
-
-			auto payload = peer_media_desc->GetPayload(static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE));
-			if (payload != nullptr)
-			{
-				if (payload->GetCodec() == PayloadAttr::SupportCodec::RED)
-				{
-					_red_enabled = true;
-				}
-			}
-
-			// Retransmission, We always define the RTX payload as payload + 1
-			payload = peer_media_desc->GetPayload(_video_payload_type + 1);
-			if (payload != nullptr)
-			{
-				if (payload->GetCodec() == PayloadAttr::SupportCodec::RTX)
-				{
-					_rtx_enabled = true;
-				}
-			}
-
-			_video_transport_cc_enabled = media_transport_cc_enabled;
-		}
-
-		transport_cc_enabled = transport_cc_enabled || media_transport_cc_enabled;
-		remb_enabled = remb_enabled || media_remb_enabled;
+		return false;
 	}
 
 	// Init bandwidth estimator
@@ -400,6 +341,11 @@ uint64_t RtcSession::GetNextHigherBitrateBps() const
 
 bool RtcSession::SendPlaylistInfo(const std::shared_ptr<const RtcPlaylist> &playlist) const
 {
+	if (_ws_session == nullptr)
+	{
+		return false;
+	}
+
 	auto ws_response = std::static_pointer_cast<http::svr::ws::WebSocketResponse>(_ws_session->GetResponse());
 	if (ws_response == nullptr)
 	{
@@ -420,6 +366,11 @@ bool RtcSession::SendPlaylistInfo(const std::shared_ptr<const RtcPlaylist> &play
 
 bool RtcSession::SendRenditionChanged(const std::shared_ptr<const RtcRendition> &rendition) const
 {
+	if (_ws_session == nullptr)
+	{
+		return false;
+	}
+
 	auto ws_response = std::static_pointer_cast<http::svr::ws::WebSocketResponse>(_ws_session->GetResponse());
 	if (ws_response == nullptr)
 	{
@@ -577,6 +528,159 @@ bool RtcSession::IsSelectedPacket(const std::shared_ptr<const RtpPacket> &rtp_pa
 	return false;
 }
 
+bool RtcSession::ApplyPeerAnswer(bool &transport_cc_enabled, bool &remb_enabled)
+{
+	auto offer_media_desc_list = _offer_sdp->GetMediaList();
+	auto peer_media_desc_list  = _peer_sdp->GetMediaList();
+
+	if (offer_media_desc_list.size() != peer_media_desc_list.size())
+	{
+		logte("m= line of answer does not correspond with offer");
+		return false;
+	}
+
+	// RFC3264
+	// For each "m=" line in the offer, there MUST be a corresponding "m=" line in the answer.
+	for (size_t i = 0; i < peer_media_desc_list.size(); i++)
+	{
+		auto peer_media_desc	  = peer_media_desc_list[i];
+		auto offer_media_desc	  = offer_media_desc_list[i];
+
+		// Declined by the player: rejected (port 0), or accepted without receiving
+		const auto peer_direction = peer_media_desc->GetDirection();
+		if ((peer_media_desc->GetPort() == 0) ||
+			(peer_direction == MediaDescription::Direction::Inactive) ||
+			(peer_direction == MediaDescription::Direction::SendOnly))
+		{
+			continue;
+		}
+
+		// The first payload has the highest priority.
+		auto first_payload = peer_media_desc->GetFirstPayload();
+		if (first_payload == nullptr)
+		{
+			logte("Failed to get the first Payload type of peer sdp");
+			return false;
+		}
+
+		bool media_transport_cc_enabled = peer_media_desc->GetExtmapItem(RTP_HEADER_EXTENSION_TRANSPORT_CC_ID).IsEmpty() == false;
+		media_transport_cc_enabled		= media_transport_cc_enabled || first_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::TransportCc);
+
+		bool media_remb_enabled			= first_payload->IsRtcpFbEnabled(PayloadAttr::RtcpFbType::GoogRemb);
+
+		if (peer_media_desc->GetMediaType() == MediaDescription::MediaType::Audio)
+		{
+			_audio_payload_type = first_payload->GetId();
+			_audio_ssrc			= offer_media_desc->GetSsrc().value_or(0);
+			_rtp_rtcp->AddRtpSender(_audio_payload_type, _audio_ssrc, first_payload->GetCodecRate(), offer_media_desc->GetCname().value_or(""));
+			_audio_transport_cc_enabled = media_transport_cc_enabled;
+		}
+		else
+		{
+			_video_payload_type = first_payload->GetId();
+			_video_ssrc			= offer_media_desc->GetSsrc().value_or(0);
+			_rtp_rtcp->AddRtpSender(_video_payload_type, _video_ssrc, first_payload->GetCodecRate(), offer_media_desc->GetCname().value_or(""));
+
+			auto payload = peer_media_desc->GetPayload(static_cast<uint8_t>(FixedRtcPayloadType::RED_PAYLOAD_TYPE));
+			if (payload != nullptr)
+			{
+				if (payload->GetCodec() == PayloadAttr::SupportCodec::RED)
+				{
+					_red_enabled = true;
+				}
+			}
+
+			// Retransmission, We always define the RTX payload as payload + 1
+			payload = peer_media_desc->GetPayload(_video_payload_type + 1);
+			if (payload != nullptr)
+			{
+				if (payload->GetCodec() == PayloadAttr::SupportCodec::RTX)
+				{
+					_rtx_enabled = true;
+				}
+			}
+
+			_video_transport_cc_enabled = media_transport_cc_enabled;
+		}
+
+		transport_cc_enabled = transport_cc_enabled || media_transport_cc_enabled;
+		remb_enabled		 = remb_enabled || media_remb_enabled;
+	}
+
+	if ((_video_payload_type == 0) && (_audio_payload_type == 0))
+	{
+		logte("The answer accepts no media");
+		return false;
+	}
+
+	return true;
+}
+
+bool RtcSession::ApplyNegotiation(bool &transport_cc_enabled, bool &remb_enabled)
+{
+	// The local SDP is this server's answer, in the player's payload types
+	for (const auto &media_desc : _offer_sdp->GetMediaList())
+	{
+		auto first_payload = media_desc->GetFirstPayload();
+		if ((media_desc->GetPort() == 0) || (first_payload == nullptr))
+		{
+			continue;
+		}
+
+		const auto ssrc	 = media_desc->GetSsrc().value_or(0);
+		const auto cname = media_desc->GetCname().value_or("");
+
+		if ((media_desc->GetMediaType() == MediaDescription::MediaType::Video) && (_negotiation->video_payload_type != 0))
+		{
+			_video_payload_type = _negotiation->video_payload_type;
+			_video_ssrc			= ssrc;
+			_rtp_rtcp->AddRtpSender(first_payload->GetId(), _video_ssrc, first_payload->GetCodecRate(), cname);
+		}
+		else if ((media_desc->GetMediaType() == MediaDescription::MediaType::Audio) && (_negotiation->audio_payload_type != 0))
+		{
+			_audio_payload_type = _negotiation->audio_payload_type;
+			_audio_ssrc			= ssrc;
+			_rtp_rtcp->AddRtpSender(first_payload->GetId(), _audio_ssrc, first_payload->GetCodecRate(), cname);
+		}
+	}
+
+	if ((_video_payload_type == 0) && (_audio_payload_type == 0))
+	{
+		logte("The negotiated answer has no media to send");
+		return false;
+	}
+
+	// RED/ULPFEC is not answered over WHEP: its FEC header recovers the stream's payload type, not the player's
+	_red_enabled				= false;
+	_rtx_enabled				= _negotiation->rtx_enabled;
+	_video_transport_cc_enabled = _negotiation->video_transport_cc_enabled;
+	_audio_transport_cc_enabled = _negotiation->audio_transport_cc_enabled;
+
+	transport_cc_enabled		= _video_transport_cc_enabled || _audio_transport_cc_enabled;
+	remb_enabled				= _negotiation->remb_enabled;
+
+	return true;
+}
+
+void RtcSession::RemapForPeer(const std::shared_ptr<RtpPacket> &packet) const
+{
+	if (_negotiation == nullptr)
+	{
+		return;
+	}
+
+	auto payload_type = _negotiation->payload_type_map.find(packet->PayloadType());
+	if (payload_type != _negotiation->payload_type_map.end())
+	{
+		packet->SetPayloadType(payload_type->second);
+	}
+
+	if (packet->HasExtension())
+	{
+		packet->RemapExtensionIds(packet->IsVideoPacket() ? _negotiation->video_extension_id_map : _negotiation->audio_extension_id_map);
+	}
+}
+
 void RtcSession::SendOutgoingData(const std::any &packet)
 {
 	//It must not be called during start and stop.
@@ -639,6 +743,8 @@ void RtcSession::SendOutgoingData(const std::any &packet)
 
 	SetAbsSendTime(copy_packet, ov::Clock::NowMSec());
 
+	RemapForPeer(copy_packet);
+
 	// rtp_rtcp -> srtp -> dtls -> Edge Node(RtcSession)
 	// Packet loss simulation codes
 	// if (ov::Random::GenerateUInt32(1, 33) != 10)
@@ -646,7 +752,7 @@ void RtcSession::SendOutgoingData(const std::any &packet)
 		_rtp_rtcp->SendRtpPacket(copy_packet);
 	}
 
-	RecordRtpSent(copy_packet, session_packet->SequenceNumber(), media_transport_cc_enabled ? _wide_sequence_number : 0);
+	RecordRtpSent(copy_packet, session_packet->SequenceNumber(), session_packet->PayloadType(), media_transport_cc_enabled ? _wide_sequence_number : 0);
 
 	if (media_transport_cc_enabled)
 	{
@@ -692,7 +798,7 @@ bool RtcSession::SetAbsSendTime(const std::shared_ptr<RtpPacket> &rtp_packet, ui
 	return true;
 }
 
-bool RtcSession::RecordRtpSent(const std::shared_ptr<const RtpPacket> &rtp_packet, uint16_t origin_sequence_number, uint16_t wide_sequence_number)
+bool RtcSession::RecordRtpSent(const std::shared_ptr<const RtpPacket> &rtp_packet, uint16_t origin_sequence_number, uint8_t origin_payload_type, uint16_t wide_sequence_number)
 {
 	if (rtp_packet == nullptr)
 	{
@@ -703,7 +809,7 @@ bool RtcSession::RecordRtpSent(const std::shared_ptr<const RtpPacket> &rtp_packe
 	sent_log->_sequence_number = rtp_packet->SequenceNumber();
 	sent_log->_wide_sequence_number = wide_sequence_number;
 	sent_log->_track_id = rtp_packet->GetTrackId();
-	sent_log->_payload_type = rtp_packet->PayloadType();
+	sent_log->_payload_type			  = origin_payload_type;
 	sent_log->_origin_sequence_number = origin_sequence_number;
 	sent_log->_timestamp = rtp_packet->Timestamp();
 	sent_log->_marker = rtp_packet->Marker();
@@ -837,6 +943,8 @@ bool RtcSession::ProcessNACK(const std::shared_ptr<RtcpInfo> &rtcp_info)
 				// The retransmitted payload is the stream's FEC packet, which names its packets in the stream's numbering
 				UlpfecGenerator::ShiftSequenceNumberBase(copy_rtx_packet.get(), static_cast<uint16_t>(sent_log->_sequence_number - sent_log->_origin_sequence_number));
 			}
+
+			RemapForPeer(copy_rtx_packet);
 
 			_rtp_rtcp->SendRtpPacket(copy_rtx_packet);
 		}

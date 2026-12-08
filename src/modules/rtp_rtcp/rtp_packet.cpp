@@ -426,6 +426,49 @@ void RtpPacket::SetExtensions(const RtpHeaderExtensions& extensions)
 	offset += pad_length;
 }
 
+void RtpPacket::RemapExtensionIds(const std::map<uint8_t, uint8_t> &id_map)
+{
+	std::map<uint8_t, off_t> remapped_offsets;
+
+	for (const auto &[id, offset] : _extension_buffer_offset)
+	{
+		auto it		= id_map.find(id);
+		auto new_id = (it != id_map.end()) ? it->second : 0;
+
+		if (_extension_type == RtpHeaderExtension::HeaderType::ONE_BYTE_HEADER)
+		{
+			if (new_id > 14)
+			{
+				new_id = 0;
+			}
+
+			if (new_id == 0)
+			{
+				size_t element_length = 1 + (_buffer[offset] & 0x0F) + 1;
+				memset(&_buffer[offset], 0, element_length);
+				continue;
+			}
+
+			_buffer[offset] = static_cast<uint8_t>((new_id << 4) | (_buffer[offset] & 0x0F));
+		}
+		else
+		{
+			if (new_id == 0)
+			{
+				size_t element_length = 2 + _buffer[offset + 1];
+				memset(&_buffer[offset], 0, element_length);
+				continue;
+			}
+
+			_buffer[offset] = new_id;
+		}
+
+		remapped_offsets[new_id] = offset;
+	}
+
+	_extension_buffer_offset = std::move(remapped_offsets);
+}
+
 size_t RtpPacket::HeadersSize() const
 {
 	return _payload_offset;

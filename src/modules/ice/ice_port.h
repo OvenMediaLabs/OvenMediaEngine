@@ -73,9 +73,10 @@ public:
 
 	// Issue unique session id
 	session_id_t IssueUniqueSessionId();
-	void AddSession(const std::shared_ptr<IcePortObserver> &observer, session_id_t session_id, IceSession::Role role,
-					const std::shared_ptr<const SessionDescription> &offer_sdp, const std::shared_ptr<const SessionDescription> &peer_sdp, 
-					int stun_timeout_ms,  uint64_t life_time_epoch_ms, std::any user_data);
+	// False when the session id or the local ufrag is already in use
+	bool AddSession(const std::shared_ptr<IcePortObserver> &observer, session_id_t session_id, IceSession::Role role,
+					const std::shared_ptr<const SessionDescription> &offer_sdp, const std::shared_ptr<const SessionDescription> &peer_sdp,
+					int stun_timeout_ms, uint64_t life_time_epoch_ms, std::any user_data);
 	bool RemoveSession(session_id_t session_id);
 	bool DisconnectSession(session_id_t session_id);
 
