@@ -51,10 +51,24 @@ namespace pub
 	{
 		std::lock_guard<std::mutex> lock(_record_control_mutex);
 
+		// Stop() is final and may have been called before this lock was taken.
+		// A stopped session stays started until its queue is written.
+		if (_sender_stop_flag.load())
+		{
+			return false;
+		}
+
 		// If the session is already started, return true to avoid restarting it.
 		if (GetState() == SessionState::Started)
 		{
 			return true;
+		}
+
+		// A session that has failed is started again, but not before its next attempt is due.
+		auto now = std::chrono::steady_clock::now();
+		if (_retry.IsDue(now) == false)
+		{
+			return false;
 		}
 
 		_is_splitting.store(false);
@@ -68,10 +82,37 @@ namespace pub
 			record->SetNextScheduleTime({});
 		}
 
-		if (StartRecord() == false)
+		// A file that was complete but could not be moved when the recording failed is finished first.
+		// It is the last file if the record has been stopped by now.
+		bool started = StopRecord(true);
+		if (started == true)
+		{
+			// No file is opened after Stop() or for a record that has been stopped meanwhile.
+			if (_sender_stop_flag.load() || (record != nullptr && record->GetEnable() == false))
+			{
+				return false;
+			}
+
+			if (record != nullptr)
+			{
+				// IncreaseSequence() resets these only after a file that did not fail.
+				record->SetRecordBytes(0);
+				record->SetRecordTime(0);
+			}
+
+			started = StartRecord() && StartSenderThread();
+			if (started == false)
+			{
+				// Closes the file that was opened if the sender thread could not be created.
+				DestroyWriter();
+			}
+		}
+
+		if (started == false)
 		{
 			logae("Failed to start recording. id(%d)", GetId());
 			SetState(SessionState::Error);
+			_retry.OnFailure(std::chrono::steady_clock::now());
 
 			if(record != nullptr)
 			{
@@ -80,6 +121,8 @@ namespace pub
 			return false;
 		}
 
+		_is_recovering = true;
+
 		logat("FileSession(%d) has started.", GetId());
 
 		return Session::Start();
@@ -87,9 +130,18 @@ namespace pub
 
 	bool FileSession::Stop()
 	{
+		// The sender thread writes the queued packets, then stops the record.
+		_sender_stop_flag = true;
+		_sender_packet_queue.InjectWakeup();
+
+		return true;
+	}
+
+	bool FileSession::StopInternal()
+	{
 		std::lock_guard<std::mutex> lock(_record_control_mutex);
 
-		if (StopRecord() == false)
+		if (StopRecord(true) == false)
 		{
 			logae("Failed to stop recording. id(%d)", GetId());
 			SetState(SessionState::Error);
@@ -110,10 +162,11 @@ namespace pub
 	{
 		std::lock_guard<std::mutex> lock(_record_control_mutex);
 
-		if (StopRecord() == false)
+		if (StopRecord(false) == false)
 		{
 			logae("Failed to stop recording. id(%d)", GetId());
 			SetState(SessionState::Error);
+			_retry.OnFailure(std::chrono::steady_clock::now());
 			auto record = GetRecord();
 			if(record != nullptr)
 			{
@@ -126,6 +179,7 @@ namespace pub
 		{
 			logae("Failed to start recording. id(%d)", GetId());
 			SetState(SessionState::Error);
+			_retry.OnFailure(std::chrono::steady_clock::now());
 			auto record = GetRecord();
 			if(record != nullptr)
 			{
@@ -304,7 +358,7 @@ namespace pub
 		}
 	}
 
-	bool FileSession::StopRecord()
+	bool FileSession::StopRecord(bool last)
 	{
 		auto writer = GetWriter();
 		if (writer != nullptr)
@@ -312,7 +366,7 @@ namespace pub
 			writer->Stop();
 
 			// If current state is in the middle of a split recording, do not change the session state.
-			if(_is_splitting.load() == false)
+			if(last == true)
 			{
 				SetState(SessionState::Stopping);
 			}
@@ -321,9 +375,14 @@ namespace pub
 			if (record)
 			{
 				record->SetState(info::Record::RecordState::Stopping);
-				record->UpdateRecordStopTime();
-				record->SetOutputFilePath(GetOutputFilePath());
-				record->SetOutputInfoPath(GetOutputFileInfoPath());
+				// A file that could not be moved keeps the stop time and the paths of its first attempt
+				if (_is_file_closed == false)
+				{
+					record->UpdateRecordStopTime();
+					record->SetOutputFilePath(GetOutputFilePath());
+					record->SetOutputInfoPath(GetOutputFileInfoPath());
+					_is_file_closed = true;
+				}
 
 				// Create directory for recorded file
 				ov::String output_path = ov::PathManager::Combine(GetRootPath(), record->GetOutputFilePath());
@@ -369,7 +428,9 @@ namespace pub
 				logad("Replace the temporary file name with the target file name. from: %s, to: %s", tmp_output_path.CStr(), output_path.CStr());
 
 				// Append recorded information to the information file
-				if (FileExport::GetInstance()->ExportRecordToXml(info_path, record) == false)
+				// A file closed by a split is not the last one, even if the record was disabled meanwhile.
+				bool last_sequence = last && (record->GetEnable() == false);
+				if (FileExport::GetInstance()->ExportRecordToXml(info_path, record, last_sequence) == false)
 				{
 					logae("Failed to export xml file. path: %s", info_path.CStr());
 				}
@@ -396,6 +457,11 @@ namespace pub
 			return;
 		}
 
+		if (_sender_stop_flag.load())
+		{
+			return;
+		}
+
 		std::shared_ptr<MediaPacket> session_packet;
 
 		try
@@ -410,6 +476,104 @@ namespace pub
 		{
 			logaw("An incorrect type of packet was input from the stream. (%s)", e.what());
 
+			return;
+		}
+
+		_sender_packet_queue.Enqueue(std::move(session_packet));
+	}
+
+	bool FileSession::StartSenderThread()
+	{
+		if (_sender_thread_started)
+		{
+			return true;
+		}
+
+		auto stream = GetStream();
+		if (stream != nullptr)
+		{
+			auto urn = std::make_shared<info::ManagedQueue::URN>(
+				stream->GetApplicationInfo().GetVHostAppName(),
+				stream->GetName(),
+				"pub",
+				ov::String::FormatString("file_session_%u", GetId()).LowerCaseString());
+			_sender_packet_queue.SetUrn(urn);
+		}
+
+		// The thread keeps the session, which outlives its stream until the queued packets are written.
+		_sender_thread_count++;
+
+		try
+		{
+			std::thread sender_thread([session = GetSharedPtrAs<FileSession>()]() mutable {
+				session->SenderThread();
+				// The session is destroyed before WaitForSenderThreads() can return.
+				session.reset();
+				_sender_thread_count--;
+			});
+			pthread_setname_np(sender_thread.native_handle(), ov::String::FormatString("FileSess-%u", GetId()).CStr());
+			sender_thread.detach();
+			_sender_thread_started = true;
+		}
+		catch (const std::system_error &e)
+		{
+			_sender_thread_count--;
+
+			logae("Cannot create the sender thread: %s", e.what());
+
+			return false;
+		}
+
+		return true;
+	}
+
+	void FileSession::SenderThread()
+	{
+		ov::logger::ThreadHelper thread_helper;
+
+		while (_sender_stop_flag.load() == false || _sender_packet_queue.IsEmpty() == false)
+		{
+			auto item = _sender_packet_queue.Dequeue(100);
+			if (item.has_value() == false)
+			{
+				// Timeout or Stop is called.
+				continue;
+			}
+
+			auto session_packet = item.value();
+			if (session_packet == nullptr)
+			{
+				continue;
+			}
+
+			WritePacket(session_packet);
+		}
+
+		StopInternal();
+
+		// The stream is gone. A record that is still enabled waits for its next stream.
+		auto record = GetRecord();
+		if (record != nullptr && record->GetEnable() == true)
+		{
+			record->SetState(info::Record::RecordState::Ready);
+		}
+	}
+
+	std::atomic<uint32_t> FileSession::_sender_thread_count{0};
+
+	void FileSession::WaitForSenderThreads()
+	{
+		while (_sender_thread_count.load() > 0)
+		{
+			usleep(100 * 1000);	 // 100ms
+		}
+	}
+
+	void FileSession::WritePacket(const std::shared_ptr<MediaPacket> &session_packet)
+	{
+		// Without this check, a split would start a new file after a write error.
+		if (GetState() != SessionState::Started)
+		{
 			return;
 		}
 
@@ -473,7 +637,14 @@ namespace pub
 
 		if (_is_splitting.load())
 		{
-			Split();
+			bool split = Split();
+			_is_splitting.store(false);
+
+			// The recording has failed. The packet is not written to a file that is closed.
+			if (split == false)
+			{
+				return;
+			}
 		}
 
 		auto writer = GetWriter();
@@ -484,16 +655,28 @@ namespace pub
 			bool ret = writer->SendPacket(session_packet, &sent_bytes);
 			if (ret == false)
 			{
-				SetState(SessionState::Error);
-				record->SetState(info::Record::RecordState::Error);
+				// Start() tries again once it sees the state, so the broken file is closed before the state is set.
+				std::lock_guard<std::mutex> lock(_record_control_mutex);
+
 				logae("Failed to write packet. Reason(%s), %s", writer->GetErrorMessage().CStr(), record->GetInfoString().CStr());
 				DestroyWriter();
+				_retry.OnFailure(std::chrono::steady_clock::now());
+				record->SetState(info::Record::RecordState::Error);
+				SetState(SessionState::Error);
 
 				return;
 			}
 
 			record->UpdateRecordTime();
 			record->IncreaseRecordBytes(sent_bytes);
+
+			// The first packet written after a failure ends the back-off.
+			if (sent_bytes > 0 && _is_recovering.load())
+			{
+				std::lock_guard<std::mutex> lock(_record_control_mutex);
+				_retry.Reset();
+				_is_recovering = false;
+			}
 			
 			MonitorInstance->IncreaseBytesOut(*GetStream(), PublisherType::File, sent_bytes);
 		}
@@ -626,7 +809,10 @@ namespace pub
 		if (_writer != nullptr)
 		{
 			_writer->Stop();
+			// The temporary file is still there only if the recording has failed, and it is not complete then.
+			::unlink(_writer->GetUrl().CStr());
 			_writer = nullptr;
+			_is_file_closed = false;
 		}
 	}
 
