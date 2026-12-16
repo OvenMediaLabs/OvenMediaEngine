@@ -136,8 +136,7 @@ namespace ov
 			}
 			else
 			{
-				// Disable TLS1.3 because it is not yet supported properly by the HTTP server implementation (HTTP2 support, Session tickets, ...)
-				// This also allows for using less secure cipher suites for lower CPU requirements when using HLS/DASH/LL-DASH streaming
+				// TLS 1.3 is enabled only together with HTTP/2, so everything else stays on TLS 1.2
 				::SSL_CTX_set_max_proto_version(ssl_ctx, TLS1_2_VERSION);
 			}
 			// Disable old TLS versions which are neither secure nor needed any more
