@@ -127,7 +127,14 @@ namespace ov
 
 			// https://curl.haxx.se/docs/ssl-ciphers.html
 			// https://wiki.mozilla.org/Security/Server_Side_TLS
-			::SSL_CTX_set_cipher_list(ssl_ctx, cipher_list.CStr());
+			// Fails only when no suite in the list is usable with the linked OpenSSL.
+			// The built-in lists always match, so this is kept for lists that may not.
+			if (::SSL_CTX_set_cipher_list(ssl_ctx, cipher_list.CStr()) != 1)
+			{
+				_callback = {};
+				::SSL_CTX_free(ssl_ctx);
+				throw OpensslError("Cannot set the cipher list: %s", OpensslError().What());
+			}
 
 			if (enable_h2_alpn == true)
 			{
@@ -136,8 +143,7 @@ namespace ov
 			}
 			else
 			{
-				// Disable TLS1.3 because it is not yet supported properly by the HTTP server implementation (HTTP2 support, Session tickets, ...)
-				// This also allows for using less secure cipher suites for lower CPU requirements when using HLS/DASH/LL-DASH streaming
+				// TLS 1.3 is enabled only together with HTTP/2, so everything else stays on TLS 1.2
 				::SSL_CTX_set_max_proto_version(ssl_ctx, TLS1_2_VERSION);
 			}
 			// Disable old TLS versions which are neither secure nor needed any more
