@@ -12,7 +12,9 @@
 #include <config/config_manager.h>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
+#include <openssl/ec.h>
 #include <openssl/evp.h>
+#include <openssl/obj_mac.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -126,14 +128,17 @@ namespace
 		}
 	}
 
-	// Writes a self-signed certificate for `localhost` and its private key as `cert.pem` and `key.pem` in `directory`
-	bool CreateSelfSignedCertificate(const std::string &directory)
+	// Writes a self-signed certificate for `localhost` and its private key
+	// as `<file_prefix>cert.pem` and `<file_prefix>key.pem` in `directory`.
+	// `key_type` is `EVP_PKEY_RSA` (2048 bits) or `EVP_PKEY_EC` (P-256).
+	bool CreateSelfSignedCertificate(const std::string &directory, int key_type = EVP_PKEY_RSA, const std::string &file_prefix = "")
 	{
-		std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> key_context(EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr), EVP_PKEY_CTX_free);
+		std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> key_context(EVP_PKEY_CTX_new_id(key_type, nullptr), EVP_PKEY_CTX_free);
 		EVP_PKEY *generated_key = nullptr;
 		if ((key_context == nullptr) ||
 			(EVP_PKEY_keygen_init(key_context.get()) <= 0) ||
-			(EVP_PKEY_CTX_set_rsa_keygen_bits(key_context.get(), 2048) <= 0) ||
+			((key_type == EVP_PKEY_RSA) && (EVP_PKEY_CTX_set_rsa_keygen_bits(key_context.get(), 2048) <= 0)) ||
+			((key_type == EVP_PKEY_EC) && (EVP_PKEY_CTX_set_ec_paramgen_curve_nid(key_context.get(), NID_X9_62_prime256v1) <= 0)) ||
 			(EVP_PKEY_keygen(key_context.get(), &generated_key) <= 0))
 		{
 			return false;
@@ -159,8 +164,8 @@ namespace
 			return false;
 		}
 
-		std::unique_ptr<FILE, decltype(&fclose)> key_file(fopen((directory + "/key.pem").c_str(), "w"), fclose);
-		std::unique_ptr<FILE, decltype(&fclose)> certificate_file(fopen((directory + "/cert.pem").c_str(), "w"), fclose);
+		std::unique_ptr<FILE, decltype(&fclose)> key_file(fopen((directory + "/" + file_prefix + "key.pem").c_str(), "w"), fclose);
+		std::unique_ptr<FILE, decltype(&fclose)> certificate_file(fopen((directory + "/" + file_prefix + "cert.pem").c_str(), "w"), fclose);
 
 		return (key_file != nullptr) && (certificate_file != nullptr) &&
 			   (PEM_write_PrivateKey(key_file.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr) == 1) &&
@@ -539,11 +544,60 @@ namespace
 		return server->GetReleasedCount() == count;
 	}
 
+	// Result of a TLS handshake: `cipher` is empty when the handshake failed
+	struct HandshakeResult
+	{
+		std::string cipher;
+		std::string version;
+	};
+
+	// Performs a TLS 1.2 handshake with `port` while offering only `cipher_list`, and closes the connection
+	HandshakeResult TlsHandshake(uint16_t port, const char *cipher_list)
+	{
+		HandshakeResult result;
+
+		const auto fd = ConnectLoopback(port);
+		if (fd < 0)
+		{
+			return result;
+		}
+
+		std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
+		if (context == nullptr)
+		{
+			::close(fd);
+			return result;
+		}
+
+		SSL_CTX_set_min_proto_version(context.get(), TLS1_2_VERSION);
+		SSL_CTX_set_max_proto_version(context.get(), TLS1_2_VERSION);
+		if (SSL_CTX_set_cipher_list(context.get(), cipher_list) == 1)
+		{
+			std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(context.get()), SSL_free);
+			if (ssl != nullptr)
+			{
+				SSL_set_tlsext_host_name(ssl.get(), "localhost");
+				SSL_set_fd(ssl.get(), fd);
+				if (SSL_connect(ssl.get()) == 1)
+				{
+					result.cipher  = SSL_get_cipher_name(ssl.get());
+					result.version = SSL_get_version(ssl.get());
+				}
+			}
+		}
+
+		::close(fd);
+		return result;
+	}
+
 	// Provides the self-signed certificate and the loaded server config that an `HttpsServer` test needs
 	class HttpsTestBase : public ::testing::Test
 	{
 	protected:
-		// Generating an RSA key takes a while, so the certificate is created once for each suite
+		// File name prefix of the ECDSA certificate, which `CreateTestCertificate()` loads
+		static constexpr const char *EC_FILE_PREFIX = "ec_";
+
+		// Generating an RSA key takes a while, so the certificates are created once for each suite
 		static void SetUpTestSuite()
 		{
 			char directory[] = "/tmp/ome_https_test_cert_XXXXXX";
@@ -551,6 +605,7 @@ namespace
 			_certificate_directory = directory;
 
 			ASSERT_TRUE(CreateSelfSignedCertificate(_certificate_directory));
+			ASSERT_TRUE(CreateSelfSignedCertificate(_certificate_directory, EVP_PKEY_EC, EC_FILE_PREFIX));
 		}
 
 		static void TearDownTestSuite()
@@ -559,11 +614,11 @@ namespace
 			_certificate_directory.clear();
 		}
 
-		static std::shared_ptr<const info::Certificate> CreateTestCertificate()
+		static std::shared_ptr<const info::Certificate> CreateTestCertificate(const std::string &file_prefix = "")
 		{
 			Json::Value tls_json;
-			tls_json["certPath"] = _certificate_directory + "/cert.pem";
-			tls_json["keyPath"]	 = _certificate_directory + "/key.pem";
+			tls_json["certPath"] = _certificate_directory + "/" + file_prefix + "cert.pem";
+			tls_json["keyPath"]	 = _certificate_directory + "/" + file_prefix + "key.pem";
 			cfg::cmn::Tls tls;
 			tls.SetItemName(cfg::ItemName("TLS"));
 			tls.FromJson(tls_json);
@@ -709,6 +764,36 @@ namespace
 
 	protected:
 		std::shared_ptr<ReleaseCountingHttpsServer> _server;
+	};
+
+	// Serves HTTPS with HTTP/2 disabled, so the TLS version is capped at 1.2
+	class TlsCipherTest : public HttpsTestBase
+	{
+	protected:
+		// `InsertCertificate()` reads the HTTP/2 setting that `Start()` applies, so the server starts first
+		void StartHttp1Server(const std::string &certificate_file_prefix = "")
+		{
+			auto certificate = CreateTestCertificate(certificate_file_prefix);
+			ASSERT_NE(certificate, nullptr);
+
+			_server = std::make_shared<http::svr::HttpsServer>("TlsCipherTest", "TlsCipherTest");
+			_port	= FindFreePort();
+			ASSERT_TRUE(_server->Start(ov::SocketAddress::CreateAndGetFirst("127.0.0.1", _port), 1, false));
+			ASSERT_FALSE(_server->IsHttp2Enabled());
+			ASSERT_EQ(_server->InsertCertificate(certificate), nullptr);
+		}
+
+		void TearDown() override
+		{
+			if (_server != nullptr)
+			{
+				_server->Stop();
+			}
+			HttpsTestBase::TearDown();
+		}
+
+	protected:
+		std::shared_ptr<http::svr::HttpsServer> _server;
 	};
 }  // namespace
 
@@ -1441,4 +1526,48 @@ TEST_F(HttpsAcceptTest, ClosesConnectionWhileAcceptIsDisabled)
 
 	Http2Client client;
 	EXPECT_TRUE(client.Connect(_port));
+}
+
+// A client that offers only ECDHE suites connects to an RSA certificate and gets forward secrecy.
+TEST_F(TlsCipherTest, RsaCertificateAcceptsEcdheOnlyClient)
+{
+	ASSERT_NO_FATAL_FAILURE(StartHttp1Server());
+
+	const auto result = TlsHandshake(_port, "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384");
+	EXPECT_EQ(result.version, "TLSv1.2");
+	EXPECT_EQ(result.cipher.rfind("ECDHE-RSA-", 0), 0u) << result.cipher;
+}
+
+// An ECDSA certificate can only be used with ECDSA suites, which the server has to offer.
+TEST_F(TlsCipherTest, EcdsaCertificateAcceptsTls12Client)
+{
+	ASSERT_NO_FATAL_FAILURE(StartHttp1Server(EC_FILE_PREFIX));
+
+	const auto result = TlsHandshake(_port, "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384");
+	EXPECT_EQ(result.version, "TLSv1.2");
+	EXPECT_EQ(result.cipher.rfind("ECDHE-ECDSA-", 0), 0u) << result.cipher;
+}
+
+// A legacy client that offers only the RSA key exchange suite still connects.
+TEST_F(TlsCipherTest, RsaCertificateAcceptsLegacyRsaKeyExchangeClient)
+{
+	ASSERT_NO_FATAL_FAILURE(StartHttp1Server());
+
+	const auto result = TlsHandshake(_port, "AES128-SHA");
+	EXPECT_EQ(result.version, "TLSv1.2");
+	EXPECT_EQ(result.cipher, "AES128-SHA");
+}
+
+// A cipher list that matches no suite makes the context creation fail with an error.
+TEST_F(HttpsTestBase, ServerContextFailsWhenCipherListMatchesNoSuite)
+{
+	auto certificate = CreateTestCertificate();
+	ASSERT_NE(certificate, nullptr);
+
+	std::shared_ptr<const ov::Error> error;
+	auto tls_context = ov::TlsContext::CreateServerContext(
+		ov::TlsMethod::Tls, certificate->GetCertificate(), "NO-SUCH-CIPHER", false, false, nullptr, &error);
+
+	EXPECT_EQ(tls_context, nullptr);
+	EXPECT_NE(error, nullptr);
 }
