@@ -127,7 +127,14 @@ namespace ov
 
 			// https://curl.haxx.se/docs/ssl-ciphers.html
 			// https://wiki.mozilla.org/Security/Server_Side_TLS
-			::SSL_CTX_set_cipher_list(ssl_ctx, cipher_list.CStr());
+			// Fails only when no suite in the list is usable with the linked OpenSSL.
+			// The built-in lists always match, so this is kept for lists that may not.
+			if (::SSL_CTX_set_cipher_list(ssl_ctx, cipher_list.CStr()) != 1)
+			{
+				_callback = {};
+				::SSL_CTX_free(ssl_ctx);
+				throw OpensslError("Cannot set the cipher list: %s", OpensslError().What());
+			}
 
 			if (enable_h2_alpn == true)
 			{
