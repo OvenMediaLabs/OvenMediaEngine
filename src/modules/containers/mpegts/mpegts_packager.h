@@ -455,6 +455,8 @@ namespace mpegts
 
 			uint32_t segment_retention_count = 2; // This number of segments are retained event after the SegmentRemoved event occurs
 
+			int64_t initial_segment_number = 0;
+
 			ov::String stream_id_meta;
         };
 

@@ -21,6 +21,7 @@ namespace mpegts
     {
         _packager_id = packager_id;
         _config = config;
+		_last_segment_id = config.initial_segment_number;
 		_next_target_duration_ms = config.target_duration_ms;
 
 		// Until the main track is known, the cadence is the configured duration
@@ -219,7 +220,7 @@ namespace mpegts
 			// A change before any content is produced only establishes the initial
 			// configuration, so it is not a discontinuity. Otherwise start a new
 			// generation; an own cut supersedes a pending propagated one.
-			if (has_buffered_content == true || _last_segment_id > 0)
+			if (has_buffered_content == true || _last_segment_id > _config.initial_segment_number)
 			{
 				_track_config_generation++;
 				_pending_cut_timestamp_ms = -1.0;
@@ -247,7 +248,7 @@ namespace mpegts
 			// covers a change during the first segment's buffering window, which would
 			// otherwise land inside that segment without a discontinuity boundary.
 			auto main_sample_buffer = GetSampleBuffer(_main_track_id);
-			bool has_content = (_last_segment_id > 0) ||
+			bool has_content = (_last_segment_id > _config.initial_segment_number) ||
 							   (main_sample_buffer != nullptr && main_sample_buffer->GetCurrentDurationMs() > 0.0);
 			if (has_content == true)
 			{
@@ -388,7 +389,7 @@ namespace mpegts
 					// Close the old domain only if it has samples; otherwise the cut
 					// merely starts the new generation with the upcoming sample, so no
 					// empty 0-duration segment is produced.
-					bool has_prior_domain = (_last_segment_id > 0);
+					bool has_prior_domain = (_last_segment_id > _config.initial_segment_number);
 					if (sample_buffer->GetCurrentDurationMs() > 0.0)
 					{
 						sample_buffer->MarkSegmentBoundary();
