@@ -43,7 +43,7 @@ namespace pvd
 
 	bool Application::Start()
 	{
-		logti("%s has created [%s] application", _provider->GetProviderName(), GetVHostAppName().CStr());
+		logti("%s has created [%s] application", (_provider != nullptr) ? _provider->GetProviderName() : "Unknown", GetVHostAppName().CStr());
 
 		_state = ApplicationState::Started;
 
@@ -58,7 +58,7 @@ namespace pvd
 		}
 
 		DeleteAllStreams();
-		logti("%s has deleted [%s] application", _provider->GetProviderName(), GetVHostAppName().CStr());
+		logti("%s has deleted [%s] application", (_provider != nullptr) ? _provider->GetProviderName() : "Unknown", GetVHostAppName().CStr());
 		_state = ApplicationState::Stopped;
 		return true;
 	}

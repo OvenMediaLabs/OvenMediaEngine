@@ -533,71 +533,125 @@ namespace pvd
 		_rtp_lip_sync_clock.UpdateSenderReportTime(track_id, msw, lsw, timestamp);
 	}
 
-	bool Stream::AdjustRtpTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp, int64_t &adjusted_timestamp)
+	bool Stream::DecideRtpTimestampMethodIfReady(bool start_wait_timer)
 	{
-		// Make decision timestamp calculation method	
-		if (_rtp_timestamp_method == RtpTimestampCalculationMethod::UNDER_DECISION)
-		{
-			if (GetDirectionType() == DirectionType::PULL)
-			{
-				// If this stream is type of PullStream, check the property of IgnoreRtcpSRTimestamp.
-				auto stream = std::static_pointer_cast<pvd::PullStream>(GetSharedPtr());
-				if(stream != nullptr)
-				{
-					auto props = stream->GetProperties();
-					if(props != nullptr)
-					{
-						if(props->IsRtcpSRTimestampIgnored())
-						{
-							_rtp_timestamp_method = RtpTimestampCalculationMethod::SINGLE_DELTA;
-						}
-					}
-				}
-			}
+		ov::ScopedLock lock(_source_stream_timestamp_mutex);
 
-			if (_rtp_timestamp_method == RtpTimestampCalculationMethod::UNDER_DECISION)
+		if (_rtp_timestamp_method != RtpTimestampCalculationMethod::UNDER_DECISION)
+		{
+			return true;
+		}
+
+		if (GetDirectionType() == DirectionType::PULL)
+		{
+			// If this stream is type of PullStream, check the property of IgnoreRtcpSRTimestamp.
+			auto stream = std::static_pointer_cast<pvd::PullStream>(GetSharedPtr());
+			if (stream != nullptr)
 			{
-				if ((GetMediaTrackCount(cmn::MediaType::Video) + GetMediaTrackCount(cmn::MediaType::Audio)) == 1)
+				auto props = stream->GetProperties();
+				if (props != nullptr && props->IsRtcpSRTimestampIgnored())
 				{
-					logti("Since this stream has a single track, it computes PTS alone without RTCP SR.");
 					_rtp_timestamp_method = RtpTimestampCalculationMethod::SINGLE_DELTA;
-				}
-				else if (_rtp_lip_sync_clock.IsEnabled() == true)
-				{
-					logti("Since this stream has received an RTCP SR, it counts the PTS with the SR.");
-					_rtp_timestamp_method = RtpTimestampCalculationMethod::WITH_RTCP_SR;
-				}
-				// If it exceeds 5 seconds, it is calculated independently without RTCP SR.
-				else if (_rtp_lip_sync_clock.IsEnabled() == false && _first_rtp_received_time.Elapsed() > 3000)
-				{
-					logtw("Since the RTCP SR was not received within 3 seconds, the PTS is calculated for each track without RTCP SR. (Lip-Sync may be out of sync)");
-					_rtp_timestamp_method = RtpTimestampCalculationMethod::SINGLE_DELTA;
-				}
-				else if (_rtp_lip_sync_clock.IsEnabled() == false && _first_rtp_received_time.Elapsed() <= 3000)
-				{
-					// Wait for RTCP SR for 3 seconds
-					if (_first_rtp_received_time.IsStart() == false)
-					{
-						logtw("Wait for RTCP SR for 3 seconds before starting the stream.");
-						_first_rtp_received_time.Start();
-					}
-					return false; 
+					return true;
 				}
 			}
 		}
 
-		if (_rtp_timestamp_method == RtpTimestampCalculationMethod::WITH_RTCP_SR)
+		if ((GetMediaTrackCount(cmn::MediaType::Video) + GetMediaTrackCount(cmn::MediaType::Audio)) == 1)
 		{
-			auto pts_base = _rtp_lip_sync_clock.CalcPTS(track_id, timestamp);
+			logti("Since this stream has a single track, it computes PTS alone without RTCP SR.");
+			_rtp_timestamp_method = RtpTimestampCalculationMethod::SINGLE_DELTA;
+			return true;
+		}
+
+		if (_rtp_lip_sync_clock.IsEnabled() == true)
+		{
+			logti("Since this stream has received an RTCP SR, it counts the PTS with the SR.");
+			_rtp_timestamp_method = RtpTimestampCalculationMethod::WITH_RTCP_SR;
+			return true;
+		}
+
+		if (_first_rtp_received_time.IsStart() && _first_rtp_received_time.Elapsed() > 3000)
+		{
+			logtw("Since the RTCP SR was not received within 3 seconds, the PTS is calculated for each track without RTCP SR. (Lip-Sync may be out of sync)");
+			_rtp_timestamp_method = RtpTimestampCalculationMethod::SINGLE_DELTA;
+			return true;
+		}
+
+		if (start_wait_timer && _first_rtp_received_time.IsStart() == false)
+		{
+			logtw("Wait for RTCP SR for 3 seconds before starting the stream.");
+			_first_rtp_received_time.Start();
+		}
+
+		return false;
+	}
+
+	std::optional<int64_t> Stream::PeekRtpTimestampUs(uint32_t track_id, uint32_t rtp_timestamp)
+	{
+		const auto track = GetTrack(track_id);
+		if (track == nullptr)
+		{
+			return std::nullopt;
+		}
+
+		auto pts_opt = _rtp_lip_sync_clock.PeekPTS(track_id, rtp_timestamp);
+		if (pts_opt.has_value() == false)
+		{
+			return std::nullopt;
+		}
+
+		constexpr int64_t AV_TIME_BASE = 1000000;
+		const auto &timebase = track->GetTimeBase();
+		const int64_t us_scale = AV_TIME_BASE * timebase.GetNum();
+		const int64_t track_scale = timebase.GetDen();
+		if (track_scale <= 0)
+		{
+			return std::nullopt;
+		}
+
+		return Rescale(static_cast<int64_t>(*pts_opt), us_scale, track_scale);
+	}
+
+	void Stream::SeedStartTimestampUsIfUnset(int64_t start_timestamp_us)
+	{
+		if (start_timestamp_us < 0)
+		{
+			return;
+		}
+
+		ov::ScopedLock lock(_source_stream_timestamp_mutex);
+		if (_start_timestamp_us == -1LL)
+		{
+			_start_timestamp_us = start_timestamp_us;
+		}
+	}
+
+	bool Stream::AdjustRtpTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp, int64_t &adjusted_timestamp)
+	{
+		if (DecideRtpTimestampMethodIfReady(/*start_wait_timer=*/true) == false)
+		{
+			return false;
+		}
+
+		RtpTimestampCalculationMethod method = RtpTimestampCalculationMethod::UNDER_DECISION;
+		{
+			ov::ScopedLock lock(_source_stream_timestamp_mutex);
+			method = _rtp_timestamp_method;
+		}
+
+		if (method == RtpTimestampCalculationMethod::WITH_RTCP_SR)
+		{
+			auto pts_base = _rtp_lip_sync_clock.CalcPTS(track_id, static_cast<uint32_t>(timestamp));
 			if (pts_base.has_value() == false)
 			{
 				return false;
 			}
 
-			int64_t pts = pts_base.value();
+			int64_t pts = static_cast<int64_t>(pts_base.value());
 			adjusted_timestamp = AdjustTimestampByBase(track_id, pts, pts, max_timestamp);
 		}
-		else if (_rtp_timestamp_method == RtpTimestampCalculationMethod::SINGLE_DELTA)
+		else if (method == RtpTimestampCalculationMethod::SINGLE_DELTA)
 		{
 			adjusted_timestamp = AdjustTimestampByDelta(track_id, timestamp, max_timestamp);
 		}
@@ -642,7 +696,8 @@ namespace pvd
 
 			// for debugging
 			logtt("[%s/%s(%d)] Get start timestamp of stream. track:%u, ts:%" PRId64 " (%" PRId64 "/%" PRId64 ") (%" PRId64 " us)",
-				  _application->GetVHostAppName().CStr(), GetName().CStr(), GetId(),
+				  (_application != nullptr) ? _application->GetVHostAppName().CStr() : "Unknown",
+				  GetName().CStr(), GetId(),
 				  track_id,
 				  dts, num_tb, den_tb,
 				  _start_timestamp_us);
@@ -669,9 +724,28 @@ namespace pvd
 		const int64_t base_ts_tb = Rescale(_base_timestamp_us, track_scale, us_scale);
 
 		// 3. Calculate PTS/DTS (base_timestamp + (pts - start_timestamp))
-
 		int64_t final_pts_tb	 = base_ts_tb + (pts - start_timestamp_tb);
 		int64_t final_dts_tb	 = base_ts_tb + (dts - start_timestamp_tb);
+
+		// If a second track's initial NTP-anchored packet precedes _start_timestamp_us
+		// in zero-based mode, re-anchor _start_timestamp_us earlier so no track emits
+		// negative PTS/DTS downstream while preserving cross-track sync.
+		if (_base_timestamp_us == 0 &&
+			_last_origin_ts_map[1].find(track_id) == _last_origin_ts_map[1].end() &&
+			(final_dts_tb < 0 || final_pts_tb < 0))
+		{
+			int64_t min_tb = std::min(pts, dts);
+			int64_t candidate_start_us = Rescale(min_tb, us_scale, track_scale);
+			if (candidate_start_us >= 0 &&
+				candidate_start_us < _start_timestamp_us &&
+				(_start_timestamp_us - candidate_start_us) <= (kClockReanchorThresholdMs * 1000))
+			{
+				_start_timestamp_us = candidate_start_us;
+				start_timestamp_tb = Rescale(_start_timestamp_us, track_scale, us_scale);
+				final_pts_tb = std::max<int64_t>(0, base_ts_tb + (pts - start_timestamp_tb));
+				final_dts_tb = std::max<int64_t>(0, base_ts_tb + (dts - start_timestamp_tb));
+			}
+		}
 
 		// 4. Check wrap around and adjust PTS/DTS
 

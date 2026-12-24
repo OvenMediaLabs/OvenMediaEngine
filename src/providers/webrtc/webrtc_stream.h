@@ -9,7 +9,11 @@
 
 #pragma once
 
+#include <atomic>
+#include <deque>
 #include <mutex>
+#include <optional>
+#include <set>
 
 #include <base/provider/push_provider/stream.h>
 
@@ -102,6 +106,16 @@ namespace pvd
 		std::shared_ptr<RtpDepacketizingManager> GetDepacketizer(uint32_t track_id);
 
 		void OnFrame(const std::shared_ptr<const MediaTrack> &track, const std::shared_ptr<MediaPacket> &media_packet);
+		void EmitDepacketizedFrame(const std::shared_ptr<const MediaTrack> &track,
+								   uint8_t payload_type,
+								   uint32_t rtp_timestamp,
+								   const std::shared_ptr<ov::Data> &bitstream,
+								   cmn::BitstreamFormat bitstream_format,
+								   cmn::PacketType packet_type,
+								   bool cts_enabled,
+								   std::optional<int32_t> cts,
+								   int64_t adjusted_timestamp);
+		void DrainPreSrFrames();
 		static bool IsKeyframe(cmn::MediaCodecId codec_id, const std::shared_ptr<const ov::Data> &data);
 
 		ov::StopWatch _fir_timer;
@@ -147,6 +161,27 @@ namespace pvd
 
 		// Guards _h26x_extradata_nalu and _sent_sequence_header
 		mutable std::mutex _sequence_header_lock;
+
+		// Bounded pre-SR startup queue when RtcpBasedTimestamp is enabled so the
+		// publisher's initial IDR keyframe and startup audio are not discarded
+		// while waiting for the first RTCP Sender Reports.
+		struct PendingPreSrFrame
+		{
+			uint32_t track_id = 0;
+			uint8_t payload_type = 0;
+			uint32_t rtp_timestamp = 0;
+			std::shared_ptr<ov::Data> bitstream;
+			cmn::BitstreamFormat bitstream_format = cmn::BitstreamFormat::Unknown;
+			cmn::PacketType packet_type = cmn::PacketType::Unknown;
+			bool cts_enabled = false;
+			std::optional<int32_t> cts;
+		};
+		static constexpr size_t kMaxPendingPreSrFrames = 256;
+		std::atomic<bool> _pre_sr_decided{false};
+		std::mutex _pre_sr_buffer_lock;
+		bool _pre_sr_flushing = false;
+		std::deque<PendingPreSrFrame> _pending_pre_sr_frames;
+		std::set<uint32_t> _pre_sr_overflow_video_tracks;
 
 		// RID to track ID mapping
 		// Key: "mid:rid" when the SDP a=mid identifier is available (disambiguates across m= sections with reused RIDs),
