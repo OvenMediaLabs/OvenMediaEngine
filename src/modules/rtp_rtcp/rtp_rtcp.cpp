@@ -1085,16 +1085,21 @@ bool RtpRtcp::OnRtpReceived(NodeType from_node, const std::shared_ptr<const ov::
 
 		jitter_buffer->InsertPacket(packet);
 
-		auto pop_packet = jitter_buffer->PopAvailablePacket();
-		if (pop_packet != nullptr)
+		while (_observer != nullptr)
 		{
+			auto pop_packet = jitter_buffer->PopAvailablePacket();
+			if (pop_packet == nullptr)
+			{
+				break;
+			}
+
 			std::vector<std::shared_ptr<RtpPacket>> rtp_packets;
 
 			PushPacketIfNeed(track_id, rtp_packets, pop_packet);
 
 			if (rtp_packets.empty())
 			{
-				return true;
+				continue;
 			}
 
 			_observer->OnRtpFrameReceived(rtp_packets);
