@@ -8,9 +8,11 @@
 #include <gtest/gtest.h>
 #include <thread>
 
+#include "base/info/media_track.h"
 #include "rtp_frame_jitter_buffer.h"
 #include "rtp_nack_generator.h"
 #include "rtp_packet.h"
+#include "rtp_rtcp.h"
 
 namespace
 {
@@ -529,4 +531,90 @@ TEST(RtpFrameJitterBuffer, DropsLatePacketForProcessedTimestamp)
 	// Late RTX-style packet for the same (already-processed) timestamp.
 	bool ok = buf.InsertPacket(MakeStampedPacket(100, true, true, kTimestamp));
 	EXPECT_FALSE(ok);
+}
+
+
+// When NACK/RTX is not configured (_hold_ms_provider unset), discarding
+// incomplete frames ahead of a completed frame must still notify the owner so
+// WebRTCStream can send a recovery PLI.
+TEST(RtpFrameJitterBuffer, LegacyNoNackDiscardNotifiesOwnerAndRtpRtcpObserver)
+{
+	RtpFrameJitterBuffer buf;
+	int discards = 0;
+	std::optional<bool> keyframe_arriving;
+	buf.SetOnFrameDiscarded([&](bool arriving) {
+		discards++;
+		keyframe_arriving = arriving;
+	});
+
+	buf.InsertPacket(MakeStampedPacket(100, true, false, kTimestamp));              // incomplete F1
+	buf.InsertPacket(MakeStampedPacket(102, true, true, kTimestamp + 3000));        // complete delta F2
+
+	EXPECT_TRUE(buf.HasAvailableFrame());
+	EXPECT_EQ(discards, 1);
+	ASSERT_TRUE(keyframe_arriving.has_value());
+	EXPECT_FALSE(*keyframe_arriving);
+
+	// End-to-end through RtpRtcp without EnableNack: OnRtpFrameDiscarded must fire.
+	class DiscardObserver : public RtpRtcpInterface
+	{
+	public:
+		void OnRtpFrameReceived(const std::vector<std::shared_ptr<RtpPacket>> &) override { frames++; }
+		void OnRtcpReceived(const std::shared_ptr<RtcpInfo> &) override {}
+		void OnRtpFrameDiscarded(uint32_t track_id, bool arriving) override
+		{
+			discard_calls++;
+			last_track_id = track_id;
+			last_keyframe_arriving = arriving;
+		}
+		int frames = 0;
+		int discard_calls = 0;
+		uint32_t last_track_id = 0;
+		bool last_keyframe_arriving = true;
+	};
+
+	auto observer = std::make_shared<DiscardObserver>();
+	auto rtp_rtcp = std::make_shared<RtpRtcp>(observer);
+
+	auto track = std::make_shared<MediaTrack>();
+	track->SetId(1);
+	track->SetMediaType(cmn::MediaType::Video);
+	track->SetCodecId(cmn::MediaCodecId::H264);
+	track->SetTimeBase(1, 90000);
+	track->SetOriginBitstream(cmn::BitstreamFormat::H264_RTP_RFC_6184);
+
+	RtpRtcp::RtpTrackIdentifier id(1);
+	id.ssrc = kSsrc;
+	ASSERT_TRUE(rtp_rtcp->AddRtpReceiver(track, id));
+	ASSERT_TRUE(rtp_rtcp->Start());
+
+	// F1: FU-A start without end (NAL type 28 FU-A, S=1, E=0, IDR slice type 5)
+	auto f1 = std::make_shared<RtpPacket>();
+	f1->SetPayloadType(96);
+	f1->SetSequenceNumber(200);
+	f1->SetTimestamp(kTimestamp);
+	f1->SetSsrc(kSsrc);
+	f1->SetMarker(false);
+	const uint8_t fua_start[] = {0x7C, 0x81, 0x11, 0x22};  // FU-A non-IDR start
+	f1->SetPayload(fua_start, sizeof(fua_start));
+	rtp_rtcp->OnDataReceivedFromNextNode(NodeType::Srtp, f1->GetData());
+	EXPECT_EQ(observer->discard_calls, 0);
+
+	// F2: complete single-NAL non-IDR P-frame
+	auto f2 = std::make_shared<RtpPacket>();
+	f2->SetPayloadType(96);
+	f2->SetSequenceNumber(202);
+	f2->SetTimestamp(kTimestamp + 3000);
+	f2->SetSsrc(kSsrc);
+	f2->SetMarker(true);
+	const uint8_t single_p[] = {0x41, 0x9A, 0x01, 0x02};
+	f2->SetPayload(single_p, sizeof(single_p));
+	rtp_rtcp->OnDataReceivedFromNextNode(NodeType::Srtp, f2->GetData());
+
+	EXPECT_EQ(observer->frames, 1);
+	EXPECT_EQ(observer->discard_calls, 1);
+	EXPECT_EQ(observer->last_track_id, 1u);
+	EXPECT_FALSE(observer->last_keyframe_arriving);
+
+	rtp_rtcp->Stop();
 }

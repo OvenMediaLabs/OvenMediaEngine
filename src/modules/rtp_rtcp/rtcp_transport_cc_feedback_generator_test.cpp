@@ -45,6 +45,22 @@ std::shared_ptr<RtpPacket> MakeTwccPacket(uint16_t tw_seq, uint16_t rtp_seq)
 
 	return std::make_shared<RtpPacket>(src->GetData());
 }
+
+bool ParseTwccPacket(const std::shared_ptr<RtcpPacket> &rtcp, TransportCc &out)
+{
+	auto data = rtcp->GetData();
+	if (data == nullptr)
+	{
+		return false;
+	}
+	size_t block_size = 0;
+	RtcpPacket wire;
+	if (wire.Parse(data->GetDataAs<uint8_t>(), data->GetLength(), block_size) == false)
+	{
+		return false;
+	}
+	return out.Parse(wire);
+}
 }  // namespace
 
 // Sanity: the helper produces a packet whose transport-wide seq round-trips.
@@ -124,4 +140,99 @@ TEST(RtcpTransportCcFeedbackGenerator, ConcurrentAddAndGenerate)
 	}
 
 	EXPECT_GT(generated.load(), 0);
+}
+
+// Out-of-order UDP packets within the active window must mark every received
+// sequence number as received with telescoping 250us deltas (including signed
+// negative deltas), and must not rewind the next feedback window's base seq.
+TEST(RtcpTransportCcFeedbackGenerator, OutOfOrderPacketsPreserveStatusDeltasAndNextWindowBase)
+{
+	RtcpTransportCcFeedbackGenerator gen(kExtId, kSenderSsrc);
+	const auto t0 = gen.GetCreatedTime();
+
+	// 100 arrives at 65.50ms (262 ticks; ref_time = 1 -> 256 ticks, first delta = +6)
+	// 102 arrives at 67.00ms (268 ticks)
+	// 101 arrives late at 68.25ms (273 ticks -> delta(100->101)=+11, delta(101->102)=-5)
+	ASSERT_TRUE(gen.AddReceivedRtpPacket(MakeTwccPacket(100, 1000), t0 + std::chrono::microseconds(65500)));
+	ASSERT_TRUE(gen.AddReceivedRtpPacket(MakeTwccPacket(102, 1002), t0 + std::chrono::microseconds(67000)));
+	ASSERT_TRUE(gen.AddReceivedRtpPacket(MakeTwccPacket(101, 1001), t0 + std::chrono::microseconds(68250)));
+
+	auto rtcp_1 = gen.GenerateTransportCcMessageIfElapsed(0);
+	ASSERT_NE(rtcp_1, nullptr);
+
+	TransportCc parsed_1;
+	ASSERT_TRUE(ParseTwccPacket(rtcp_1, parsed_1));
+
+	EXPECT_EQ(parsed_1.GetBaseSequenceNumber(), 100);
+	EXPECT_EQ(parsed_1.GetPacketStatusCount(), 3);
+	EXPECT_EQ(parsed_1.GetReferenceTime(), 1);
+
+	auto f0 = parsed_1.GetPacketFeedbackInfo(0);
+	auto f1 = parsed_1.GetPacketFeedbackInfo(1);
+	auto f2 = parsed_1.GetPacketFeedbackInfo(2);
+	ASSERT_NE(f0, nullptr);
+	ASSERT_NE(f1, nullptr);
+	ASSERT_NE(f2, nullptr);
+
+	EXPECT_EQ(f0->_wide_sequence_number, 100);
+	EXPECT_TRUE(f0->_received);
+	EXPECT_EQ(f0->_received_delta, 6);
+	EXPECT_EQ(f0->_arrival_time_ms, 65);
+
+	EXPECT_EQ(f1->_wide_sequence_number, 101);
+	EXPECT_TRUE(f1->_received);
+	EXPECT_EQ(f1->_received_delta, 11);
+	EXPECT_EQ(f1->_arrival_time_ms, 68);
+
+	EXPECT_EQ(f2->_wide_sequence_number, 102);
+	EXPECT_TRUE(f2->_received);
+	EXPECT_EQ(f2->_delta_size, 2);
+	EXPECT_EQ(f2->_received_delta, -5);
+	EXPECT_EQ(f2->_arrival_time_ms, 67);
+
+	// A late duplicate from the already-flushed window must not open a backward
+	// feedback message or rewind _highest_wide_sequence_number.
+	EXPECT_FALSE(gen.AddReceivedRtpPacket(MakeTwccPacket(101, 1001), t0 + std::chrono::microseconds(70000)));
+	EXPECT_EQ(gen.GenerateTransportCcMessageIfElapsed(0), nullptr);
+
+	// Next window starts cleanly at 103 (not 102) and supports cross-boundary
+	// reorder when 104 arrives before 103.
+	ASSERT_TRUE(gen.AddReceivedRtpPacket(MakeTwccPacket(104, 1004), t0 + std::chrono::microseconds(72000)));
+	ASSERT_TRUE(gen.AddReceivedRtpPacket(MakeTwccPacket(103, 1003), t0 + std::chrono::microseconds(73000)));
+
+	auto rtcp_2 = gen.GenerateTransportCcMessageIfElapsed(0);
+	ASSERT_NE(rtcp_2, nullptr);
+
+	TransportCc parsed_2;
+	ASSERT_TRUE(ParseTwccPacket(rtcp_2, parsed_2));
+
+	EXPECT_EQ(parsed_2.GetBaseSequenceNumber(), 103);
+	EXPECT_EQ(parsed_2.GetPacketStatusCount(), 2);
+	ASSERT_TRUE(parsed_2.GetPacketFeedbackInfo(0)->_received);
+	ASSERT_TRUE(parsed_2.GetPacketFeedbackInfo(1)->_received);
+	EXPECT_EQ(parsed_2.GetPacketFeedbackInfo(0)->_received_delta, 36);  // 73.0ms (292 ticks) - 64.0ms (256 ticks)
+	EXPECT_EQ(parsed_2.GetPacketFeedbackInfo(1)->_received_delta, -4);  // 72.0ms (288 ticks) - 73.0ms (292 ticks)
+}
+
+TEST(RtcpTransportCcFeedbackGenerator, HandlesOutOfOrderAcross16BitSequenceWrap)
+{
+	RtcpTransportCcFeedbackGenerator gen(kExtId, kSenderSsrc);
+	const auto t0 = gen.GetCreatedTime();
+
+	ASSERT_TRUE(gen.AddReceivedRtpPacket(MakeTwccPacket(65534, 10), t0 + std::chrono::milliseconds(10)));
+	ASSERT_TRUE(gen.AddReceivedRtpPacket(MakeTwccPacket(0, 12), t0 + std::chrono::milliseconds(12)));
+	ASSERT_TRUE(gen.AddReceivedRtpPacket(MakeTwccPacket(65535, 11), t0 + std::chrono::milliseconds(13)));
+
+	auto rtcp = gen.GenerateTransportCcMessageIfElapsed(0);
+	ASSERT_NE(rtcp, nullptr);
+
+	TransportCc parsed;
+	ASSERT_TRUE(ParseTwccPacket(rtcp, parsed));
+
+	EXPECT_EQ(parsed.GetBaseSequenceNumber(), 65534);
+	ASSERT_EQ(parsed.GetPacketStatusCount(), 3);
+	EXPECT_TRUE(parsed.GetPacketFeedbackInfo(0)->_received);
+	EXPECT_TRUE(parsed.GetPacketFeedbackInfo(1)->_received);
+	EXPECT_TRUE(parsed.GetPacketFeedbackInfo(2)->_received);
+	EXPECT_EQ(parsed.GetPacketFeedbackInfo(2)->_received_delta, -4);
 }

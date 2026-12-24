@@ -74,6 +74,14 @@ bool RtpRtcp::AddRtpReceiver(const std::shared_ptr<MediaTrack> &track, const Rtp
 			case cmn::BitstreamFormat::AV1_RTP_AOM:
 			{
 				auto buf = std::make_shared<RtpFrameJitterBuffer>();
+				// Report frames the buffer gives up on even when NACK/RTX is not
+				// negotiated so the owner can request a recovery keyframe (PLI).
+				buf->SetOnFrameDiscarded([this, track_id](bool keyframe_arriving) {
+					if (_observer != nullptr)
+					{
+						_observer->OnRtpFrameDiscarded(track_id, keyframe_arriving);
+					}
+				});
 				_rtp_frame_jitter_buffers[track_id] = buf;
 				break;
 			}

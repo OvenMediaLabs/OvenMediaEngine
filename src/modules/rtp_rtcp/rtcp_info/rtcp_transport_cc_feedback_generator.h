@@ -58,6 +58,13 @@ public:
 	RtcpTransportCcFeedbackGenerator(uint8_t extension_id, uint32_t sender_ssrc);
 
 	bool AddReceivedRtpPacket(const std::shared_ptr<RtpPacket> &packet);
+	bool AddReceivedRtpPacket(const std::shared_ptr<RtpPacket> &packet,
+							  std::chrono::steady_clock::time_point arrival_time);
+
+	std::chrono::steady_clock::time_point GetCreatedTime() const
+	{
+		return _created_time;
+	}
 
 	// Atomically: if at least `milliseconds` elapsed since the last report,
 	// build and return the feedback packet (resetting the interval); else nullptr.
@@ -80,12 +87,10 @@ private:
 	uint32_t _last_media_ssrc OV_GUARDED_BY(_lock) = 0;
 
 	bool _is_first_packet OV_GUARDED_BY(_lock) = true;
-	uint16_t _last_wide_sequence_number OV_GUARDED_BY(_lock) = 0;
+	uint16_t _highest_wide_sequence_number OV_GUARDED_BY(_lock) = 0;
 
 	uint8_t _fb_pkt_count OV_GUARDED_BY(_lock) = 0;
 
-	std::chrono::steady_clock::time_point _last_reference_time OV_GUARDED_BY(_lock); // multiples of 64ms, now() - created_time base
-	std::chrono::steady_clock::time_point _last_rtp_received_time OV_GUARDED_BY(_lock);
 	std::shared_ptr<TransportCc> _transport_cc OV_GUARDED_BY(_lock) = nullptr;
 
 	std::chrono::steady_clock::time_point _last_report_time OV_GUARDED_BY(_lock);

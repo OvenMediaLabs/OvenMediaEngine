@@ -26,6 +26,17 @@ RtcpTransportCcFeedbackGenerator::RtcpTransportCcFeedbackGenerator(uint8_t exten
 
 bool RtcpTransportCcFeedbackGenerator::AddReceivedRtpPacket(const std::shared_ptr<RtpPacket> &packet)
 {
+	return AddReceivedRtpPacket(packet, std::chrono::steady_clock::now());
+}
+
+bool RtcpTransportCcFeedbackGenerator::AddReceivedRtpPacket(const std::shared_ptr<RtpPacket> &packet,
+															std::chrono::steady_clock::time_point arrival_time)
+{
+	if (packet == nullptr)
+	{
+		return false;
+	}
+
 	// Extension read uses only the packet (local) and _extension_id (set once in
 	// ctor), so it stays outside the lock; a packet without it never contends.
 	auto wide_sequence_number_opt = packet->GetExtension<uint16_t>(_extension_id);
@@ -51,116 +62,67 @@ bool RtcpTransportCcFeedbackGenerator::AddReceivedRtpPacket(const std::shared_pt
 
 	logtt("AddReceivedRtpPacket: wide_seq(%u) %s", wide_sequence_number, packet->Dump().CStr());
 
-	// Add feedback info
-	int64_t delta = 0;
-	uint8_t delta_size = 0;
-
 	// _transport_cc and the running counters below are shared; lock from here.
 	ov::LockGuard<ov::Mutex> lock(_lock);
+
+	int64_t arrival_us = std::chrono::duration_cast<std::chrono::microseconds>(arrival_time - _created_time).count();
+	if (arrival_us < 0)
+	{
+		arrival_us = 0;
+	}
+	int64_t arrival_ticks = arrival_us / 250;
 
 	// first packet of feedback message
 	if (_transport_cc == nullptr)
 	{
-		_transport_cc = std::make_shared<TransportCc>();
-
-		_transport_cc->SetFeedbackPacketCount(_fb_pkt_count);
-		_fb_pkt_count++;
-
-		_transport_cc->SetSenderSsrc(_sender_ssrc);
-		_transport_cc->SetBaseSequenceNumber(wide_sequence_number);
-
-		// Reference time
-		_last_reference_time = std::chrono::steady_clock::now();
-
-		// multiples of 64ms
-		uint32_t reference_time = std::chrono::duration_cast<std::chrono::milliseconds>(_last_reference_time - _created_time).count() / 64;
-
-		_transport_cc->SetReferenceTime(reference_time);
-
-		// Base sequence number
 		uint16_t base_sequence_number = 0;
 		if (_is_first_packet == true)
 		{
 			_is_first_packet = false;
+			_highest_wide_sequence_number = wide_sequence_number;
 			base_sequence_number = wide_sequence_number;
 		}
 		else
 		{
-			if (wide_sequence_number != static_cast<uint16_t>(_last_wide_sequence_number + 1))
+			int16_t advance = static_cast<int16_t>(wide_sequence_number - _highest_wide_sequence_number);
+			if (advance <= 0)
 			{
-				logtd("wide sequence number is not continuous : %u -> %u", _last_wide_sequence_number, wide_sequence_number);
+				// Late or duplicate packet from an already-flushed feedback window;
+				// ignore without rewinding _highest_wide_sequence_number.
+				logtd("Ignore late transport-cc seq(%u) <= highest(%u)", wide_sequence_number, _highest_wide_sequence_number);
+				return false;
 			}
 
-			base_sequence_number = _last_wide_sequence_number + 1;
+			if (advance != 1)
+			{
+				logtd("wide sequence number is not continuous : %u -> %u", _highest_wide_sequence_number, wide_sequence_number);
+			}
+
+			base_sequence_number = (advance > 0x1000)
+									   ? wide_sequence_number
+									   : static_cast<uint16_t>(_highest_wide_sequence_number + 1);
 		}
 
+		_transport_cc = std::make_shared<TransportCc>();
+		_transport_cc->SetFeedbackPacketCount(_fb_pkt_count);
+		_fb_pkt_count++;
+		_transport_cc->SetSenderSsrc(_sender_ssrc);
 		_transport_cc->SetBaseSequenceNumber(base_sequence_number);
 
-		// Delta of first packet : Decimal part in reference_time is expressed in units of 250us.
-		// The integer part in reference_time is expressed in units of 64ms.
-		double decimal = static_cast<double>((std::chrono::duration_cast<std::chrono::milliseconds>(_last_reference_time - _created_time).count() / 64.0)) - static_cast<double>(reference_time);
-
-		// to multiple of 250 microseconds
-		decimal = (decimal * 64 * 1000) / 250;
-		delta = static_cast<int64_t>(decimal);
-
-		_last_rtp_received_time = _last_reference_time;
-
-		logtt("last rtp received time : %" PRId64 "", std::chrono::duration_cast<std::chrono::milliseconds>(_last_rtp_received_time.time_since_epoch()).count());
+		// Reference time is multiples of 64ms (256 * 250us ticks).
+		int64_t reference_ticks = (arrival_ticks / 256) * 256;
+		_transport_cc->SetReferenceTicks(reference_ticks);
 	}
-	else
+
+	if (_transport_cc->RecordPacketArrival(wide_sequence_number, arrival_ticks) == false)
 	{
-		// delta : multiple of 250us from the last rtp received time
-		auto now = std::chrono::steady_clock::now();
-		int64_t diff = std::chrono::duration_cast<std::chrono::microseconds>(now - _last_rtp_received_time).count();
-		delta = diff / 250;
-
-		if (delta < 0)
-		{
-			logtw("delta is negative : %" PRId64, delta);
-		}
-
-		_last_rtp_received_time = now;
-
-		logtt("last rtp received time : %" PRId64 ", diff(%" PRId64 "), delta(%" PRId64 ")", std::chrono::duration_cast<std::chrono::milliseconds>(_last_rtp_received_time.time_since_epoch()).count(), diff, delta);
+		return false;
 	}
 
-	// delta size
-	// 1 : [0 ~ 63.75ms] (0 * 250us ~ 0xFF * 250us)
-	// 2 : [-8192.0 ~ 8191.75ms] (-0x8000 * 250us ~ 0x7FFF * 250us)
-	if (delta >= 0 && delta <= 0xFF)
+	if (static_cast<int16_t>(wide_sequence_number - _highest_wide_sequence_number) > 0)
 	{
-		delta_size = 1;
+		_highest_wide_sequence_number = wide_sequence_number;
 	}
-	else if (delta >= -0x8000 && delta <= 0x7FFF)
-	{
-		delta_size = 2;
-	}
-	// https://datatracker.ietf.org/doc/html/draft-holmer-rmcat-transport-wide-cc-extensions-01#section-3.1.5
-	// If the delta exceeds even the larger limits, a new feedback
-	// message must be used, where the 24-bit base receive delta can
-	// cover very large gaps.
-
-	// TODO(Getroot) : If the delta exceeds the large range,
-	// a new feedback message is created and the delta of the packet is reduced
-	// using the 24-bit reference time. However, this is a very inefficient
-	// specification because only one delta is entered in one feedback message
-	// in the worst case in a very slow situation. Temporarily, I clamped the min/max,
-	// and I'll try to see if there is a way to improve this.
-	else if (delta < -0x8000)
-	{
-		delta = -0x8000;
-		delta_size = 2;
-	}
-	else if (delta > 0x7FFF)
-	{
-		delta = 0x7FFF;
-		delta_size = 2;
-	}
-
-	_transport_cc->AddPacketFeedbackInfo(std::make_shared<TransportCc::PacketFeedbackInfo>(wide_sequence_number, true, delta_size, delta));
-
-	_last_wide_sequence_number = wide_sequence_number;
 	_last_media_ssrc = packet->Ssrc();
 
 	return true;
