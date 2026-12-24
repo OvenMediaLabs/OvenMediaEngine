@@ -1,70 +1,104 @@
 #include "rtp_minimal_jitter_buffer.h"
 
-#define OV_LOG_TAG "RtpVideoJitterBuffer"
+#include <chrono>
+
+#define OV_LOG_TAG "RtpMinimalJitterBuffer"
+
+namespace
+{
+uint64_t SteadyNowMSec()
+{
+	return static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}  // namespace
+
+int64_t RtpMinimalJitterBuffer::UnwrapSequenceNumber(uint16_t seq)
+{
+	if (_initialized == false)
+	{
+		_initialized = true;
+		_last_unwrapped_sequence_number = seq;
+		return _last_unwrapped_sequence_number;
+	}
+
+	auto delta = static_cast<int16_t>(seq - static_cast<uint16_t>(_last_unwrapped_sequence_number));
+	int64_t unwrapped = _last_unwrapped_sequence_number + delta;
+	return unwrapped;
+}
 
 bool RtpMinimalJitterBuffer::InsertPacket(const std::shared_ptr<RtpPacket> &packet)
 {
-	ov::LockGuard<ov::Mutex> lock(_lock);
-	// Already it determined this packet was lost
-	if(packet->SequenceNumber() < _next_sequence_number)
+	if (packet == nullptr)
 	{
 		return false;
 	}
 
-	_rtp_packets.emplace(packet->SequenceNumber(), std::make_shared<RtpPacketBox>(ov::Clock::NowMSec(), packet));
-	return true;
+	ov::LockGuard<ov::Mutex> lock(_lock);
+
+	int64_t unwrapped_seq = UnwrapSequenceNumber(packet->SequenceNumber());
+	// Already delivered or determined to be lost.
+	if (_has_next_sequence_number && unwrapped_seq < _next_unwrapped_sequence_number)
+	{
+		return false;
+	}
+
+	if (unwrapped_seq > _last_unwrapped_sequence_number)
+	{
+		_last_unwrapped_sequence_number = unwrapped_seq;
+	}
+
+	auto [_, inserted] = _rtp_packets.emplace(unwrapped_seq, std::make_shared<RtpPacketBox>(SteadyNowMSec(), packet));
+	return inserted;
 }
 
 bool RtpMinimalJitterBuffer::HasAvailablePacket()
 {
 	ov::LockGuard<ov::Mutex> lock(_lock);
-	if(_rtp_packets.size() <= 0)
-	{
-		return false;
-	}
-
-	return true;
+	return (_rtp_packets.empty() == false);
 }
 
 std::shared_ptr<RtpPacket> RtpMinimalJitterBuffer::PopAvailablePacket()
 {
 	ov::LockGuard<ov::Mutex> lock(_lock);
 	std::shared_ptr<RtpPacketBox> packet_box = nullptr;
+	int64_t popped_unwrapped_seq = 0;
 
 	// First packet
-	if(_next_sequence_number == 0)
+	if (_has_next_sequence_number == false)
 	{
 		auto it = _rtp_packets.begin();
-		if(it == _rtp_packets.end())
+		if (it == _rtp_packets.end())
 		{
 			return nullptr;
 		}
+		popped_unwrapped_seq = it->first;
 		packet_box = it->second;
 		_rtp_packets.erase(it);
 	}
 	else
 	{
-		auto it = _rtp_packets.find(_next_sequence_number);
+		auto it = _rtp_packets.find(_next_unwrapped_sequence_number);
 		// There is no next packet
-		if(it == _rtp_packets.end())
+		if (it == _rtp_packets.end())
 		{
-			// Check the first packet in the buffer
+			// Check the earliest buffered packet in unwrapped order
 			auto front_it = _rtp_packets.begin();
-			if(front_it == _rtp_packets.end())
+			if (front_it == _rtp_packets.end())
 			{
 				return nullptr;
 			}
 
-			// Check the time spent in the buffer
 			packet_box = front_it->second;
-			
-			// If next of next packet is Available and wait for 1/2 buffering time in buffer
-			if(ov::Clock::NowMSec() - packet_box->_packaging_time_ms > _max_buffering_time_ms / 2)
+			uint64_t now_ms = SteadyNowMSec();
+
+			// Wait 1/2 max buffering time before declaring the missing sequence number lost
+			if (now_ms >= packet_box->_packaging_time_ms &&
+				(now_ms - packet_box->_packaging_time_ms > _max_buffering_time_ms / 2))
 			{
-				// It is determined that the next packet is lost.
+				popped_unwrapped_seq = front_it->first;
 				_rtp_packets.erase(front_it);
 			}
-			// Wait a little more 
 			else
 			{
 				return nullptr;
@@ -72,13 +106,13 @@ std::shared_ptr<RtpPacket> RtpMinimalJitterBuffer::PopAvailablePacket()
 		}
 		else
 		{
-			// There is a next packet
+			popped_unwrapped_seq = it->first;
 			packet_box = it->second;
 			_rtp_packets.erase(it);
 		}
 	}
 
-	auto packet = packet_box->_packet;
-	_next_sequence_number = packet->SequenceNumber() + 1;
-	return packet;
+	_has_next_sequence_number = true;
+	_next_unwrapped_sequence_number = popped_unwrapped_seq + 1;
+	return packet_box->_packet;
 }
