@@ -15,6 +15,7 @@
 
 #include <modules/bitstream/nalu/nal_stream_converter.h>
 #include <modules/bitstream/aac/aac_converter.h>
+#include <modules/bitstream/aac/audio_specific_config.h>
 #include <modules/bitstream/av1/av1_parser.h>
 #include <modules/bitstream/av1/av1_types.h>
 
@@ -332,6 +333,91 @@ namespace bmff
 			return false;
 		}
 
+		// In bypass mode MediaRouteStream derives each packet's duration from
+		// next_dts - current_dts. When upstream packet loss (e.g. SRT TLPKTDROP)
+		// drops one or more AAC-LC frames, writing that stretched duration onto a
+		// single 1024-sample access unit leaves the decoded PCM sample count short
+		// of the declared fMP4 timeline (causing cumulative A/V drift in MSE
+		// players that concatenate sub-50 ms gaps) and can stretch a single sample
+		// past PART-TARGET. Pad the missing span with silent AAC-LC frames while
+		// conserving the exact tick total.
+		static constexpr double kMaxAudioGapFillSeconds = 10.0;
+		auto track = GetMediaTrack();
+		if (track != nullptr &&
+			track->GetMediaType() == cmn::MediaType::Audio &&
+			track->GetCodecId() == cmn::MediaCodecId::Aac &&
+			next_frame->GetDuration() > 0)
+		{
+			auto asc = track->GetDecoderConfigurationRecordAs<AudioSpecificConfig>();
+			if (asc != nullptr && asc->ObjectType() == AudioObjectType::AacLc)
+			{
+				uint32_t frame_samples = (asc->FrameLength() > 0) ? asc->FrameLength() : 1024;
+				uint32_t sample_rate = (asc->Samplerate() > 0) ? asc->Samplerate() : static_cast<uint32_t>(track->GetSampleRate());
+				uint8_t channels = (asc->Channel() > 0 && asc->Channel() < 15) ? asc->Channel() : static_cast<uint8_t>(track->GetChannel().GetCounts());
+				double timescale = track->GetTimeBase().GetTimescale();
+
+				if (frame_samples == 1024 && sample_rate > 0 && timescale > 0.0)
+				{
+					double nominal_frame_ticks = (static_cast<double>(frame_samples) * timescale) / static_cast<double>(sample_rate);
+					int64_t total_duration = next_frame->GetDuration();
+					double gap_seconds = static_cast<double>(total_duration) / timescale;
+
+					if (nominal_frame_ticks >= 1.0 &&
+						static_cast<double>(total_duration) >= nominal_frame_ticks * 1.5 &&
+						gap_seconds <= kMaxAudioGapFillSeconds)
+					{
+						auto silent_payload = AacConverter::MakeSilentRawFrame(channels);
+						int64_t frame_count = std::llround(static_cast<double>(total_duration) / nominal_frame_ticks);
+						if (silent_payload != nullptr && frame_count >= 2 && total_duration >= frame_count)
+						{
+							int64_t base_dts = next_frame->GetDts();
+							int64_t base_pts = next_frame->GetPts();
+
+							for (int64_t index = 0; index < frame_count; index++)
+							{
+								int64_t offset_start = (index * total_duration) / frame_count;
+								int64_t offset_end = ((index + 1) * total_duration) / frame_count;
+								int64_t step_duration = offset_end - offset_start;
+
+								std::shared_ptr<MediaPacket> split_packet;
+								if (index == 0)
+								{
+									split_packet = std::make_shared<MediaPacket>(*next_frame);
+									split_packet->SetDuration(step_duration);
+								}
+								else
+								{
+									split_packet = std::make_shared<MediaPacket>(
+										cmn::MediaType::Audio,
+										next_frame->GetTrackId(),
+										silent_payload->Clone(),
+										base_pts + offset_start,
+										base_dts + offset_start,
+										step_duration,
+										MediaPacketFlag::Key,
+										cmn::BitstreamFormat::AAC_RAW,
+										cmn::PacketType::RAW);
+									split_packet->SetTrack(next_frame->GetTrack());
+								}
+
+								if (AppendSingleSample(split_packet) == false)
+								{
+									return false;
+								}
+							}
+
+							return true;
+						}
+					}
+				}
+			}
+		}
+
+		return AppendSingleSample(next_frame);
+	}
+
+	bool FMP4Packager::AppendSingleSample(const std::shared_ptr<const MediaPacket> &next_frame)
+	{
 		std::shared_ptr<Samples> samples = _sample_buffer.GetSamples();
 		if (samples == nullptr)
 		{

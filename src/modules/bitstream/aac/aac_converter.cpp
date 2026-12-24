@@ -235,3 +235,26 @@ ov::String AacConverter::GetProfileString(const std::shared_ptr<ov::Data> &aac_c
 
 	return ov::String::FormatString("%d", static_cast<int>(audio_config.ObjectType()));
 }
+
+std::shared_ptr<const ov::Data> AacConverter::MakeSilentRawFrame(uint8_t aac_channels)
+{
+	// ISO/IEC 14496-3 raw_data_block for 1024-sample AAC-LC silence
+	// (ONLY_LONG_SEQUENCE, max_sfb = 0, ID_END = 7, byte-aligned).
+	switch (aac_channels)
+	{
+		case 1:
+		{
+			static const uint8_t kMonoSilentAacLc[] = {0x00, 0xC8, 0x00, 0x80, 0x23, 0x80};
+			static const auto kMonoData = std::make_shared<const ov::Data>(kMonoSilentAacLc, sizeof(kMonoSilentAacLc));
+			return kMonoData;
+		}
+		case 2:
+		{
+			static const uint8_t kStereoSilentAacLc[] = {0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80};
+			static const auto kStereoData = std::make_shared<const ov::Data>(kStereoSilentAacLc, sizeof(kStereoSilentAacLc));
+			return kStereoData;
+		}
+		default:
+			return nullptr;
+	}
+}
