@@ -11,6 +11,7 @@
 #include "hls_private.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include <base/modules/data_format/cue_event/cue_event.h>
 
@@ -173,29 +174,40 @@ ov::String HlsMediaPlaylist::ToString(bool rewind) const
 	{
 		result += ov::String::FormatString("#EXT-X-PLAYLIST-TYPE:EVENT\n");
 	}
-	result += ov::String::FormatString("#EXT-X-TARGETDURATION:%zu\n", _config.target_duration);
 
 	if (_segments.empty() == true)
 	{
+		result += ov::String::FormatString("#EXT-X-TARGETDURATION:%zu\n", _config.target_duration);
 		return result;
 	}
 
-	std::shared_ptr<base::modules::Segment> first_segment = _segments.begin()->second;
+	auto first_it = _segments.begin();
 	if (rewind == false)
 	{
 		size_t segment_size = _segments.size();
 		size_t shift_count = segment_size > _config.segment_count ? _config.segment_count : segment_size - 1;
 		uint64_t last_segment_number = _segments.rbegin()->second->GetNumber();
 
-		auto it = _segments.find(last_segment_number - shift_count);
-		if (it == _segments.end())
+		first_it = _segments.find(last_segment_number - shift_count);
+		if (first_it == _segments.end())
 		{
 			logte("Failed to find the first segment number %" PRIu64 "\n", last_segment_number - shift_count);
+			result += ov::String::FormatString("#EXT-X-TARGETDURATION:%zu\n", _config.target_duration);
 			return result;
 		}
-
-		first_segment = it->second;
 	}
+
+	std::shared_ptr<base::modules::Segment> first_segment = first_it->second;
+
+	// RFC 8216 4.3.3.1: every listed segment's rounded EXTINF duration must be
+	// less than or equal to EXT-X-TARGETDURATION
+	size_t target_duration = _config.target_duration;
+	for (auto it = first_it; it != _segments.end(); ++it)
+	{
+		auto rounded_duration = static_cast<size_t>(std::llround(it->second->GetDurationMs() / 1000.0));
+		target_duration = std::max(target_duration, rounded_duration);
+	}
+	result += ov::String::FormatString("#EXT-X-TARGETDURATION:%zu\n", target_duration);
 
 	result += ov::String::FormatString("#EXT-X-MEDIA-SEQUENCE:%" PRIu64 "\n", first_segment->GetNumber());
 

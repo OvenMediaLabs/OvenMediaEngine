@@ -8,6 +8,8 @@
 //==============================================================================
 #pragma once
 
+#include <optional>
+
 #include <base/info/media_track.h>
 #include <base/mediarouter/media_buffer.h>
 #include "marker_box.h"
@@ -455,6 +457,8 @@ namespace mpegts
 
 			uint32_t segment_retention_count = 2; // This number of segments are retained event after the SegmentRemoved event occurs
 
+			int64_t initial_segment_number = 0;
+
 			ov::String stream_id_meta;
         };
 
@@ -616,5 +620,9 @@ namespace mpegts
 		std::vector<std::shared_ptr<PackagerSink>> _sinks;
 
 		double _next_target_duration_ms = 0.0; // next target duration in milliseconds
+		double _segment_limit_ms = 0.0;
+		std::optional<int64_t> _last_keyframe_dts;
+		double _longest_keyframe_interval_ms = 0.0;
+		double _previous_longest_keyframe_interval_ms = 0.0;
     };
 }

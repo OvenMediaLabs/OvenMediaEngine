@@ -234,3 +234,44 @@ TEST(DurationBoundaryPolicyTest, AnOverlongSegmentIsRepaidByAimingShort)
 
 	EXPECT_LT(TargetMs(policy), 0.0);
 }
+
+TEST(DurationBoundaryPolicyTest, NeverEmitsMultiSamplePartOverChunkTarget)
+{
+	auto policy = MakePolicy();	 // chunk_duration_ms = 400.0 (400,000 us)
+
+	auto make_sample = [](int64_t dts_us, int64_t dur_us) {
+		auto data = std::make_shared<ov::Data>();
+		uint8_t byte = 0;
+		data->Append(&byte, 1);
+		auto pkt = std::make_shared<MediaPacket>(cmn::MediaType::Video, 0, data, dts_us, dts_us, dur_us,
+												 MediaPacketFlag::NoFlag, cmn::BitstreamFormat::H264_AVCC, cmn::PacketType::NALU);
+		bmff::Sample sample(pkt);
+		sample.timing.dts_us = dts_us;
+		sample.timing.pts_us = dts_us;
+		sample.timing.duration_us = dur_us;
+		sample.timing.independent = false;
+		return sample;
+	};
+
+	// 300 ms buffered (< 85% of 400 ms = 340 ms) when a 200 ms stretched sample arrives:
+	// must emit the 300 ms prefix immediately rather than merging into a 500 ms (> 400 ms) part
+	bmff::Samples buffered;
+	ASSERT_TRUE(buffered.AppendSample(make_sample(0, 150000)));
+	ASSERT_TRUE(buffered.AppendSample(make_sample(150000, 150000)));
+
+	bmff::SampleTiming next_timing;
+	next_timing.dts_us = 300000;
+	next_timing.pts_us = 300000;
+	next_timing.duration_us = 200000;
+	next_timing.independent = false;
+
+	auto plan = policy->GetChunkPlan(buffered, next_timing, 0, 0);
+	EXPECT_EQ(plan.emit_count, 2u);
+	EXPECT_FALSE(plan.completes_segment);
+
+	// And if a 600 ms multi-sample backlog is already buffered, GetChunkPlan slices <= 400 ms
+	ASSERT_TRUE(buffered.AppendSample(make_sample(300000, 300000)));
+	bmff::SampleTiming after_backlog{600000, 600000, 33000, false};
+	auto sliced_plan = policy->GetChunkPlan(buffered, after_backlog, 0, 0);
+	EXPECT_EQ(sliced_plan.emit_count, 2u);
+}

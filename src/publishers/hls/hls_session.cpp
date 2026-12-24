@@ -181,7 +181,7 @@ void HlsSession::OnMessageReceived(const std::any &message)
 	RequestType type;
 	ov::String playlist;
 	ov::String variant_name;
-	uint32_t number = 0;
+	int64_t number = 0;
 
 	if (ParseFileName(file, type, playlist, variant_name, number) == false)
 	{
@@ -219,7 +219,7 @@ void HlsSession::OnMessageReceived(const std::any &message)
 	}
 }
 
-bool HlsSession::ParseFileName(const ov::String &file_name, RequestType &type, ov::String &playlist, ov::String &variant_name, uint32_t &number) const
+bool HlsSession::ParseFileName(const ov::String &file_name, RequestType &type, ov::String &playlist, ov::String &variant_name, int64_t &number) const
 {
 	// [Legacy HLS (Version 3) URLs]
 
@@ -285,13 +285,17 @@ bool HlsSession::ParseFileName(const ov::String &file_name, RequestType &type, o
 	{
 		type = RequestType::Segment;
 
-		if (name_items.size() < 3)
+		if (name_items.size() < 3 || name_items[2].IsEmpty() == true || name_items[2].IsNumeric() == false)
 		{
 			return false;
 		}
 
 		variant_name = name_items[1];
-		number = ov::Converter::ToInt32(name_items[2]);
+		number = ov::Converter::ToInt64(name_items[2].CStr());
+		if (number < 0)
+		{
+			return false;
+		}
 
 		return true;
 	}
@@ -384,7 +388,7 @@ void HlsSession::ResponseMediaPlaylist(const std::shared_ptr<http::svr::HttpExch
 	ResponseData(exchange);
 }
 
-void HlsSession::ResponseSegment(const std::shared_ptr<http::svr::HttpExchange> &exchange, const ov::String &variant_name, uint32_t number)
+void HlsSession::ResponseSegment(const std::shared_ptr<http::svr::HttpExchange> &exchange, const ov::String &variant_name, int64_t number)
 {
 	auto stream = std::static_pointer_cast<HlsStream>(GetStream());
 	if (stream == nullptr)

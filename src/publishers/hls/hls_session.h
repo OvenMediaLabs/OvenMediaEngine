@@ -69,11 +69,11 @@ private:
 		PartialSegment,
 	};
 
-	bool ParseFileName(const ov::String &file_name, RequestType &type, ov::String &playlist, ov::String &variant_name, uint32_t &number) const;
+	bool ParseFileName(const ov::String &file_name, RequestType &type, ov::String &playlist, ov::String &variant_name, int64_t &number) const;
 
 	void ResponseMasterPlaylist(const std::shared_ptr<http::svr::HttpExchange> &exchange, const ov::String &playlist);
 	void ResponseMediaPlaylist(const std::shared_ptr<http::svr::HttpExchange> &exchange, const ov::String &variant_name);
-	void ResponseSegment(const std::shared_ptr<http::svr::HttpExchange> &exchange, const ov::String &variant_name, uint32_t number);
+	void ResponseSegment(const std::shared_ptr<http::svr::HttpExchange> &exchange, const ov::String &variant_name, int64_t number);
 
 	void ResponseData(const std::shared_ptr<http::svr::HttpExchange> &exchange);
 
