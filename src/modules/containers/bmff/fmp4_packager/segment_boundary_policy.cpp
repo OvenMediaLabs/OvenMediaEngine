@@ -711,12 +711,14 @@ namespace bmff
 		}
 
 		// A part must stay within the part target and reach at least 85% of it,
-		// except an independent or segment-final part (rfc8216bis 4.4.4.9)
+		// except an independent or segment-final part (rfc8216bis 4.4.4.9).
+		// When adding next_frame would push the part strictly over PART-TARGET,
+		// emit what is already buffered so no multi-sample part exceeds it.
 		if (((buffered_duration_us >= _chunk_duration_us) ||
 			 (marker_cut_now == true) ||
 			 (can_be_last_chunk == true && next_frame.independent == true) ||
 			 (keyframe_cut.decided == true) ||
-			 ((next_buffered_duration_us > _chunk_duration_us) && (buffered_duration_us >= (_chunk_duration_us * 85) / 100))) == false)
+			 (next_buffered_duration_us > _chunk_duration_us)) == false)
 		{
 			return decision;
 		}
@@ -795,7 +797,7 @@ namespace bmff
 		// A backlog longer than the chunk target may only go out one chunk-sized
 		// slice per pass (a part longer than PART-TARGET is a spec violation and
 		// Apple players reject the rendition)
-		if (boundary.exact == true && no_marker == true)
+		if (no_marker == true)
 		{
 			if (emit_duration_us > _chunk_duration_us)
 			{

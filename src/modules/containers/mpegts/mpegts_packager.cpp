@@ -24,6 +24,11 @@ namespace mpegts
 		_last_segment_id = config.initial_segment_number;
 		_next_target_duration_ms = config.target_duration_ms;
 
+		// EXT-X-TARGETDURATION is the target duration rounded to whole seconds,
+		// and every segment must round to it as well; leave 50 ms of frame room.
+		const double target_duration_s = std::round(static_cast<double>(config.target_duration_ms) / 1000.0);
+		_segment_limit_ms = (target_duration_s * 1000.0 + 500.0) - 50.0;
+
 		// Until the main track is known, the cadence is the configured duration
 		SetCutCadenceMs(config.target_duration_ms, 0.0);
     }
@@ -220,6 +225,9 @@ namespace mpegts
 			// A change before any content is produced only establishes the initial
 			// configuration, so it is not a discontinuity. Otherwise start a new
 			// generation; an own cut supersedes a pending propagated one.
+			_last_keyframe_dts.reset();
+			_longest_keyframe_interval_ms = 0.0;
+			_previous_longest_keyframe_interval_ms = 0.0;
 			if (has_buffered_content == true || _last_segment_id > _config.initial_segment_number)
 			{
 				_track_config_generation++;
@@ -374,7 +382,18 @@ namespace mpegts
 
 		if (track_id == _main_track_id)
 		{
-			bool is_independent = (media_packet->GetMediaType() == cmn::MediaType::Video && media_packet->IsKeyFrame()) ||
+			bool is_video_keyframe = (media_packet->GetMediaType() == cmn::MediaType::Video && media_packet->IsKeyFrame());
+			if (is_video_keyframe == true)
+			{
+				if (_last_keyframe_dts.has_value() == true && sample._dts > *_last_keyframe_dts)
+				{
+					double interval_ms = static_cast<double>(sample._dts - *_last_keyframe_dts) / TIMEBASE_DBL * 1000.0;
+					_longest_keyframe_interval_ms = std::max(_longest_keyframe_interval_ms, interval_ms);
+				}
+				_last_keyframe_dts = sample._dts;
+			}
+
+			bool is_independent = is_video_keyframe ||
 								  (media_packet->GetMediaType() == cmn::MediaType::Audio);
 			bool boundary_marked = false;
 
@@ -404,6 +423,8 @@ namespace mpegts
 					{
 						_track_config_generation++;
 					}
+					_longest_keyframe_interval_ms = 0.0;
+					_previous_longest_keyframe_interval_ms = 0.0;
 					_last_boundary_timestamp_ms = sample_dts_ms;
 					_pending_cut_timestamp_ms = -1.0;
 					// The cut supersedes a pending forced boundary at this point
@@ -419,16 +440,24 @@ namespace mpegts
 				_force_make_boundary = true;
 			}
 
-			if (boundary_marked == false && ((sample_buffer->GetCurrentDurationMs() >= _next_target_duration_ms) || _force_make_boundary == true))
+			// End at the current keyframe when waiting another keyframe interval
+			// would push the segment past EXT-X-TARGETDURATION's rounding limit
+			double effective_target_duration_ms = _next_target_duration_ms;
+			double recent_keyframe_interval_ms = std::max(_longest_keyframe_interval_ms, _previous_longest_keyframe_interval_ms);
+			if (media_packet->GetMediaType() == cmn::MediaType::Video && recent_keyframe_interval_ms > 0.0)
 			{
-				if (media_packet->GetMediaType() == cmn::MediaType::Video && media_packet->IsKeyFrame())
+				effective_target_duration_ms = std::min(effective_target_duration_ms, _segment_limit_ms - recent_keyframe_interval_ms);
+			}
+
+			if (boundary_marked == false &&
+				sample_buffer->GetCurrentDurationMs() > 0.0 &&
+				((sample_buffer->GetCurrentDurationMs() >= effective_target_duration_ms) || _force_make_boundary == true))
+			{
+				if (is_video_keyframe == true || media_packet->GetMediaType() == cmn::MediaType::Audio)
 				{
 					sample_buffer->MarkSegmentBoundary();
-					_force_make_boundary = false;
-				}
-				else if (media_packet->GetMediaType() == cmn::MediaType::Audio)
-				{
-					sample_buffer->MarkSegmentBoundary();
+					_previous_longest_keyframe_interval_ms = _longest_keyframe_interval_ms;
+					_longest_keyframe_interval_ms = 0.0;
 					_force_make_boundary = false;
 				}
 			}

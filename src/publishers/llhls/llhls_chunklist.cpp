@@ -476,27 +476,6 @@ ov::String LLHlsChunklist::MakeChunklist(const ov::String &query_string, bool sk
 	{
 		version = 6;
 	}
-	playlist.AppendFormat("#EXT-X-VERSION:%d\n", version);
-	// Note that in protocol version 6, the semantics of the EXT-
-	// X-TARGETDURATION tag changed slightly.  In protocol version 5 and
-	// earlier it indicated the maximum segment duration; in protocol
-	// version 6 and later it indicates the the maximum segment duration
-	// rounded to the nearest integer number of seconds.
-	auto target_duration = static_cast<uint32_t>(std::round(_target_duration));
-	playlist.AppendFormat("#EXT-X-TARGETDURATION:%u\n", target_duration);
-
-	// Low Latency Mode
-	if (legacy == false)
-	{
-		// X-SERVER-CONTROL
-		playlist.AppendFormat("#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=%f\n", _part_hold_back);
-		playlist.AppendFormat("#EXT-X-PART-INF:PART-TARGET=%lf\n", _part_target_duration);
-	}
-	else
-	{
-		// X-PLAYLIST-TYPE
-		// playlist.AppendFormat("#EXT-X-SERVER-CONTROL:HOLD-BACK=%u\n", target_duration * 3);
-	}
 
 	std::shared_ptr<LLHlsChunklist::SegmentInfo> first_segment = nullptr;
 	auto last_segment = _segments.rbegin()->second;
@@ -551,6 +530,78 @@ ov::String LLHlsChunklist::MakeChunklist(const ov::String &query_string, bool sk
 		}
 
 		first_segment = it->second;
+	}
+
+	// Note that in protocol version 6, the semantics of the EXT-
+	// X-TARGETDURATION tag changed slightly.  In protocol version 5 and
+	// earlier it indicated the maximum segment duration; in protocol
+	// version 6 and later it indicates the maximum segment duration
+	// rounded to the nearest integer number of seconds.
+	// Ensure EXT-X-TARGETDURATION and PART-TARGET cover every listed segment
+	// and partial segment even if an upstream stall delayed a keyframe or frame.
+	auto target_duration = static_cast<uint32_t>(std::round(_target_duration));
+	double part_target_duration = _part_target_duration;
+
+	if (vod == true)
+	{
+		for (const auto &[number, segment] : _old_segments)
+		{
+			if (number < vod_start_segment_number)
+			{
+				continue;
+			}
+			target_duration = std::max(target_duration, static_cast<uint32_t>(std::llround(segment->GetDuration())));
+		}
+	}
+
+	for (auto it = _segments.find(first_segment->GetSequence()); it != _segments.end(); ++it)
+	{
+		auto number = it->first;
+		const auto &segment = it->second;
+
+		if (vod == true && number < vod_start_segment_number)
+		{
+			continue;
+		}
+
+		if (segment->GetPartialSegmentsCount() == 0)
+		{
+			continue;
+		}
+
+		if (legacy == true && (segment->IsCompleted() == false))
+		{
+			continue;
+		}
+
+		if (legacy == false && segment->GetSequence() > last_segment->GetSequence() - 3)
+		{
+			for (const auto &partial_segment : segment->GetPartialSegments())
+			{
+				part_target_duration = std::max(part_target_duration, partial_segment->GetDuration());
+			}
+		}
+
+		if (segment->IsCompleted() == true)
+		{
+			target_duration = std::max(target_duration, static_cast<uint32_t>(std::llround(segment->GetDuration())));
+		}
+	}
+
+	playlist.AppendFormat("#EXT-X-VERSION:%d\n", version);
+	playlist.AppendFormat("#EXT-X-TARGETDURATION:%u\n", target_duration);
+
+	// Low Latency Mode
+	if (legacy == false)
+	{
+		// X-SERVER-CONTROL
+		playlist.AppendFormat("#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=%f\n", _part_hold_back);
+		playlist.AppendFormat("#EXT-X-PART-INF:PART-TARGET=%lf\n", part_target_duration);
+	}
+	else
+	{
+		// X-PLAYLIST-TYPE
+		// playlist.AppendFormat("#EXT-X-SERVER-CONTROL:HOLD-BACK=%u\n", target_duration * 3);
 	}
 
 	playlist.AppendFormat("#EXT-X-MEDIA-SEQUENCE:%" PRId64 "\n", vod == false ? first_segment->GetSequence() : static_cast<int64_t>(0));

@@ -615,6 +615,57 @@ TEST(LLHlsChunklist, NoKeyTagWhenCencDisabled)
 	EXPECT_EQ(playlist.IndexOf("#EXT-X-KEY:"), -1);
 }
 
+TEST(LLHlsChunklist, TargetAndPartTargetDurationCoverOversizedListedEntries)
+{
+	auto chunklist = CreateChunklist(CreateVideoTrack());
+
+	auto append_realistic_segment = [&](uint32_t sequence, int part_count, double part_duration_sec) {
+		auto seg_url = ov::String::FormatString("seg_1_%u_video_key_llhls.m4s", sequence);
+		chunklist->CreateSegmentInfo(LLHlsChunklist::SegmentInfo(sequence, seg_url));
+		for (int part = 0; part < part_count; part++)
+		{
+			bool completed = (part == part_count - 1);
+			auto part_url = ov::String::FormatString("part_1_%u_%d_video_key_llhls.m4s", sequence, part);
+			auto next_url = completed
+								? ov::String::FormatString("part_1_%u_0_video_key_llhls.m4s", sequence + 1)
+								: ov::String::FormatString("part_1_%u_%d_video_key_llhls.m4s", sequence, part + 1);
+			LLHlsChunklist::SegmentInfo partial_info(
+				part,
+				static_cast<int64_t>(sequence * 6000 + part * 500),
+				part_duration_sec,
+				1000,
+				part_url,
+				next_url,
+				part == 0,
+				completed);
+			partial_info.SetTrackVersion(1);
+			partial_info.SetMapUri(kInitialMapUri);
+			chunklist->AppendPartialSegmentInfo(sequence, partial_info);
+		}
+	};
+
+	// 12 * 0.5005 s = 6.006 s (29.97 fps): rounds to 6, part target covers 0.500500
+	append_realistic_segment(0, 12, 0.5);
+	auto normal = chunklist->ToString("", false, false, false);
+	EXPECT_NE(normal.IndexOf("#EXT-X-TARGETDURATION:6\n"), -1);
+	EXPECT_NE(normal.IndexOf("#EXT-X-PART-INF:PART-TARGET=0.500000\n"), -1);
+
+	// Upstream stall produces a 9.75 s segment containing 1.25 s parts (8 * 1.25 = 10.0 s)
+	append_realistic_segment(1, 8, 1.25);
+	auto stalled = chunklist->ToString("", false, false, false);
+	EXPECT_NE(stalled.IndexOf("#EXT-X-TARGETDURATION:10\n"), -1);
+	EXPECT_NE(stalled.IndexOf("#EXT-X-PART-INF:PART-TARGET=1.250000\n"), -1);
+
+	// Once 3 newer normal segments push segment 1 out of the 3-segment EXT-X-PART window,
+	// PART-TARGET returns to 0.500000 while EXT-X-TARGETDURATION stays 10 as long as segment 1 is listed
+	append_realistic_segment(2, 12, 0.5);
+	append_realistic_segment(3, 12, 0.5);
+	append_realistic_segment(4, 12, 0.5);
+	auto after_parts_scroll = chunklist->ToString("", false, false, false);
+	EXPECT_NE(after_parts_scroll.IndexOf("#EXT-X-TARGETDURATION:10\n"), -1);
+	EXPECT_NE(after_parts_scroll.IndexOf("#EXT-X-PART-INF:PART-TARGET=0.500000\n"), -1);
+}
+
 namespace
 {
 	constexpr uint32_t kAlignerVideoTrack = 0;

@@ -528,6 +528,61 @@ TEST_F(HlsMediaPlaylistTest, ExcludedFlag)
 	EXPECT_TRUE(playlist->IsExcluded());
 }
 
+TEST_F(HlsMediaPlaylistTest, TargetDurationCoversOversizedListedSegment)
+{
+	auto playlist = MakePlaylist(2);
+
+	// Normal 29.97 fps 6.006 s segment rounds to 6, keeping EXT-X-TARGETDURATION:6
+	playlist->OnSegmentCreated(MakeSegment(0, 0, 6006, 0, false, "avc1.640028"));
+	EXPECT_NE(playlist->ToString(true).IndexOf("#EXT-X-TARGETDURATION:6\n"), -1L);
+
+	// An upstream keyframe gap produces a 10.2 s segment: both live and rewind views must advertise 10
+	playlist->OnSegmentCreated(MakeSegment(1, 90000 * 6, 10200, 0, false, "avc1.640028"));
+	EXPECT_NE(playlist->ToString(false).IndexOf("#EXT-X-TARGETDURATION:10\n"), -1L);
+	EXPECT_NE(playlist->ToString(true).IndexOf("#EXT-X-TARGETDURATION:10\n"), -1L);
+
+	// Once newer normal segments push segment 1 ahead of the 2-segment live window,
+	// the live view returns to 6 while the DVR rewind view still covers segment 1 with 10
+	playlist->OnSegmentCreated(MakeSegment(2, 90000 * 16, 6000, 0, false, "avc1.640028"));
+	playlist->OnSegmentCreated(MakeSegment(3, 90000 * 22, 6000, 0, false, "avc1.640028"));
+	playlist->OnSegmentCreated(MakeSegment(4, 90000 * 28, 6000, 0, false, "avc1.640028"));
+	EXPECT_NE(playlist->ToString(false).IndexOf("#EXT-X-TARGETDURATION:6\n"), -1L);
+	EXPECT_NE(playlist->ToString(true).IndexOf("#EXT-X-TARGETDURATION:10\n"), -1L);
+}
+
+TEST(HlsPackager, KeepsNonDividingGopSegmentsWithinTargetDuration)
+{
+	mpegts::Packager::Config config;
+	config.target_duration_ms = 4000;
+	config.max_segment_count = 100;
+	config.segment_retention_count = 0;
+
+	auto packager = std::make_shared<mpegts::Packager>("variant", config);
+	auto sink = std::make_shared<CollectingPackagerSink>();
+	packager->AddSink(sink);
+
+	packager->OnPsi({MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, 1)}, {});
+
+	auto ts = std::make_shared<ov::Data>();
+	uint8_t byte = 0x47;
+	ts->Append(&byte, 1);
+
+	// 0.995 s GOP (89550 ticks at 90 kHz): 4 GOPs = 3.98 s, 5 GOPs = 4.975 s (rounds to 5 > 4)
+	const int64_t gop_ticks = 89550;
+	int64_t dts = 0;
+	for (int i = 0; i < 30; i++)
+	{
+		packager->OnFrame(MakeVideoKeyFrame(1, dts, gop_ticks), ts);
+		dts += gop_ticks;
+	}
+
+	ASSERT_GE(sink->_created.size(), 6u);
+	for (const auto &segment : sink->_created)
+	{
+		EXPECT_LE(std::llround(segment->GetDurationMs() / 1000.0), 4);
+	}
+}
+
 TEST(HlsPackager, StartsAtConfiguredInitialSegmentNumber)
 {
 	constexpr int64_t kInitialSegmentNumber = 3500000000LL;	 // exceeds INT32_MAX / UINT32_MAX boundary checks
