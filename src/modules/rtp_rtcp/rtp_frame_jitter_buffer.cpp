@@ -342,6 +342,7 @@ void RtpFrameJitterBuffer::BurnOutExpiredFrames()
 			logtt("Frame discarded - ts(%u) packets(%zu) marked(%s)",
 				  frame->Timestamp(), frame->PacketCount(), frame->IsMarked() ? "true" : "false");
 			it = RemoveFrame(it);
+			NotifyFrameDiscarded();
 		}
 		return;
 	}
