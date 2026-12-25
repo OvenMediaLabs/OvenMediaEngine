@@ -120,9 +120,11 @@ namespace pvd
 								   bool cts_enabled,
 								   int64_t cts_offset_tb);
 		bool CanDrainPreSrFramesLocked(bool start_wait_timer);
+		void EnqueueDeferredSrLocked(uint32_t track_id, uint32_t msw, uint32_t lsw, uint32_t timestamp);
 		bool DrainPreSrFrames(bool bounded_for_timer = false);
 		void EnsurePreSrTimerScheduled();
-		ov::DelayQueueAction OnPreSrTimerTick();
+		void SchedulePreSrTimerCallback(int delay_ms);
+		ov::DelayQueueAction OnPreSrTimerTick(bool fast_continuation);
 		static ov::DelayQueue &GetPreSrDeadlineQueue();
 		static bool IsKeyframe(cmn::MediaCodecId codec_id, const std::shared_ptr<const ov::Data> &data);
 
@@ -204,8 +206,10 @@ namespace pvd
 		};
 		static constexpr size_t kMaxPendingPreSrFrames = 256;
 		static constexpr size_t kMaxPreSrTimerDrainFramesPerTick = 32;
+		static constexpr size_t kMaxDeferredSrsPerTrack = 8;
 		static constexpr int64_t kDefaultPreSrTrackAlignWaitMs = 500;
 		static constexpr int kDefaultPreSrTimerPollMs = 50;
+		static constexpr int kFastPreSrTimerDrainMs = 1;
 		int64_t _pre_sr_track_align_wait_ms = kDefaultPreSrTrackAlignWaitMs;
 		std::atomic<int> _pre_sr_timer_poll_ms{kDefaultPreSrTimerPollMs};
 		std::atomic<bool> _pre_sr_decided{false};
@@ -213,7 +217,7 @@ namespace pvd
 		std::atomic<bool> _pre_sr_timer_scheduled{false};
 		std::mutex _pre_sr_buffer_lock;
 		bool _pre_sr_flushing = false;
-		bool _pre_sr_timer_draining = false;
+		bool _pre_sr_latched_snapshots = false;
 		bool _pre_sr_seeded_start = false;
 		std::chrono::steady_clock::time_point _first_pre_sr_frame_time{};
 		struct DeferredSrReport
@@ -224,7 +228,7 @@ namespace pvd
 			uint32_t timestamp = 0;
 		};
 		std::deque<PendingPreSrFrame> _pending_pre_sr_frames;
-		std::vector<DeferredSrReport> _deferred_pre_sr_reports;
+		std::map<uint32_t, std::deque<DeferredSrReport>> _deferred_pre_sr_reports;
 		std::set<uint32_t> _pending_pre_sr_track_ids;
 		std::set<uint32_t> _pre_sr_overflow_video_tracks;
 		std::set<uint32_t> _pre_sr_checked_video_tracks;

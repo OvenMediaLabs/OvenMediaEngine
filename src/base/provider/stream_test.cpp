@@ -134,6 +134,7 @@ namespace
 		}
 
 		using pvd::Stream::AdjustRtpTimestamp;
+		using pvd::Stream::AdjustTimestampByBase;
 		using pvd::Stream::ClearRtpClocks;
 		using pvd::Stream::LatchRtpStartupSnapshots;
 		using pvd::Stream::OnSourceChanged;
@@ -639,4 +640,23 @@ TEST(ProviderStreamClockTest, ConcurrentSrUpdateBetweenPeekAndFirstConvertPreser
 	EXPECT_EQ(a_pts_0, 0);
 	EXPECT_EQ(a_dts_0, 0);
 	EXPECT_GT(v_pts_1, v_pts_0);
+}
+
+TEST(ProviderStreamClockTest, MpegTs33BitWraparoundRunsBeforeZeroClamp)
+{
+	RtpSyncTestStream stream;
+	stream.AddTrack(MakeTrack(1, cmn::MediaType::Video, 90000));
+
+	constexpr int64_t kMpegTsMax = 0x1FFFFFFFFLL;
+	int64_t pts0 = kMpegTsMax - 1000;
+	int64_t dts0 = kMpegTsMax - 1000;
+	stream.AdjustTimestampByBase(1, pts0, dts0, kMpegTsMax);
+	EXPECT_EQ(pts0, 0);
+	EXPECT_EQ(dts0, 0);
+
+	int64_t pts1 = 500;
+	int64_t dts1 = 500;
+	stream.AdjustTimestampByBase(1, pts1, dts1, kMpegTsMax);
+	EXPECT_EQ(pts1, 1500);
+	EXPECT_EQ(dts1, 1500);
 }

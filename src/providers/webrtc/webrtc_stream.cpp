@@ -140,20 +140,26 @@ namespace pvd
 			return;
 		}
 
+		SchedulePreSrTimerCallback(_pre_sr_timer_poll_ms.load(std::memory_order_relaxed));
+	}
+
+	void WebRTCStream::SchedulePreSrTimerCallback(int delay_ms)
+	{
+		bool fast_continuation = (delay_ms <= kFastPreSrTimerDrainMs);
 		std::weak_ptr<pvd::Stream> weak_self = Stream::GetSharedPtr();
 		GetPreSrDeadlineQueue().Push(
-			[weak_self](void *) -> ov::DelayQueueAction {
+			[weak_self, fast_continuation](void *) -> ov::DelayQueueAction {
 				auto stream_base = weak_self.lock();
 				if (stream_base == nullptr)
 				{
 					return ov::DelayQueueAction::Stop;
 				}
-				return std::static_pointer_cast<WebRTCStream>(stream_base)->OnPreSrTimerTick();
+				return std::static_pointer_cast<WebRTCStream>(stream_base)->OnPreSrTimerTick(fast_continuation);
 			},
-			_pre_sr_timer_poll_ms.load(std::memory_order_relaxed));
+			std::max<int>(1, delay_ms));
 	}
 
-	ov::DelayQueueAction WebRTCStream::OnPreSrTimerTick()
+	ov::DelayQueueAction WebRTCStream::OnPreSrTimerTick(bool fast_continuation)
 	{
 		if (_pre_sr_stopped.load(std::memory_order_acquire) ||
 			_pre_sr_decided.load(std::memory_order_acquire) ||
@@ -189,15 +195,14 @@ namespace pvd
 			{
 				return ov::DelayQueueAction::Stop;
 			}
-			if (_pre_sr_timer_draining)
+			if (_pre_sr_flushing == false && CanDrainPreSrFramesLocked(/*start_wait_timer=*/false) == true)
 			{
-				should_flush = true;
-			}
-			else if (_pre_sr_flushing == false && CanDrainPreSrFramesLocked(/*start_wait_timer=*/false) == true)
-			{
-				LatchRtpStartupSnapshots();
+				if (!_pre_sr_latched_snapshots)
+				{
+					_pre_sr_latched_snapshots = true;
+					LatchRtpStartupSnapshots();
+				}
 				_pre_sr_flushing = true;
-				_pre_sr_timer_draining = true;
 				should_flush = true;
 			}
 		}
@@ -205,7 +210,19 @@ namespace pvd
 		if (should_flush)
 		{
 			bool completed = DrainPreSrFrames(/*bounded_for_timer=*/true);
-			return completed ? ov::DelayQueueAction::Stop : ov::DelayQueueAction::Repeat;
+			if (completed)
+			{
+				return ov::DelayQueueAction::Stop;
+			}
+			if (!fast_continuation)
+			{
+				// Switch from the 50ms deadline poller to a 1ms continuation callback
+				// so remaining chunks drain at >= 32,000 frames/s while yielding to
+				// any other ready deadlines on GetPreSrDeadlineQueue().
+				SchedulePreSrTimerCallback(kFastPreSrTimerDrainMs);
+				return ov::DelayQueueAction::Stop;
+			}
+			return ov::DelayQueueAction::Repeat;
 		}
 
 		return ov::DelayQueueAction::Repeat;
@@ -863,7 +880,7 @@ namespace pvd
 				_pre_sr_checked_video_tracks.clear();
 				_pre_sr_video_tracks_needing_pli.clear();
 				_pre_sr_flushing = false;
-				_pre_sr_timer_draining = false;
+				_pre_sr_latched_snapshots = false;
 				_pre_sr_decided.store(true, std::memory_order_release);
 			}
 
@@ -1129,7 +1146,11 @@ namespace pvd
 
 					if (_pre_sr_flushing == false && CanDrainPreSrFramesLocked(/*start_wait_timer=*/true) == true)
 					{
-						LatchRtpStartupSnapshots();
+						if (!_pre_sr_latched_snapshots)
+						{
+							_pre_sr_latched_snapshots = true;
+							LatchRtpStartupSnapshots();
+						}
 						_pre_sr_flushing = true;
 						should_flush = true;
 					}
@@ -1191,6 +1212,41 @@ namespace pvd
 		return true;
 	}
 
+	void WebRTCStream::EnqueueDeferredSrLocked(uint32_t track_id, uint32_t msw, uint32_t lsw, uint32_t timestamp)
+	{
+		if (timestamp == 0xFFFFFFFF)
+		{
+			return;
+		}
+
+		auto &queue = _deferred_pre_sr_reports[track_id];
+		if (!queue.empty())
+		{
+			int32_t sr_delta = static_cast<int32_t>(timestamp - queue.back().timestamp);
+			if (sr_delta < 0)
+			{
+				return;
+			}
+		}
+
+		DeferredSrReport report{track_id, msw, lsw, timestamp};
+		if (queue.size() >= 2 &&
+			static_cast<int32_t>(timestamp - queue[queue.size() - 2].timestamp) >= 0)
+		{
+			queue.back() = report;
+			return;
+		}
+
+		if (queue.size() < kMaxDeferredSrsPerTrack)
+		{
+			queue.push_back(report);
+		}
+		else
+		{
+			queue.back() = report;
+		}
+	}
+
 	bool WebRTCStream::DrainPreSrFrames(bool bounded_for_timer)
 	{
 		struct SeedCandidate
@@ -1203,7 +1259,7 @@ namespace pvd
 
 		bool completed = false;
 		std::set<uint32_t> video_tracks_needing_pli;
-		std::vector<DeferredSrReport> deferred_srs;
+		std::map<uint32_t, std::deque<DeferredSrReport>> deferred_srs;
 
 		while (true)
 		{
@@ -1222,7 +1278,6 @@ namespace pvd
 					video_tracks_needing_pli.swap(_pre_sr_video_tracks_needing_pli);
 					deferred_srs.swap(_deferred_pre_sr_reports);
 					_pre_sr_flushing = false;
-					_pre_sr_timer_draining = false;
 					_pre_sr_decided.store(true, std::memory_order_release);
 					completed = true;
 					break;
@@ -1341,7 +1396,6 @@ namespace pvd
 					_pre_sr_checked_video_tracks.clear();
 					_pre_sr_video_tracks_needing_pli.clear();
 					_pre_sr_flushing = false;
-					_pre_sr_timer_draining = false;
 					_pre_sr_decided.store(true, std::memory_order_release);
 					completed = true;
 					break;
@@ -1358,7 +1412,6 @@ namespace pvd
 					video_tracks_needing_pli.swap(_pre_sr_video_tracks_needing_pli);
 					deferred_srs.swap(_deferred_pre_sr_reports);
 					_pre_sr_flushing = false;
-					_pre_sr_timer_draining = false;
 					_pre_sr_decided.store(true, std::memory_order_release);
 					completed = true;
 					break;
@@ -1366,8 +1419,12 @@ namespace pvd
 
 				if (bounded_for_timer)
 				{
-					// Yield the shared PreSR DelayQueue worker after one bounded
-					// chunk while retaining exclusive _pre_sr_flushing ownership.
+					// Release _pre_sr_flushing between bounded timer chunks while
+					// keeping _pre_sr_decided false so high-rate incoming RTP can
+					// immediately drain remaining frames in strict FIFO order on
+					// the stream's media thread, while a 1ms continuation callback
+					// handles silent/low-rate streams.
+					_pre_sr_flushing = false;
 					completed = false;
 					break;
 				}
@@ -1376,9 +1433,13 @@ namespace pvd
 
 		if (completed && !_pre_sr_stopped.load(std::memory_order_acquire))
 		{
-			for (const auto &rep : deferred_srs)
+			for (const auto &[tid, reports] : deferred_srs)
 			{
-				UpdateSenderReportTimestamp(rep.track_id, rep.msw, rep.lsw, rep.timestamp);
+				[[maybe_unused]] uint32_t unused_tid = tid;
+				for (const auto &rep : reports)
+				{
+					UpdateSenderReportTimestamp(rep.track_id, rep.msw, rep.lsw, rep.timestamp);
+				}
 			}
 			if (_rtp_rtcp != nullptr)
 			{
@@ -1723,19 +1784,19 @@ namespace pvd
 					if (_pre_sr_decided.load(std::memory_order_relaxed) == false)
 					{
 						handled_under_pre_lock = true;
-						if (_pre_sr_flushing)
+						if (_pre_sr_flushing || _pre_sr_latched_snapshots)
 						{
-							// Startup drain is active: defer subsequent SR updates
-							// until all buffered startup frames have converted
-							// against the consistent startup SR snapshot.
-							_deferred_pre_sr_reports.push_back(
-								DeferredSrReport{track_id.value(), sr->GetMsw(), sr->GetLsw(), sr->GetTimestamp()});
+							// Startup drain has latched its snapshot: coalesce
+							// subsequent SR updates per track until all buffered
+							// startup frames finish converting.
+							EnqueueDeferredSrLocked(track_id.value(), sr->GetMsw(), sr->GetLsw(), sr->GetTimestamp());
 						}
 						else
 						{
 							UpdateSenderReportTimestamp(track_id.value(), sr->GetMsw(), sr->GetLsw(), sr->GetTimestamp());
 							if (CanDrainPreSrFramesLocked(/*start_wait_timer=*/false) == true)
 							{
+								_pre_sr_latched_snapshots = true;
 								LatchRtpStartupSnapshots();
 								_pre_sr_flushing = true;
 								should_flush = true;
