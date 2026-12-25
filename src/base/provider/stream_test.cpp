@@ -139,6 +139,7 @@ namespace
 		using pvd::Stream::PeekRtpTimestampUs;
 		using pvd::Stream::RegisterRtpClock;
 		using pvd::Stream::SeedStartTimestampUsIfUnset;
+		using pvd::Stream::SetRtcpSrWaitTimeoutMs;
 		using pvd::Stream::UpdateSenderReportTimestamp;
 	};
 }  // namespace
@@ -463,6 +464,25 @@ TEST(ProviderStreamClockTest, SourceChangeAndReregisterResetRtpClockForLowerSess
 	EXPECT_EQ(a_s2_1 - a_s2_0, 960);
 	EXPECT_GE(v_s2_0, v_s1_1);
 	EXPECT_EQ(v_s2_1 - v_s2_0, 3000);
+
+	// 3. OnSourceChanged() alone (without ClearRtpClocks/RegisterRtpClock) also resets
+	//    high RTP watermarks (e.g. 48,000,000 -> 300) and requires fresh SRs.
+	stream.UpdateSenderReportTimestamp(0, kNtpSec + 20u, 0u, 90000000u);
+	stream.UpdateSenderReportTimestamp(2, kNtpSec + 20u, 0u, 48000000u);
+	int64_t a_high = -1, v_high = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(0, 90000000, std::numeric_limits<uint32_t>::max(), v_high));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 48000000, std::numeric_limits<uint32_t>::max(), a_high));
+
+	stream.OnSourceChanged();
+	EXPECT_FALSE(stream.AdjustRtpTimestamp(2, 300, std::numeric_limits<uint32_t>::max(), pre_sr_pts));
+
+	stream.UpdateSenderReportTimestamp(0, kNtpSec + 30u, 0u, 500u);
+	stream.UpdateSenderReportTimestamp(2, kNtpSec + 30u, 0u, 300u);
+	int64_t a_s3_0 = -1, a_s3_1 = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 300, std::numeric_limits<uint32_t>::max(), a_s3_0));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 1260, std::numeric_limits<uint32_t>::max(), a_s3_1));
+	EXPECT_GE(a_s3_0, a_high);
+	EXPECT_EQ(a_s3_1 - a_s3_0, 960);
 }
 
 TEST(LipSyncClockTest, OutOfOrderInsertionsPruneDtsHistoryEntriesAndWindow)
@@ -500,4 +520,93 @@ TEST(LipSyncClockTest, OutOfOrderInsertionsPruneDtsHistoryEntriesAndWindow)
 	auto p_next = clock.CalcPTS(1, 1903000u, 0, true);
 	ASSERT_TRUE(p_next.has_value());
 	EXPECT_GT(*p_next, static_cast<uint64_t>(kNtpSec + 20u) * 90000ULL);
+}
+
+TEST(LipSyncClockTest, IntermediateReorderedDtsInsertionDoesNotCollapseTimestamps)
+{
+	LipSyncClock clock;
+	ASSERT_TRUE(clock.RegisterRtpClock(1, 1.0 / 90000.0));
+
+	constexpr uint32_t kNtpSec = 3991334000u;
+	constexpr uint32_t kOneTick90kLsw = static_cast<uint32_t>(((1ULL << 32) + 45000ULL) / 90000ULL);
+	ASSERT_TRUE(clock.UpdateSenderReportTime(1, kNtpSec, kOneTick90kLsw, 1000u));
+
+	// Frame 0: PTS=1002, CTS=2 -> raw DTS = 1000.
+	auto p_1000 = clock.CalcPTS(1, 1002u, /*cts_offset_ticks=*/2, /*allow_non_monotonic_pts=*/true);
+	ASSERT_TRUE(p_1000.has_value());
+	uint64_t dts_1000 = *p_1000 - 2u;
+
+	// Second SR shifts offset backward by 1 tick (+10 RTP ticks, +9 NTP ticks).
+	constexpr uint32_t kTenTick90kLsw = static_cast<uint32_t>(((10ULL << 32) + 45000ULL) / 90000ULL);
+	ASSERT_TRUE(clock.UpdateSenderReportTime(1, kNtpSec, kTenTick90kLsw, 1010u));
+
+	// Frame 1 (B-frame arriving before P-frame): PTS=1003, CTS=1 -> raw DTS = 1002.
+	auto p_1002 = clock.CalcPTS(1, 1003u, /*cts_offset_ticks=*/1, /*allow_non_monotonic_pts=*/true);
+	ASSERT_TRUE(p_1002.has_value());
+	uint64_t dts_1002 = *p_1002 - 1u;
+
+	// Frame 2 (P-frame arriving after B-frame): PTS=1004, CTS=3 -> intermediate raw DTS = 1001.
+	auto p_1001 = clock.CalcPTS(1, 1004u, /*cts_offset_ticks=*/3, /*allow_non_monotonic_pts=*/true);
+	ASSERT_TRUE(p_1001.has_value());
+	uint64_t dts_1001 = *p_1001 - 3u;
+
+	// Intermediate raw DTS 1001 must remain strictly distinct from both 1000 and 1002.
+	EXPECT_LT(dts_1000, dts_1001);
+	EXPECT_LT(dts_1001, dts_1002);
+}
+
+TEST(ProviderStreamClockTest, SrToNoSrAndBackReconnectConvertsMicrosecondsToTrackTicks)
+{
+	RtpSyncTestStream stream;
+	stream.AddTrack(MakeTrack(0, cmn::MediaType::Video, 90000));
+	stream.AddTrack(MakeTrack(2, cmn::MediaType::Audio, 48000));
+	stream.RegisterRtpClock(0, 1.0 / 90000.0);
+	stream.RegisterRtpClock(2, 1.0 / 48000.0);
+
+	constexpr uint32_t kNtpSec = 3991334000u;
+	stream.UpdateSenderReportTimestamp(0, kNtpSec, 0u, 100000u);
+	stream.UpdateSenderReportTimestamp(2, kNtpSec, 0u, 50000u);
+
+	// Session 1 runs WITH_RTCP_SR up to t = 10.000s (900,000 video ticks, 480,000 audio ticks).
+	int64_t v0 = -1, a0 = -1, v10 = -1, a10 = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(0, 100000, std::numeric_limits<uint32_t>::max(), v0));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 50000, std::numeric_limits<uint32_t>::max(), a0));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(0, 100000 + 900000, std::numeric_limits<uint32_t>::max(), v10));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 50000 + 480000, std::numeric_limits<uint32_t>::max(), a10));
+	EXPECT_EQ(v10, 900000);
+	EXPECT_EQ(a10, 480000);
+
+	// Session 2 reconnects to a server that sends NO RTCP SRs -> falls back to SINGLE_DELTA.
+	stream.OnSourceChanged();
+	stream.SetRtcpSrWaitTimeoutMs(-1);
+
+	int64_t pending_pts = -1;
+	// First packet starts the wait timer; immediate next packet triggers timeout -> SINGLE_DELTA.
+	EXPECT_FALSE(stream.AdjustRtpTimestamp(2, 7000, std::numeric_limits<uint32_t>::max(), pending_pts));
+
+	int64_t a_delta_0 = -1, a_delta_1 = -1;
+	int64_t v_delta_0 = -1, v_delta_1 = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 7000, std::numeric_limits<uint32_t>::max(), a_delta_0));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 7960, std::numeric_limits<uint32_t>::max(), a_delta_1));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(0, 9000, std::numeric_limits<uint32_t>::max(), v_delta_0));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(0, 12000, std::numeric_limits<uint32_t>::max(), v_delta_1));
+
+	// 10s in microseconds (10,000,000 us) must convert to ~480,000 ticks at 48 kHz (not 10,000,000 ticks!)
+	// and ~900,000 ticks at 90 kHz, keeping audio and video synchronized across the fallback.
+	EXPECT_NEAR(a_delta_0, 480000, 2);
+	EXPECT_EQ(a_delta_1 - a_delta_0, 960);
+	EXPECT_NEAR(v_delta_0, 900000, 2);
+	EXPECT_EQ(v_delta_1 - v_delta_0, 3000);
+
+	// Session 3 reconnects back to an SR-enabled source -> resumes cleanly from ~10.033s.
+	stream.OnSourceChanged();
+	stream.SetRtcpSrWaitTimeoutMs(3000);
+	stream.UpdateSenderReportTimestamp(0, kNtpSec + 30u, 0u, 2000u);
+	stream.UpdateSenderReportTimestamp(2, kNtpSec + 30u, 0u, 1000u);
+
+	int64_t a_sr_0 = -1, v_sr_0 = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(0, 2000, std::numeric_limits<uint32_t>::max(), v_sr_0));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 1000, std::numeric_limits<uint32_t>::max(), a_sr_0));
+	EXPECT_NEAR(v_sr_0, 903000, 2);
+	EXPECT_NEAR(a_sr_0, 481600, 2);
 }

@@ -123,8 +123,9 @@ void LipSyncClock::RecordDtsOffset(Clock &clock, int64_t extended_dts, int64_t c
 	}
 }
 
-int64_t LipSyncClock::EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool record)
+int64_t LipSyncClock::EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool allow_reordering, bool record)
 {
+	constexpr int64_t kMinReorderTickHeadroom = 64;
 	int64_t max_window_ticks = static_cast<int64_t>((clock._clock_rate > 0 ? clock._clock_rate : 90000ULL) * 10);
 
 	if (clock._dts_offset_history.empty())
@@ -152,8 +153,18 @@ int64_t LipSyncClock::EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool 
 			if (diff <= max_jitter_clamp)
 			{
 				// Bound slew by step_delta / 2 (0 when step_delta == 1) so
-				// consecutive 1-tick advances still progress strictly.
-				int64_t slew = std::min<int64_t>(diff, step_delta / 2);
+				// consecutive 1-tick advances still progress strictly. When
+				// out-of-order CTS frames may still arrive inside (last_dts,
+				// extended_dts), also preserve integer tick headroom so
+				// intermediate reordered frames never collapse onto an anchor.
+				int64_t max_step_slew = step_delta / 2;
+				if (allow_reordering)
+				{
+					max_step_slew = (step_delta > kMinReorderTickHeadroom)
+										? std::min<int64_t>(max_step_slew, step_delta - kMinReorderTickHeadroom)
+										: 0;
+				}
+				int64_t slew = std::min<int64_t>(diff, max_step_slew);
 				chosen_offset = prev_offset - slew;
 			}
 			else
@@ -178,8 +189,8 @@ int64_t LipSyncClock::EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool 
 	}
 
 	// Out-of-order extended_dts within the B-frame reorder window: interpolate
-	// between the surrounding already-assigned DTS anchors so subsequent SRs
-	// arriving mid-GOP cannot retroactively shift pending frames past earlier ones.
+	// in output-DTS space between surrounding already-assigned DTS anchors and
+	// clamp strictly inside (out_lo, out_hi) whenever integer slots exist.
 	auto upper = clock._dts_offset_history.lower_bound(extended_dts);
 	if (upper != clock._dts_offset_history.end() && upper->first == extended_dts)
 	{
@@ -198,8 +209,15 @@ int64_t LipSyncClock::EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool 
 	auto prev = std::prev(upper);
 	int64_t span = upper->first - prev->first;
 	int64_t pos = extended_dts - prev->first;
-	int64_t off_delta = upper->second - prev->second;
-	int64_t chosen_offset = prev->second + ((off_delta / span) * pos) + (((off_delta % span) * pos) / span);
+	int64_t out_lo = prev->first + prev->second;
+	int64_t out_hi = upper->first + upper->second;
+	int64_t out_span = out_hi - out_lo;
+	int64_t interp_out = out_lo + ((out_span / span) * pos) + (((out_span % span) * pos) / span);
+	if (out_span >= 2)
+	{
+		interp_out = std::clamp<int64_t>(interp_out, out_lo + 1, out_hi - 1);
+	}
+	int64_t chosen_offset = interp_out - extended_dts;
 	if (record)
 	{
 		RecordDtsOffset(clock, extended_dts, chosen_offset, max_window_ticks);
@@ -233,7 +251,7 @@ std::optional<uint64_t> LipSyncClock::PeekPTS(uint32_t id, uint32_t rtp_timestam
 		extended_rtp = clock->_extended_rtp_timestamp + rtp_delta;
 	}
 
-	int64_t sr_offset = EvaluateSrOffset(*clock, extended_rtp, /*record=*/false);
+	int64_t sr_offset = EvaluateSrOffset(*clock, extended_rtp, /*allow_reordering=*/false, /*record=*/false);
 	int64_t pts = std::max<int64_t>(0, extended_rtp + sr_offset);
 	return static_cast<uint64_t>(pts);
 }
@@ -281,7 +299,7 @@ std::optional<uint64_t> LipSyncClock::CalcPTS(uint32_t id, uint32_t rtp_timestam
 	}
 
 	int64_t extended_dts = clock->_extended_rtp_timestamp - cts_offset_ticks;
-	int64_t sr_offset = EvaluateSrOffset(*clock, extended_dts, /*record=*/true);
+	int64_t sr_offset = EvaluateSrOffset(*clock, extended_dts, allow_non_monotonic_pts, /*record=*/true);
 	int64_t pts = std::max<int64_t>(0, clock->_extended_rtp_timestamp + sr_offset);
 
 	logtt("Calc PTS : id(%u) pts(%" PRId64 ") last_rtp_timestamp(%u) rtp_timestamp(%u) delta(%d) extended_rtp_timestamp(%" PRId64 ")",

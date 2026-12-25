@@ -118,8 +118,7 @@ namespace pvd
 								   cmn::BitstreamFormat bitstream_format,
 								   cmn::PacketType packet_type,
 								   bool cts_enabled,
-								   int64_t adjusted_pts,
-								   int64_t adjusted_dts);
+								   int64_t cts_offset_tb);
 		bool CanDrainPreSrFramesLocked(bool start_wait_timer);
 		void DrainPreSrFrames();
 		void EnsurePreSrTimerScheduled();
@@ -154,9 +153,26 @@ namespace pvd
 		std::shared_mutex					_start_stop_lock;
 
 		// CompositionTime extmap
+		struct PendingCtsFrame
+		{
+			uint8_t payload_type = 0;
+			uint32_t rtp_timestamp = 0;
+			int64_t cts_offset_tb = 0;
+			std::shared_ptr<ov::Data> bitstream;
+			cmn::BitstreamFormat bitstream_format = cmn::BitstreamFormat::Unknown;
+			cmn::PacketType packet_type = cmn::PacketType::Unknown;
+		};
+		struct CtsUnwrapState
+		{
+			bool initialized = false;
+			uint32_t last_rtp_timestamp = 0;
+			int64_t extended_rtp_timestamp = 0;
+		};
+		static constexpr size_t kMaxCtsReorderFrames = 64;
 		bool _cts_extmap_enabled = false;
 		uint8_t _cts_extmap_id = 0;
-		std::map<int64_t, std::shared_ptr<MediaPacket>> _dts_ordered_frame_buffer;
+		std::map<uint32_t, CtsUnwrapState> _cts_unwrap_state;
+		std::map<uint32_t, std::multimap<int64_t, PendingCtsFrame>> _dts_ordered_frame_buffer;
 		H264BitstreamParser _h264_bitstream_parser;
 
 		// Track ID, Depacketizer

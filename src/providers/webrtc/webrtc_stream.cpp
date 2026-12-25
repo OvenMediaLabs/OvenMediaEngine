@@ -851,6 +851,12 @@ namespace pvd
 				_pre_sr_decided.store(true, std::memory_order_release);
 			}
 
+			{
+				std::lock_guard<std::mutex> cts_lock(_cts_reorder_lock);
+				_dts_ordered_frame_buffer.clear();
+				_cts_unwrap_state.clear();
+			}
+
 			if (GetState() == Stream::State::STOPPED || GetState() == Stream::State::TERMINATED)
 			{
 				return true;
@@ -1119,15 +1125,6 @@ namespace pvd
 		}
 
 		int64_t cts_offset_tb = (cts_enabled && cts_opt.has_value()) ? (static_cast<int64_t>(cts_opt.value()) * 90LL) : 0LL;
-		int64_t adjusted_pts = 0;
-		int64_t adjusted_dts = 0;
-		if (AdjustRtpTimestamp(track_id, first_rtp_packet->Timestamp(), std::numeric_limits<uint32_t>::max(),
-							   adjusted_pts, adjusted_dts, cts_offset_tb, cts_enabled) == false)
-		{
-			MonitorInstance->IncreaseBytesIn(*Stream::GetSharedPtr(), bitstream->GetLength());
-			return;
-		}
-
 		EmitDepacketizedFrame(track,
 							  first_rtp_packet->PayloadType(),
 							  first_rtp_packet->Timestamp(),
@@ -1135,8 +1132,7 @@ namespace pvd
 							  bitstream_format,
 							  packet_type,
 							  cts_enabled,
-							  adjusted_pts,
-							  adjusted_dts);
+							  cts_offset_tb);
 	}
 
 	bool WebRTCStream::CanDrainPreSrFramesLocked(bool start_wait_timer)
@@ -1243,14 +1239,6 @@ namespace pvd
 				int64_t cts_offset_tb = (item.cts_enabled && item.cts.has_value())
 											? (static_cast<int64_t>(item.cts.value()) * 90LL)
 											: 0LL;
-				int64_t adjusted_pts = 0;
-				int64_t adjusted_dts = 0;
-				if (AdjustRtpTimestamp(item.track_id, item.rtp_timestamp, std::numeric_limits<uint32_t>::max(),
-									   adjusted_pts, adjusted_dts, cts_offset_tb, item.cts_enabled) == false)
-				{
-					continue;
-				}
-
 				EmitDepacketizedFrame(track,
 									  item.payload_type,
 									  item.rtp_timestamp,
@@ -1258,8 +1246,7 @@ namespace pvd
 									  item.bitstream_format,
 									  item.packet_type,
 									  item.cts_enabled,
-									  adjusted_pts,
-									  adjusted_dts);
+									  cts_offset_tb);
 			}
 
 			for (uint32_t overflow_tid : overflow_tracks)
@@ -1287,9 +1274,127 @@ namespace pvd
 											 cmn::BitstreamFormat bitstream_format,
 											 cmn::PacketType packet_type,
 											 bool cts_enabled,
-											 int64_t adjusted_pts,
-											 int64_t adjusted_dts)
+											 int64_t cts_offset_tb)
 	{
+		// Reorder CTS frames by unwrapped raw decode timestamp BEFORE applying
+		// SR timestamp adjustment/slewing so slewing runs in monotonic decode
+		// order and multimap insertion never drops colliding frames.
+		if (cts_enabled == true)
+		{
+			std::vector<std::shared_ptr<MediaPacket>> frames_to_send;
+			uint64_t dropped_bytes = 0;
+			{
+				std::lock_guard<std::mutex> lock(_cts_reorder_lock);
+
+				auto &unwrap = _cts_unwrap_state[track->GetId()];
+				if (!unwrap.initialized)
+				{
+					unwrap.last_rtp_timestamp = rtp_timestamp;
+					unwrap.extended_rtp_timestamp = static_cast<int64_t>(rtp_timestamp);
+					unwrap.initialized = true;
+				}
+				else
+				{
+					int32_t rtp_delta = static_cast<int32_t>(rtp_timestamp - unwrap.last_rtp_timestamp);
+					unwrap.extended_rtp_timestamp += rtp_delta;
+					unwrap.last_rtp_timestamp = rtp_timestamp;
+				}
+
+				int64_t raw_dts = unwrap.extended_rtp_timestamp - cts_offset_tb;
+				auto &reorder_buf = _dts_ordered_frame_buffer[track->GetId()];
+				reorder_buf.emplace(raw_dts,
+									PendingCtsFrame{payload_type, rtp_timestamp, cts_offset_tb, bitstream, bitstream_format, packet_type});
+
+				bool should_flush = (reorder_buf.size() >= kMaxCtsReorderFrames);
+				switch (bitstream_format)
+				{
+					case cmn::BitstreamFormat::H264_ANNEXB:
+					{
+						if (_h264_bitstream_parser.Parse(bitstream) == true)
+						{
+							auto last_slice_type = _h264_bitstream_parser.GetLastSliceType();
+							logtt("Timestamp(%u) RawDTS(%" PRId64 ") Slice Type(%d)",
+								  rtp_timestamp,
+								  raw_dts,
+								  last_slice_type.has_value() ? static_cast<int>(last_slice_type.value()) : -1);
+
+							if (last_slice_type.has_value() && last_slice_type.value() != H264SliceType::B)
+							{
+								should_flush = true;
+							}
+						}
+						break;
+					}
+					default:
+						should_flush = true;
+						break;
+				}
+
+				if (should_flush)
+				{
+					for (auto &[dts_key, pending] : reorder_buf)
+					{
+						int64_t adjusted_pts = 0;
+						int64_t adjusted_dts = 0;
+						if (AdjustRtpTimestamp(track->GetId(), pending.rtp_timestamp, std::numeric_limits<uint32_t>::max(),
+											   adjusted_pts, adjusted_dts, pending.cts_offset_tb,
+											   /*allow_non_monotonic_pts=*/true) == false)
+						{
+							if (pending.bitstream != nullptr)
+							{
+								dropped_bytes += pending.bitstream->GetLength();
+							}
+							continue;
+						}
+
+						logtt("Payload Type(%d) Timestamp(%u) PTS(%" PRId64 ") DTS(%" PRId64 ") Time scale(%f) Adjust Timestamp(%f)",
+							  pending.payload_type,
+							  pending.rtp_timestamp,
+							  adjusted_pts,
+							  adjusted_dts,
+							  track->GetTimeBase().GetExpr(),
+							  static_cast<double>(adjusted_pts) * track->GetTimeBase().GetExpr());
+
+						frames_to_send.push_back(std::make_shared<MediaPacket>(track->GetMediaType(),
+																			   track->GetId(),
+																			   pending.bitstream,
+																			   adjusted_pts,
+																			   adjusted_dts,
+																			   -1LL,
+																			   MediaPacketFlag::Unknown,
+																			   pending.bitstream_format,
+																			   pending.packet_type));
+					}
+					reorder_buf.clear();
+				}
+			}
+
+			if (dropped_bytes > 0)
+			{
+				MonitorInstance->IncreaseBytesIn(*Stream::GetSharedPtr(), dropped_bytes);
+			}
+
+			// Send outside the lock; OnFrame takes other locks and calls SendFrame.
+			for (auto &send_frame : frames_to_send)
+			{
+				OnFrame(track, send_frame);
+			}
+
+			return;
+		}
+
+		int64_t adjusted_pts = 0;
+		int64_t adjusted_dts = 0;
+		if (AdjustRtpTimestamp(track->GetId(), rtp_timestamp, std::numeric_limits<uint32_t>::max(),
+							   adjusted_pts, adjusted_dts, 0, false) == false)
+		{
+			if (bitstream != nullptr)
+			{
+				MonitorInstance->IncreaseBytesIn(*Stream::GetSharedPtr(), bitstream->GetLength());
+			}
+			return;
+		}
+
 		logtt("Payload Type(%d) Timestamp(%u) PTS(%" PRId64 ") DTS(%" PRId64 ") Time scale(%f) Adjust Timestamp(%f)",
 			  payload_type, rtp_timestamp, adjusted_pts, adjusted_dts, track->GetTimeBase().GetExpr(), static_cast<double>(adjusted_pts) * track->GetTimeBase().GetExpr());
 
@@ -1302,55 +1407,6 @@ namespace pvd
 												   MediaPacketFlag::Unknown,
 												   bitstream_format,
 												   packet_type);
-
-		// Reorder frames in DTS order
-		if (cts_enabled == true)
-		{
-			std::vector<std::shared_ptr<MediaPacket>> frames_to_send;
-			{
-				// Guards the DTS reorder buffer and the H264 parser only.
-				std::lock_guard<std::mutex> lock(_cts_reorder_lock);
-
-				// PTS order to DTS order
-				// Q and Flush (if slice type is I or P)
-				_dts_ordered_frame_buffer.emplace(adjusted_dts, frame);
-
-				switch (bitstream_format)
-				{
-					case cmn::BitstreamFormat::H264_ANNEXB:
-					{
-						if (_h264_bitstream_parser.Parse(bitstream) == true)
-						{
-							auto last_slice_type = _h264_bitstream_parser.GetLastSliceType();
-
-							logtt("PTS(%" PRId64 ") DTS(%" PRId64 ") Slice Type(%d)", adjusted_pts, adjusted_dts, last_slice_type.has_value()?static_cast<int>(last_slice_type.value()):-1);
-
-							if (last_slice_type.has_value() == true && last_slice_type.value() != H264SliceType::B)
-							{
-								// Flush All
-								for (auto &buffered : _dts_ordered_frame_buffer)
-								{
-									frames_to_send.push_back(buffered.second);
-								}
-								_dts_ordered_frame_buffer.clear();
-							}
-						}
-						break;
-					}
-					default:
-						break;
-				}
-			}
-
-			// Send outside the lock; OnFrame takes other locks and calls SendFrame.
-			for (auto &send_frame : frames_to_send)
-			{
-				OnFrame(track, send_frame);
-			}
-
-			return;
-		}
-
 		OnFrame(track, frame);
 	}
 

@@ -162,7 +162,8 @@ namespace pvd
 		bool AdjustRtpTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp,
 								int64_t &adjusted_pts, int64_t &adjusted_dts,
 								int64_t cts_offset_tb, bool allow_non_monotonic_pts = false);
-		int64_t AdjustTimestampByDelta(uint32_t track_id, int64_t timestamp, int64_t max_timestamp, int64_t initial_timestamp = 0);
+		int64_t AdjustTimestampByDelta(uint32_t track_id, int64_t timestamp, int64_t max_timestamp,
+									   int64_t initial_timestamp = 0, bool allow_non_monotonic_pts = false);
 
 		int64_t GetBaseTimestamp(uint32_t track_id);
 		
@@ -199,7 +200,8 @@ namespace pvd
 
 	private:
 		void ResetSourceStreamTimestamp();
-		int64_t GetDeltaTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp) OV_REQUIRES(_source_stream_timestamp_mutex);
+		int64_t GetDeltaTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp,
+								  bool allow_non_monotonic_pts = false) OV_REQUIRES(_source_stream_timestamp_mutex);
 		void UpdateReconnectTimeToBasetime();
 
 		// Config hints registered by UpdatePacketConfigHint(), attached per packet in SendFrame()
@@ -212,6 +214,7 @@ namespace pvd
 		// TrackID : Timestamp(us)
 		// For the by delta update method
 		std::map<uint32_t, int64_t>			_source_timestamp_map OV_GUARDED_BY(_source_stream_timestamp_mutex);
+		std::map<uint32_t, int64_t>			_delta_timestamp_tb_map OV_GUARDED_BY(_source_stream_timestamp_mutex);
 
 		// For the by base timestamp method
 		std::map<uint32_t, int64_t>			_last_timestamp_us_map OV_GUARDED_BY(_source_stream_timestamp_mutex);

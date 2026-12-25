@@ -42,7 +42,7 @@ private:
 	};
 
 	static void RecordDtsOffset(Clock &clock, int64_t extended_dts, int64_t chosen_offset, int64_t max_window_ticks);
-	static int64_t EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool record);
+	static int64_t EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool allow_reordering, bool record);
 
 	std::shared_mutex _map_lock;
 	// Id, Clock

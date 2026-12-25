@@ -595,3 +595,116 @@ TEST(WebRTCStreamRtcpSrStartup, DeadlineTimerDrainsStaticKeyframeWithoutFurtherP
 		stream->Stop();
 	}
 }
+
+
+TEST(WebRTCStreamRtcpSrStartup, ReordersCtsBFramesBeforeSrSlewWithoutDroppingFrames)
+{
+	auto local_cert = std::make_shared<Certificate>();
+	ASSERT_EQ(local_cert->Generate(), nullptr);
+	auto peer_cert = std::make_shared<Certificate>();
+	ASSERT_EQ(peer_cert->Generate(), nullptr);
+
+	auto offer_sdp = BuildTestSdp(SessionDescription::SdpType::Offer,
+								  peer_cert->GetFingerprint("sha-256"),
+								  MediaDescription::Direction::SendOnly,
+								  /*with_ssrc=*/true,
+								  /*with_cts_ext=*/true);
+	auto answer_sdp = BuildTestSdp(SessionDescription::SdpType::Answer,
+								   local_cert->GetFingerprint("sha-256"),
+								   MediaDescription::Direction::RecvOnly,
+								   /*with_ssrc=*/false,
+								   /*with_cts_ext=*/true);
+
+	auto router = std::make_shared<RecordingMediaRouterApp>();
+	auto app = std::make_shared<TestWebRTCApp>();
+	app->SetMediaRouterApplication(router);
+
+	RtcpSrWebrtcConfig config;
+	auto stream = pvd::WebRTCStream::Create(StreamSourceType::WebRTC, "whip_cts_reorder", nullptr,
+											answer_sdp, offer_sdp, local_cert, nullptr, 1, nullptr, config);
+	ASSERT_NE(stream, nullptr);
+	stream->SetApplication(app);
+
+	constexpr uint32_t kNtpSec = 3991334000u;
+	auto sr_video = std::make_shared<SenderReport>();
+	sr_video->SetSenderSsrc(111111);
+	sr_video->SetMsw(kNtpSec);
+	sr_video->SetLsw(0u);
+	sr_video->SetTimestamp(100000u);
+	stream->OnRtcpReceived(sr_video);
+
+	auto sr_audio = std::make_shared<SenderReport>();
+	sr_audio->SetSenderSsrc(222222);
+	sr_audio->SetMsw(kNtpSec);
+	sr_audio->SetLsw(0u);
+	sr_audio->SetTimestamp(50000u);
+	stream->OnRtcpReceived(sr_audio);
+
+	auto make_opus = [](uint16_t seq, uint32_t ts) {
+		auto p = std::make_shared<RtpPacket>();
+		p->SetPayloadType(111);
+		p->SetSequenceNumber(seq);
+		p->SetTimestamp(ts);
+		p->SetSsrc(222222);
+		p->SetMarker(true);
+		const uint8_t opus[] = {0x78, 0x11, 0x22, 0x33};
+		p->SetPayload(opus, sizeof(opus));
+		return p;
+	};
+	auto make_h264_with_cts = [](uint16_t seq, uint32_t ts, int32_t cts_ms, const uint8_t *payload, size_t len) {
+		auto src = std::make_shared<RtpPacket>();
+		src->SetPayloadType(108);
+		src->SetSequenceNumber(seq);
+		src->SetTimestamp(ts);
+		src->SetSsrc(111111);
+		src->SetMarker(true);
+		RtpHeaderExtensions extensions;
+		extensions.AddExtention(std::make_shared<TestCtsExtension>(5, cts_ms));
+		src->SetExtensions(extensions);
+		src->SetPayload(payload, len);
+		return std::make_shared<RtpPacket>(src->GetData());
+	};
+
+	const uint8_t idr_stap_a[] = {
+		0x78,
+		0x00, 0x09, 0x67, 0x42, 0xE0, 0x1F, 0xDA, 0x05, 0x82, 0x59, 0x00,
+		0x00, 0x04, 0x68, 0xCE, 0x3C, 0x80,
+		0x00, 0x05, 0x65, 0x88, 0x84, 0x21, 0xA0};
+	// Single-NALU B-slice (first_mb=0 -> '1', slice_type=1=B -> '010' => 0xA0) and P-slice (slice_type=0=P -> '1' => 0xC0).
+	const uint8_t b_nalu[] = {0x01, 0xA0, 0x00, 0x00};
+	const uint8_t p_nalu[] = {0x41, 0xC0, 0x00, 0x00};
+
+	// I0: PTS=60ms (105400), CTS=60ms -> raw DTS = 100000 (0ms).
+	stream->OnRtpFrameReceived({make_opus(1, 50000)});
+	stream->OnRtpFrameReceived({make_h264_with_cts(10, 105400, 60, idr_stap_a, sizeof(idr_stap_a))});
+	ASSERT_EQ(router->Snapshot().size(), 2u);
+
+	// Backward SR shift (-45ms: +100ms RTP vs +55ms NTP).
+	constexpr uint32_t kLsw55Ms = static_cast<uint32_t>((55ULL << 32) / 1000ULL);
+	auto sr_video_2 = std::make_shared<SenderReport>();
+	sr_video_2->SetSenderSsrc(111111);
+	sr_video_2->SetMsw(kNtpSec);
+	sr_video_2->SetLsw(kLsw55Ms);
+	sr_video_2->SetTimestamp(109000u);
+	stream->OnRtcpReceived(sr_video_2);
+
+	// B1 (raw DTS=60ms), B2 (raw DTS=90ms), then P3 (raw DTS=30ms) flushes all 3 in decode order.
+	stream->OnRtpFrameReceived({make_h264_with_cts(11, 108100, 30, b_nalu, sizeof(b_nalu))});
+	stream->OnRtpFrameReceived({make_h264_with_cts(12, 110800, 30, b_nalu, sizeof(b_nalu))});
+	EXPECT_EQ(router->Snapshot().size(), 2u);  // B-frames held until non-B slice arrives
+
+	stream->OnRtpFrameReceived({make_h264_with_cts(13, 113500, 120, p_nalu, sizeof(p_nalu))});
+
+	auto packets = router->Snapshot();
+	ASSERT_EQ(packets.size(), 5u);
+	// Packets 1..4 are I0, P3, B1, B2 in strictly increasing decode order!
+	EXPECT_EQ(packets[1]->GetDts(), 0);
+	EXPECT_LT(packets[1]->GetDts(), packets[2]->GetDts());
+	EXPECT_LT(packets[2]->GetDts(), packets[3]->GetDts());
+	EXPECT_LT(packets[3]->GetDts(), packets[4]->GetDts());
+	EXPECT_NEAR(packets[2]->GetDts(), 1350, 2);
+	EXPECT_NEAR(packets[3]->GetDts(), 2700, 2);
+	EXPECT_NEAR(packets[4]->GetDts(), 4050, 2);
+
+	stream->Stop();
+}

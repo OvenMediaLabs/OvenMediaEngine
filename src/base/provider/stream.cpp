@@ -521,6 +521,7 @@ namespace pvd
 		_start_timestamp_us = -1LL;
 
 		_source_timestamp_map.clear();
+		_delta_timestamp_tb_map.clear();
 		_last_origin_ts_map[0].clear();
 		_last_origin_ts_map[1].clear();
 		_wraparound_count_map[0].clear();
@@ -533,12 +534,18 @@ namespace pvd
 
 	void Stream::RegisterRtpClock(uint32_t track_id, double clock_rate)
 	{
+		ov::ScopedLock lock(_source_stream_timestamp_mutex);
 		_rtp_lip_sync_clock.RegisterRtpClock(track_id, clock_rate);
+		_rtp_timestamp_method = RtpTimestampCalculationMethod::UNDER_DECISION;
+		_first_rtp_received_time.Stop();
 	}
 
 	void Stream::ClearRtpClocks()
 	{
+		ov::ScopedLock lock(_source_stream_timestamp_mutex);
 		_rtp_lip_sync_clock.Clear();
+		_rtp_timestamp_method = RtpTimestampCalculationMethod::UNDER_DECISION;
+		_first_rtp_received_time.Stop();
 	}
 
 	void Stream::UpdateSenderReportTimestamp(uint32_t track_id, uint32_t msw, uint32_t lsw, uint32_t timestamp)
@@ -676,8 +683,8 @@ namespace pvd
 		else if (method == RtpTimestampCalculationMethod::SINGLE_DELTA)
 		{
 			int64_t initial_pts = std::max<int64_t>(0, cts_offset_tb);
-			adjusted_pts = AdjustTimestampByDelta(track_id, timestamp, max_timestamp, initial_pts);
-			adjusted_dts = adjusted_pts - cts_offset_tb;
+			adjusted_pts = AdjustTimestampByDelta(track_id, timestamp, max_timestamp, initial_pts, allow_non_monotonic_pts);
+			adjusted_dts = std::max<int64_t>(0, adjusted_pts - cts_offset_tb);
 		}
 		else
 		{
@@ -851,30 +858,64 @@ namespace pvd
 	}
 
 	// This is a method of generating a PTS with an increment value (delta) when it cannot be used as a PTS because the start value of the timestamp is random like the RTP timestamp.
-	int64_t Stream::AdjustTimestampByDelta(uint32_t track_id, int64_t timestamp, int64_t max_timestamp, int64_t initial_timestamp)
+	int64_t Stream::AdjustTimestampByDelta(uint32_t track_id, int64_t timestamp, int64_t max_timestamp,
+										   int64_t initial_timestamp, bool allow_non_monotonic_pts)
 	{
+		const auto track = GetTrack(track_id);
 		ov::ScopedLock lock(_source_stream_timestamp_mutex);
 
-		int64_t curr_timestamp;
-
-		if (_last_timestamp_us_map.find(track_id) == _last_timestamp_us_map.end())
+		constexpr int64_t AV_TIME_BASE = 1000000;
+		int64_t us_scale = AV_TIME_BASE;
+		int64_t track_scale = AV_TIME_BASE;
+		if (track != nullptr && track->GetTimeBase().GetDen() > 0 && track->GetTimeBase().GetNum() > 0)
 		{
-			curr_timestamp = initial_timestamp;
+			us_scale = AV_TIME_BASE * track->GetTimeBase().GetNum();
+			track_scale = track->GetTimeBase().GetDen();
+		}
+
+		int64_t curr_timestamp_tb = 0;
+		auto delta_it = _delta_timestamp_tb_map.find(track_id);
+		if (delta_it != _delta_timestamp_tb_map.end())
+		{
+			curr_timestamp_tb = delta_it->second;
 		}
 		else
 		{
-			curr_timestamp = _last_timestamp_us_map[track_id];
+			int64_t resume_us = -1;
+			if (_base_timestamp_us != -1)
+			{
+				resume_us = std::max(resume_us, _base_timestamp_us);
+			}
+			auto last_us_it = _last_timestamp_us_map.find(track_id);
+			if (last_us_it != _last_timestamp_us_map.end())
+			{
+				resume_us = std::max(resume_us, last_us_it->second);
+			}
+
+			if (resume_us >= 0)
+			{
+				curr_timestamp_tb = Rescale(resume_us, track_scale, us_scale) + initial_timestamp;
+			}
+			else
+			{
+				curr_timestamp_tb = initial_timestamp;
+			}
 		}
 
-		auto delta = GetDeltaTimestamp(track_id, timestamp, max_timestamp);
-		curr_timestamp += delta;
+		auto delta = GetDeltaTimestamp(track_id, timestamp, max_timestamp, allow_non_monotonic_pts);
+		curr_timestamp_tb += delta;
 
-		_last_timestamp_us_map[track_id] = curr_timestamp;
+		_delta_timestamp_tb_map[track_id] = curr_timestamp_tb;
 
-		return curr_timestamp;
+		int64_t dts_tb = std::max<int64_t>(0, curr_timestamp_tb - initial_timestamp);
+		int64_t dts_us = Rescale(dts_tb, us_scale, track_scale);
+		auto &stored_last_us = _last_timestamp_us_map[track_id];
+		stored_last_us = std::max(stored_last_us, dts_us);
+
+		return curr_timestamp_tb;
 	}
 
-	int64_t Stream::GetDeltaTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp)
+	int64_t Stream::GetDeltaTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp, bool allow_non_monotonic_pts)
 	{
 		// First timestamp
 		if (_source_timestamp_map.find(track_id) == _source_timestamp_map.end())
@@ -884,6 +925,14 @@ namespace pvd
 
 			// Start with zero
 			return 0;
+		}
+
+		if (allow_non_monotonic_pts && max_timestamp == std::numeric_limits<uint32_t>::max())
+		{
+			int32_t signed_delta = static_cast<int32_t>(
+				static_cast<uint32_t>(timestamp) - static_cast<uint32_t>(_source_timestamp_map[track_id]));
+			_source_timestamp_map[track_id] = timestamp;
+			return static_cast<int64_t>(signed_delta);
 		}
 
 		int64_t delta = 0;
