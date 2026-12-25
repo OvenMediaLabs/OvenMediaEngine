@@ -9,8 +9,14 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <deque>
 #include <mutex>
+#include <optional>
+#include <set>
 
+#include <base/ovlibrary/delay_queue.h>
 #include <base/provider/push_provider/stream.h>
 
 #include "modules/ice/ice_port.h"
@@ -91,6 +97,9 @@ namespace pvd
 
 		void SetOvenCapabilities(const ov::String &capabilities);
 
+		// Configures pre-SR track-alignment and SR-fallback deadlines (used by unit tests).
+		void SetPreSrTimeouts(int64_t track_align_wait_ms, int64_t sr_wait_timeout_ms, int timer_poll_ms = 50);
+
 	private:
 		bool CreateChannel(const std::shared_ptr<const MediaDescription> &local_media_desc, 
 							const std::shared_ptr<const MediaDescription> &remote_media_desc,
@@ -102,6 +111,21 @@ namespace pvd
 		std::shared_ptr<RtpDepacketizingManager> GetDepacketizer(uint32_t track_id);
 
 		void OnFrame(const std::shared_ptr<const MediaTrack> &track, const std::shared_ptr<MediaPacket> &media_packet);
+		void EmitDepacketizedFrame(const std::shared_ptr<const MediaTrack> &track,
+								   uint8_t payload_type,
+								   uint32_t rtp_timestamp,
+								   const std::shared_ptr<ov::Data> &bitstream,
+								   cmn::BitstreamFormat bitstream_format,
+								   cmn::PacketType packet_type,
+								   bool cts_enabled,
+								   int64_t cts_offset_tb);
+		bool CanDrainPreSrFramesLocked(bool start_wait_timer);
+		void EnqueueDeferredSrLocked(uint32_t track_id, uint32_t msw, uint32_t lsw, uint32_t timestamp);
+		bool DrainPreSrFrames(bool bounded_for_timer = false);
+		void EnsurePreSrTimerScheduled();
+		void SchedulePreSrTimerCallback(int delay_ms);
+		ov::DelayQueueAction OnPreSrTimerTick(bool fast_continuation);
+		static ov::DelayQueue &GetPreSrDeadlineQueue();
 		static bool IsKeyframe(cmn::MediaCodecId codec_id, const std::shared_ptr<const ov::Data> &data);
 
 		ov::StopWatch _fir_timer;
@@ -112,6 +136,7 @@ namespace pvd
 		// provider config at construction, since the stream is not attached to
 		// its application yet when the channels are created.
 		uint32_t _nack_hold_ms = RtpNackGenerator::HOLD_MS_DEFAULT;
+		bool _rtcp_based_timestamp = false;
 
 		ov::String _session_key;
 
@@ -131,9 +156,26 @@ namespace pvd
 		std::shared_mutex					_start_stop_lock;
 
 		// CompositionTime extmap
+		struct PendingCtsFrame
+		{
+			uint8_t payload_type = 0;
+			uint32_t rtp_timestamp = 0;
+			int64_t cts_offset_tb = 0;
+			std::shared_ptr<ov::Data> bitstream;
+			cmn::BitstreamFormat bitstream_format = cmn::BitstreamFormat::Unknown;
+			cmn::PacketType packet_type = cmn::PacketType::Unknown;
+		};
+		struct CtsUnwrapState
+		{
+			bool initialized = false;
+			uint32_t last_rtp_timestamp = 0;
+			int64_t extended_rtp_timestamp = 0;
+		};
+		static constexpr size_t kMaxCtsReorderFrames = 64;
 		bool _cts_extmap_enabled = false;
 		uint8_t _cts_extmap_id = 0;
-		std::map<int64_t, std::shared_ptr<MediaPacket>> _dts_ordered_frame_buffer;
+		std::map<uint32_t, CtsUnwrapState> _cts_unwrap_state;
+		std::map<uint32_t, std::multimap<int64_t, PendingCtsFrame>> _dts_ordered_frame_buffer;
 		H264BitstreamParser _h264_bitstream_parser;
 
 		// Track ID, Depacketizer
@@ -147,6 +189,50 @@ namespace pvd
 
 		// Guards _h26x_extradata_nalu and _sent_sequence_header
 		mutable std::mutex _sequence_header_lock;
+
+		// Bounded pre-SR startup queue when RtcpBasedTimestamp is enabled so the
+		// publisher's initial IDR keyframe and startup audio are not discarded
+		// while waiting for the first RTCP Sender Reports.
+		struct PendingPreSrFrame
+		{
+			uint32_t track_id = 0;
+			uint8_t payload_type = 0;
+			uint32_t rtp_timestamp = 0;
+			std::shared_ptr<ov::Data> bitstream;
+			cmn::BitstreamFormat bitstream_format = cmn::BitstreamFormat::Unknown;
+			cmn::PacketType packet_type = cmn::PacketType::Unknown;
+			bool cts_enabled = false;
+			std::optional<int32_t> cts;
+		};
+		static constexpr size_t kMaxPendingPreSrFrames = 256;
+		static constexpr size_t kMaxPreSrTimerDrainFramesPerTick = 32;
+		static constexpr size_t kMaxDeferredSrsPerTrack = 8;
+		static constexpr int64_t kDefaultPreSrTrackAlignWaitMs = 500;
+		static constexpr int kDefaultPreSrTimerPollMs = 50;
+		static constexpr int kFastPreSrTimerDrainMs = 1;
+		int64_t _pre_sr_track_align_wait_ms = kDefaultPreSrTrackAlignWaitMs;
+		std::atomic<int> _pre_sr_timer_poll_ms{kDefaultPreSrTimerPollMs};
+		std::atomic<bool> _pre_sr_decided{false};
+		std::atomic<bool> _pre_sr_stopped{false};
+		std::atomic<bool> _pre_sr_timer_scheduled{false};
+		std::mutex _pre_sr_buffer_lock;
+		bool _pre_sr_flushing = false;
+		bool _pre_sr_latched_snapshots = false;
+		bool _pre_sr_seeded_start = false;
+		std::chrono::steady_clock::time_point _first_pre_sr_frame_time{};
+		struct DeferredSrReport
+		{
+			uint32_t track_id = 0;
+			uint32_t msw = 0;
+			uint32_t lsw = 0;
+			uint32_t timestamp = 0;
+		};
+		std::deque<PendingPreSrFrame> _pending_pre_sr_frames;
+		std::map<uint32_t, std::deque<DeferredSrReport>> _deferred_pre_sr_reports;
+		std::set<uint32_t> _pending_pre_sr_track_ids;
+		std::set<uint32_t> _pre_sr_overflow_video_tracks;
+		std::set<uint32_t> _pre_sr_checked_video_tracks;
+		std::set<uint32_t> _pre_sr_video_tracks_needing_pli;
 
 		// RID to track ID mapping
 		// Key: "mid:rid" when the SDP a=mid identifier is available (disambiguates across m= sections with reused RIDs),

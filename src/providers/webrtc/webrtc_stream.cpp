@@ -90,18 +90,142 @@ namespace pvd
 		{
 			_nack_hold_ms = static_cast<uint32_t>(max_hold_ms);
 		}
-		if (config.GetRtcpBasedTimestamp() == false)
+		_rtcp_based_timestamp = config.GetRtcpBasedTimestamp();
+		if (_rtcp_based_timestamp == false)
 		{
 			SetRtpTimestampMethod(RtpTimestampCalculationMethod::SINGLE_DELTA);
+			_pre_sr_decided.store(true, std::memory_order_relaxed);
 		}
-		// else: leave as UNDER_DECISION so RTCP SR wait / auto-fallback logic runs
+		// else: leave as UNDER_DECISION so pre-SR buffering + RTCP SR wait runs
 
 		_request_info = request_info;
 	}
 
 	WebRTCStream::~WebRTCStream()
 	{
+		_pre_sr_stopped.store(true, std::memory_order_release);
 		logtt("WebRTCStream(%s/%d) is destroyed", GetName().CStr(), GetId());
+	}
+
+	ov::DelayQueue &WebRTCStream::GetPreSrDeadlineQueue()
+	{
+		// Shared across all WebRTC streams so no per-stream timer thread persists after startup.
+		// Initialized on first use (after the logger) so its thread joins before logger teardown.
+		static ov::DelayQueue queue{"PreSR"};
+		[[maybe_unused]] static const bool started = queue.Start();
+		return queue;
+	}
+
+	void WebRTCStream::SetPreSrTimeouts(int64_t track_align_wait_ms, int64_t sr_wait_timeout_ms, int timer_poll_ms)
+	{
+		{
+			std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
+			_pre_sr_track_align_wait_ms = std::max<int64_t>(0, track_align_wait_ms);
+		}
+		SetRtcpSrWaitTimeoutMs(std::max<int64_t>(0, sr_wait_timeout_ms));
+		_pre_sr_timer_poll_ms.store(std::max<int>(1, timer_poll_ms), std::memory_order_relaxed);
+	}
+
+	void WebRTCStream::EnsurePreSrTimerScheduled()
+	{
+		if (_pre_sr_stopped.load(std::memory_order_acquire) ||
+			_pre_sr_decided.load(std::memory_order_acquire))
+		{
+			return;
+		}
+
+		bool expected = false;
+		if (_pre_sr_timer_scheduled.compare_exchange_strong(expected, true, std::memory_order_acq_rel) == false)
+		{
+			return;
+		}
+
+		SchedulePreSrTimerCallback(_pre_sr_timer_poll_ms.load(std::memory_order_relaxed));
+	}
+
+	void WebRTCStream::SchedulePreSrTimerCallback(int delay_ms)
+	{
+		bool fast_continuation = (delay_ms <= kFastPreSrTimerDrainMs);
+		std::weak_ptr<pvd::Stream> weak_self = Stream::GetSharedPtr();
+		GetPreSrDeadlineQueue().Push(
+			[weak_self, fast_continuation](void *) -> ov::DelayQueueAction {
+				auto stream_base = weak_self.lock();
+				if (stream_base == nullptr)
+				{
+					return ov::DelayQueueAction::Stop;
+				}
+				return std::static_pointer_cast<WebRTCStream>(stream_base)->OnPreSrTimerTick(fast_continuation);
+			},
+			std::max<int>(1, delay_ms));
+	}
+
+	ov::DelayQueueAction WebRTCStream::OnPreSrTimerTick(bool fast_continuation)
+	{
+		if (_pre_sr_stopped.load(std::memory_order_acquire) ||
+			_pre_sr_decided.load(std::memory_order_acquire) ||
+			GetState() == Stream::State::STOPPED ||
+			GetState() == Stream::State::TERMINATED)
+		{
+			return ov::DelayQueueAction::Stop;
+		}
+
+		std::shared_lock<std::shared_mutex> stop_lock(_start_stop_lock, std::try_to_lock);
+		if (stop_lock.owns_lock() == false)
+		{
+			if (_pre_sr_stopped.load(std::memory_order_acquire) ||
+				GetState() == Stream::State::STOPPED ||
+				GetState() == Stream::State::TERMINATED)
+			{
+				return ov::DelayQueueAction::Stop;
+			}
+			return ov::DelayQueueAction::Repeat;
+		}
+
+		if (_pre_sr_stopped.load(std::memory_order_acquire) ||
+			GetState() == Stream::State::STOPPED ||
+			GetState() == Stream::State::TERMINATED)
+		{
+			return ov::DelayQueueAction::Stop;
+		}
+
+		bool should_flush = false;
+		{
+			std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
+			if (_pre_sr_decided.load(std::memory_order_relaxed))
+			{
+				return ov::DelayQueueAction::Stop;
+			}
+			if (_pre_sr_flushing == false && CanDrainPreSrFramesLocked(/*start_wait_timer=*/false) == true)
+			{
+				if (!_pre_sr_latched_snapshots)
+				{
+					_pre_sr_latched_snapshots = true;
+					LatchRtpStartupSnapshots();
+				}
+				_pre_sr_flushing = true;
+				should_flush = true;
+			}
+		}
+
+		if (should_flush)
+		{
+			bool completed = DrainPreSrFrames(/*bounded_for_timer=*/true);
+			if (completed)
+			{
+				return ov::DelayQueueAction::Stop;
+			}
+			if (!fast_continuation)
+			{
+				// Switch from the 50ms deadline poller to a 1ms continuation callback
+				// so remaining chunks drain at >= 32,000 frames/s while yielding to
+				// any other ready deadlines on GetPreSrDeadlineQueue().
+				SchedulePreSrTimerCallback(kFastPreSrTimerDrainMs);
+				return ov::DelayQueueAction::Stop;
+			}
+			return ov::DelayQueueAction::Repeat;
+		}
+
+		return ov::DelayQueueAction::Repeat;
 	}
 
 	bool WebRTCStream::Start()
@@ -399,6 +523,10 @@ namespace pvd
 
 		// Clock
 		RegisterRtpClock(track->GetId(), track->GetTimeBase().GetExpr());
+		if (_rtcp_based_timestamp == false)
+		{
+			SetRtpTimestampMethod(RtpTimestampCalculationMethod::SINGLE_DELTA);
+		}
 
 		return true;
 	}
@@ -738,8 +866,29 @@ namespace pvd
 	{
 		bool result;
 
+		_pre_sr_stopped.store(true, std::memory_order_release);
+
 		{
 			std::lock_guard<std::shared_mutex> lock(_start_stop_lock);
+
+			{
+				std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
+				_pending_pre_sr_frames.clear();
+				_deferred_pre_sr_reports.clear();
+				_pending_pre_sr_track_ids.clear();
+				_pre_sr_overflow_video_tracks.clear();
+				_pre_sr_checked_video_tracks.clear();
+				_pre_sr_video_tracks_needing_pli.clear();
+				_pre_sr_flushing = false;
+				_pre_sr_latched_snapshots = false;
+				_pre_sr_decided.store(true, std::memory_order_release);
+			}
+
+			{
+				std::lock_guard<std::mutex> cts_lock(_cts_reorder_lock);
+				_dts_ordered_frame_buffer.clear();
+				_cts_unwrap_state.clear();
+			}
 
 			if (GetState() == Stream::State::STOPPED || GetState() == Stream::State::TERMINATED)
 			{
@@ -761,7 +910,10 @@ namespace pvd
 				_srtp_transport->Stop();
 			}
 
-			_ice_port->DisconnectSession(_ice_session_id);
+			if (_ice_port != nullptr)
+			{
+				_ice_port->DisconnectSession(_ice_session_id);
+			}
 
 			ov::Node::Stop();
 
@@ -928,55 +1080,423 @@ namespace pvd
 		}
 #endif	// DEBUG
 
-		int64_t adjusted_timestamp;
-		if (AdjustRtpTimestamp(track_id, first_rtp_packet->Timestamp(), std::numeric_limits<uint32_t>::max(), adjusted_timestamp) == false)
-		{
-			// Prevents the stream from being deleted because there is no input data
-			MonitorInstance->IncreaseBytesIn(*Stream::GetSharedPtr(), bitstream->GetLength());
-			return;
-		}
-		
-		int64_t dts = adjusted_timestamp;
+		std::optional<int32_t> cts_opt;
 		if (cts_enabled == true)
 		{
-			auto cts_extension_opt = first_rtp_packet->GetExtension<int24_t>(_cts_extmap_id);
+			// CompositionTime is a 3-byte signed 24-bit big-endian integer
+			// (sizeof(uint24_t) == 3, whereas sizeof(int24_t) == 4).
+			auto cts_extension_opt = first_rtp_packet->GetExtension<uint24_t>(_cts_extmap_id);
 			if (cts_extension_opt.has_value() == true)
 			{
-				int32_t cts = cts_extension_opt.value();
-				dts = adjusted_timestamp - (cts * 90);
-				logtt("PTS(%" PRId64 ") CTS(%d) DTS(%" PRId64 ")", adjusted_timestamp, cts, dts);
+				cts_opt = static_cast<int32_t>(int24_t(static_cast<int32_t>(static_cast<uint32_t>(cts_extension_opt.value()))));
 			}
 			else
 			{
 				logte("CTS is enabled but not found in the packet");
 			}
 		}
-		
-		logtt("Payload Type(%d) Timestamp(%u) PTS(%" PRId64 ") Time scale(%f) Adjust Timestamp(%f)",
-			  first_rtp_packet->PayloadType(), first_rtp_packet->Timestamp(), adjusted_timestamp, track->GetTimeBase().GetExpr(), static_cast<double>(adjusted_timestamp) * track->GetTimeBase().GetExpr());
 
-		auto frame = std::make_shared<MediaPacket>(track->GetMediaType(),
-												   track->GetId(),
-												   bitstream,
-												   adjusted_timestamp,
-												   dts,
-												   -1LL,
-												   MediaPacketFlag::Unknown,
-												   bitstream_format,
-												   packet_type);
+		if (_pre_sr_stopped.load(std::memory_order_acquire))
+		{
+			return;
+		}
 
-		// Reorder frames in DTS order
+		if (_pre_sr_decided.load(std::memory_order_acquire) == false)
+		{
+			bool should_flush = false;
+			bool buffered = false;
+			{
+				std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
+				if (_pre_sr_stopped.load(std::memory_order_relaxed))
+				{
+					return;
+				}
+				if (_pre_sr_decided.load(std::memory_order_relaxed) == false)
+				{
+					buffered = true;
+					if (_pending_pre_sr_frames.empty() && !_pre_sr_latched_snapshots)
+					{
+						_first_pre_sr_frame_time = std::chrono::steady_clock::now();
+					}
+					_pending_pre_sr_track_ids.insert(track_id);
+					_pending_pre_sr_frames.push_back(PendingPreSrFrame{
+						track_id,
+						first_rtp_packet->PayloadType(),
+						first_rtp_packet->Timestamp(),
+						bitstream,
+						bitstream_format,
+						packet_type,
+						cts_enabled,
+						cts_opt});
+
+					if (_pending_pre_sr_frames.size() > kMaxPendingPreSrFrames)
+					{
+						auto dropped = std::move(_pending_pre_sr_frames.front());
+						_pending_pre_sr_frames.pop_front();
+						auto dropped_track = GetTrack(dropped.track_id);
+						if (dropped_track != nullptr && dropped_track->GetMediaType() == cmn::MediaType::Video)
+						{
+							_pre_sr_overflow_video_tracks.insert(dropped.track_id);
+						}
+						if (dropped.bitstream != nullptr)
+						{
+							MonitorInstance->IncreaseBytesIn(*Stream::GetSharedPtr(), dropped.bitstream->GetLength());
+						}
+					}
+
+					if (_pre_sr_flushing == false && CanDrainPreSrFramesLocked(/*start_wait_timer=*/true) == true)
+					{
+						if (!_pre_sr_latched_snapshots)
+						{
+							_pre_sr_latched_snapshots = true;
+							LatchRtpStartupSnapshots();
+						}
+						_pre_sr_flushing = true;
+						should_flush = true;
+					}
+				}
+			}
+
+			if (should_flush)
+			{
+				DrainPreSrFrames();
+			}
+			else if (buffered)
+			{
+				EnsurePreSrTimerScheduled();
+			}
+			if (buffered)
+			{
+				return;
+			}
+		}
+
+		int64_t cts_offset_tb = (cts_enabled && cts_opt.has_value()) ? (static_cast<int64_t>(cts_opt.value()) * 90LL) : 0LL;
+		EmitDepacketizedFrame(track,
+							  first_rtp_packet->PayloadType(),
+							  first_rtp_packet->Timestamp(),
+							  bitstream,
+							  bitstream_format,
+							  packet_type,
+							  cts_enabled,
+							  cts_offset_tb);
+	}
+
+	bool WebRTCStream::CanDrainPreSrFramesLocked(bool start_wait_timer)
+	{
+		if (_pending_pre_sr_frames.empty())
+		{
+			return false;
+		}
+
+		if (_pre_sr_latched_snapshots)
+		{
+			return true;
+		}
+
+		if (DecideRtpTimestampMethodIfReady(start_wait_timer) == false)
+		{
+			return false;
+		}
+
+		if (GetRtpTimestampMethod() == RtpTimestampCalculationMethod::WITH_RTCP_SR)
+		{
+			size_t expected_tracks = GetMediaTrackCount(cmn::MediaType::Video) + GetMediaTrackCount(cmn::MediaType::Audio);
+			if (expected_tracks > 1 && _pending_pre_sr_track_ids.size() < expected_tracks)
+			{
+				auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+									  std::chrono::steady_clock::now() - _first_pre_sr_frame_time)
+									  .count();
+				if (elapsed_ms < _pre_sr_track_align_wait_ms && _pending_pre_sr_frames.size() < kMaxPendingPreSrFrames)
+				{
+					return false;
+				}
+			}
+		}
+
+		return true;
+	}
+
+	void WebRTCStream::EnqueueDeferredSrLocked(uint32_t track_id, uint32_t msw, uint32_t lsw, uint32_t timestamp)
+	{
+		if (timestamp == 0xFFFFFFFF)
+		{
+			return;
+		}
+
+		auto &queue = _deferred_pre_sr_reports[track_id];
+		if (!queue.empty())
+		{
+			int32_t sr_delta = static_cast<int32_t>(timestamp - queue.back().timestamp);
+			if (sr_delta < 0)
+			{
+				return;
+			}
+		}
+
+		DeferredSrReport report{track_id, msw, lsw, timestamp};
+		if (queue.size() >= 2 &&
+			static_cast<int32_t>(timestamp - queue[queue.size() - 2].timestamp) >= 0)
+		{
+			queue.back() = report;
+			return;
+		}
+
+		if (queue.size() < kMaxDeferredSrsPerTrack)
+		{
+			queue.push_back(report);
+		}
+		else
+		{
+			queue.back() = report;
+		}
+	}
+
+	bool WebRTCStream::DrainPreSrFrames(bool bounded_for_timer)
+	{
+		struct SeedCandidate
+		{
+			uint32_t track_id = 0;
+			uint32_t rtp_timestamp = 0;
+			bool cts_enabled = false;
+			std::optional<int32_t> cts;
+		};
+
+		bool completed = false;
+		std::set<uint32_t> video_tracks_needing_pli;
+		std::map<uint32_t, std::deque<DeferredSrReport>> deferred_srs;
+
+		while (true)
+		{
+			std::deque<PendingPreSrFrame> batch;
+			std::vector<SeedCandidate> seed_candidates;
+			std::set<uint32_t> overflow_tracks;
+			std::set<uint32_t> checked_video_tracks;
+			{
+				std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
+				if (_pre_sr_stopped.load(std::memory_order_acquire) || _pending_pre_sr_frames.empty())
+				{
+					_pending_pre_sr_frames.clear();
+					_pending_pre_sr_track_ids.clear();
+					_pre_sr_overflow_video_tracks.clear();
+					_pre_sr_checked_video_tracks.clear();
+					video_tracks_needing_pli.swap(_pre_sr_video_tracks_needing_pli);
+					deferred_srs.swap(_deferred_pre_sr_reports);
+					_pre_sr_flushing = false;
+					_pre_sr_decided.store(true, std::memory_order_release);
+					completed = true;
+					break;
+				}
+
+				if (_pre_sr_seeded_start == false)
+				{
+					_pre_sr_seeded_start = true;
+					seed_candidates.reserve(_pending_pre_sr_frames.size());
+					for (const auto &pending : _pending_pre_sr_frames)
+					{
+						seed_candidates.push_back(
+							SeedCandidate{pending.track_id, pending.rtp_timestamp, pending.cts_enabled, pending.cts});
+					}
+				}
+
+				if (bounded_for_timer && _pending_pre_sr_frames.size() > kMaxPreSrTimerDrainFramesPerTick)
+				{
+					for (size_t i = 0; i < kMaxPreSrTimerDrainFramesPerTick; ++i)
+					{
+						batch.push_back(std::move(_pending_pre_sr_frames.front()));
+						_pending_pre_sr_frames.pop_front();
+					}
+				}
+				else
+				{
+					batch.swap(_pending_pre_sr_frames);
+				}
+
+				overflow_tracks.swap(_pre_sr_overflow_video_tracks);
+				checked_video_tracks = _pre_sr_checked_video_tracks;
+			}
+
+			if (!seed_candidates.empty())
+			{
+				if (GetRtpTimestampMethod() == RtpTimestampCalculationMethod::WITH_RTCP_SR &&
+					GetTimestampMode() != TimestampMode::Original)
+				{
+					std::optional<int64_t> min_start_us;
+					for (const auto &cand : seed_candidates)
+					{
+						auto pts_us = PeekRtpTimestampUs(cand.track_id, cand.rtp_timestamp);
+						if (pts_us.has_value() == false)
+						{
+							continue;
+						}
+						int64_t cts_us = (cand.cts_enabled && cand.cts.has_value())
+											 ? (static_cast<int64_t>(cand.cts.value()) * 1000LL)
+											 : 0LL;
+						int64_t candidate_us = std::min(*pts_us, *pts_us - cts_us);
+						if (!min_start_us.has_value() || candidate_us < *min_start_us)
+						{
+							min_start_us = candidate_us;
+						}
+					}
+					if (min_start_us.has_value())
+					{
+						SeedStartTimestampUsIfUnset(*min_start_us);
+					}
+				}
+			}
+
+			std::set<uint32_t> batch_plis;
+			for (const auto &item : batch)
+			{
+				if (_pre_sr_stopped.load(std::memory_order_acquire))
+				{
+					break;
+				}
+
+				auto track = GetTrack(item.track_id);
+				if (track == nullptr)
+				{
+					continue;
+				}
+
+				if (track->GetMediaType() == cmn::MediaType::Video &&
+					overflow_tracks.count(item.track_id) > 0 &&
+					checked_video_tracks.insert(item.track_id).second == true)
+				{
+					if (IsKeyframe(track->GetCodecId(), item.bitstream) == false)
+					{
+						batch_plis.insert(item.track_id);
+					}
+				}
+
+				int64_t cts_offset_tb = (item.cts_enabled && item.cts.has_value())
+											? (static_cast<int64_t>(item.cts.value()) * 90LL)
+											: 0LL;
+				EmitDepacketizedFrame(track,
+									  item.payload_type,
+									  item.rtp_timestamp,
+									  item.bitstream,
+									  item.bitstream_format,
+									  item.packet_type,
+									  item.cts_enabled,
+									  cts_offset_tb);
+			}
+
+			for (uint32_t overflow_tid : overflow_tracks)
+			{
+				if (checked_video_tracks.count(overflow_tid) == 0)
+				{
+					batch_plis.insert(overflow_tid);
+				}
+			}
+
+			{
+				std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
+				if (_pre_sr_stopped.load(std::memory_order_acquire))
+				{
+					_pending_pre_sr_frames.clear();
+					_deferred_pre_sr_reports.clear();
+					_pending_pre_sr_track_ids.clear();
+					_pre_sr_overflow_video_tracks.clear();
+					_pre_sr_checked_video_tracks.clear();
+					_pre_sr_video_tracks_needing_pli.clear();
+					_pre_sr_flushing = false;
+					_pre_sr_decided.store(true, std::memory_order_release);
+					completed = true;
+					break;
+				}
+
+				_pre_sr_checked_video_tracks.insert(checked_video_tracks.begin(), checked_video_tracks.end());
+				_pre_sr_video_tracks_needing_pli.insert(batch_plis.begin(), batch_plis.end());
+
+				if (_pending_pre_sr_frames.empty())
+				{
+					_pending_pre_sr_track_ids.clear();
+					_pre_sr_overflow_video_tracks.clear();
+					_pre_sr_checked_video_tracks.clear();
+					video_tracks_needing_pli.swap(_pre_sr_video_tracks_needing_pli);
+					deferred_srs.swap(_deferred_pre_sr_reports);
+					_pre_sr_flushing = false;
+					_pre_sr_decided.store(true, std::memory_order_release);
+					completed = true;
+					break;
+				}
+
+				if (bounded_for_timer)
+				{
+					// Release _pre_sr_flushing between bounded timer chunks while
+					// keeping _pre_sr_decided false so high-rate incoming RTP can
+					// immediately drain remaining frames in strict FIFO order on
+					// the stream's media thread, while a 1ms continuation callback
+					// handles silent/low-rate streams.
+					_pre_sr_flushing = false;
+					completed = false;
+					break;
+				}
+			}
+		}
+
+		if (completed && !_pre_sr_stopped.load(std::memory_order_acquire))
+		{
+			for (const auto &[tid, reports] : deferred_srs)
+			{
+				[[maybe_unused]] uint32_t unused_tid = tid;
+				for (const auto &rep : reports)
+				{
+					UpdateSenderReportTimestamp(rep.track_id, rep.msw, rep.lsw, rep.timestamp);
+				}
+			}
+			if (_rtp_rtcp != nullptr)
+			{
+				for (uint32_t tid : video_tracks_needing_pli)
+				{
+					_rtp_rtcp->SendPLI(tid);
+				}
+			}
+		}
+
+		return completed;
+	}
+
+	void WebRTCStream::EmitDepacketizedFrame(const std::shared_ptr<const MediaTrack> &track,
+											 uint8_t payload_type,
+											 uint32_t rtp_timestamp,
+											 const std::shared_ptr<ov::Data> &bitstream,
+											 cmn::BitstreamFormat bitstream_format,
+											 cmn::PacketType packet_type,
+											 bool cts_enabled,
+											 int64_t cts_offset_tb)
+	{
+		// Reorder CTS frames by unwrapped raw decode timestamp BEFORE applying
+		// SR timestamp adjustment/slewing so slewing runs in monotonic decode
+		// order and multimap insertion never drops colliding frames.
 		if (cts_enabled == true)
 		{
 			std::vector<std::shared_ptr<MediaPacket>> frames_to_send;
+			uint64_t dropped_bytes = 0;
 			{
-				// Guards the DTS reorder buffer and the H264 parser only.
 				std::lock_guard<std::mutex> lock(_cts_reorder_lock);
 
-				// PTS order to DTS order
-				// Q and Flush (if slice type is I or P)
-				_dts_ordered_frame_buffer.emplace(dts, frame);
+				auto &unwrap = _cts_unwrap_state[track->GetId()];
+				if (!unwrap.initialized)
+				{
+					unwrap.last_rtp_timestamp = rtp_timestamp;
+					unwrap.extended_rtp_timestamp = static_cast<int64_t>(rtp_timestamp);
+					unwrap.initialized = true;
+				}
+				else
+				{
+					int32_t rtp_delta = static_cast<int32_t>(rtp_timestamp - unwrap.last_rtp_timestamp);
+					unwrap.extended_rtp_timestamp += rtp_delta;
+					unwrap.last_rtp_timestamp = rtp_timestamp;
+				}
 
+				int64_t raw_dts = unwrap.extended_rtp_timestamp - cts_offset_tb;
+				auto &reorder_buf = _dts_ordered_frame_buffer[track->GetId()];
+				reorder_buf.emplace(raw_dts,
+									PendingCtsFrame{payload_type, rtp_timestamp, cts_offset_tb, bitstream, bitstream_format, packet_type});
+
+				bool should_flush = (reorder_buf.size() >= kMaxCtsReorderFrames);
 				switch (bitstream_format)
 				{
 					case cmn::BitstreamFormat::H264_ANNEXB:
@@ -984,24 +1504,65 @@ namespace pvd
 						if (_h264_bitstream_parser.Parse(bitstream) == true)
 						{
 							auto last_slice_type = _h264_bitstream_parser.GetLastSliceType();
+							logtt("Timestamp(%u) RawDTS(%" PRId64 ") Slice Type(%d)",
+								  rtp_timestamp,
+								  raw_dts,
+								  last_slice_type.has_value() ? static_cast<int>(last_slice_type.value()) : -1);
 
-							logtt("PTS(%" PRId64 ") DTS(%" PRId64 ") Slice Type(%d)", adjusted_timestamp, dts, last_slice_type.has_value()?static_cast<int>(last_slice_type.value()):-1);
-
-							if (last_slice_type.has_value() == true && last_slice_type.value() != H264SliceType::B)
+							if (last_slice_type.has_value() && last_slice_type.value() != H264SliceType::B)
 							{
-								// Flush All
-								for (auto &buffered : _dts_ordered_frame_buffer)
-								{
-									frames_to_send.push_back(buffered.second);
-								}
-								_dts_ordered_frame_buffer.clear();
+								should_flush = true;
 							}
 						}
 						break;
 					}
 					default:
+						should_flush = true;
 						break;
 				}
+
+				if (should_flush)
+				{
+					for (auto &[dts_key, pending] : reorder_buf)
+					{
+						int64_t adjusted_pts = 0;
+						int64_t adjusted_dts = 0;
+						if (AdjustRtpTimestamp(track->GetId(), pending.rtp_timestamp, std::numeric_limits<uint32_t>::max(),
+											   adjusted_pts, adjusted_dts, pending.cts_offset_tb,
+											   /*allow_non_monotonic_pts=*/true) == false)
+						{
+							if (pending.bitstream != nullptr)
+							{
+								dropped_bytes += pending.bitstream->GetLength();
+							}
+							continue;
+						}
+
+						logtt("Payload Type(%d) Timestamp(%u) PTS(%" PRId64 ") DTS(%" PRId64 ") Time scale(%f) Adjust Timestamp(%f)",
+							  pending.payload_type,
+							  pending.rtp_timestamp,
+							  adjusted_pts,
+							  adjusted_dts,
+							  track->GetTimeBase().GetExpr(),
+							  static_cast<double>(adjusted_pts) * track->GetTimeBase().GetExpr());
+
+						frames_to_send.push_back(std::make_shared<MediaPacket>(track->GetMediaType(),
+																			   track->GetId(),
+																			   pending.bitstream,
+																			   adjusted_pts,
+																			   adjusted_dts,
+																			   -1LL,
+																			   MediaPacketFlag::Unknown,
+																			   pending.bitstream_format,
+																			   pending.packet_type));
+					}
+					reorder_buf.clear();
+				}
+			}
+
+			if (dropped_bytes > 0)
+			{
+				MonitorInstance->IncreaseBytesIn(*Stream::GetSharedPtr(), dropped_bytes);
 			}
 
 			// Send outside the lock; OnFrame takes other locks and calls SendFrame.
@@ -1013,6 +1574,30 @@ namespace pvd
 			return;
 		}
 
+		int64_t adjusted_pts = 0;
+		int64_t adjusted_dts = 0;
+		if (AdjustRtpTimestamp(track->GetId(), rtp_timestamp, std::numeric_limits<uint32_t>::max(),
+							   adjusted_pts, adjusted_dts, 0, false) == false)
+		{
+			if (bitstream != nullptr)
+			{
+				MonitorInstance->IncreaseBytesIn(*Stream::GetSharedPtr(), bitstream->GetLength());
+			}
+			return;
+		}
+
+		logtt("Payload Type(%d) Timestamp(%u) PTS(%" PRId64 ") DTS(%" PRId64 ") Time scale(%f) Adjust Timestamp(%f)",
+			  payload_type, rtp_timestamp, adjusted_pts, adjusted_dts, track->GetTimeBase().GetExpr(), static_cast<double>(adjusted_pts) * track->GetTimeBase().GetExpr());
+
+		auto frame = std::make_shared<MediaPacket>(track->GetMediaType(),
+												   track->GetId(),
+												   bitstream,
+												   adjusted_pts,
+												   adjusted_dts,
+												   -1LL,
+												   MediaPacketFlag::Unknown,
+												   bitstream_format,
+												   packet_type);
 		OnFrame(track, frame);
 	}
 
@@ -1186,6 +1771,54 @@ namespace pvd
 				return;
 			}
 
+			if (_pre_sr_stopped.load(std::memory_order_acquire))
+			{
+				return;
+			}
+
+			if (_pre_sr_decided.load(std::memory_order_acquire) == false)
+			{
+				bool should_flush = false;
+				bool handled_under_pre_lock = false;
+				{
+					std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
+					if (_pre_sr_stopped.load(std::memory_order_relaxed))
+					{
+						return;
+					}
+					if (_pre_sr_decided.load(std::memory_order_relaxed) == false)
+					{
+						handled_under_pre_lock = true;
+						if (_pre_sr_flushing || _pre_sr_latched_snapshots)
+						{
+							// Startup drain has latched its snapshot: coalesce
+							// subsequent SR updates per track until all buffered
+							// startup frames finish converting.
+							EnqueueDeferredSrLocked(track_id.value(), sr->GetMsw(), sr->GetLsw(), sr->GetTimestamp());
+						}
+						else
+						{
+							UpdateSenderReportTimestamp(track_id.value(), sr->GetMsw(), sr->GetLsw(), sr->GetTimestamp());
+							if (CanDrainPreSrFramesLocked(/*start_wait_timer=*/false) == true)
+							{
+								_pre_sr_latched_snapshots = true;
+								LatchRtpStartupSnapshots();
+								_pre_sr_flushing = true;
+								should_flush = true;
+							}
+						}
+					}
+				}
+				if (should_flush)
+				{
+					DrainPreSrFrames();
+				}
+				if (handled_under_pre_lock)
+				{
+					return;
+				}
+			}
+
 			UpdateSenderReportTimestamp(track_id.value(), sr->GetMsw(), sr->GetLsw(), sr->GetTimestamp());
 		}
 	}
@@ -1197,6 +1830,11 @@ namespace pvd
 		if (ov::Node::GetNodeState() != ov::Node::NodeState::Started)
 		{
 			logtt("Node has not started, so the received data has been canceled.");
+			return false;
+		}
+
+		if (_ice_port == nullptr)
+		{
 			return false;
 		}
 

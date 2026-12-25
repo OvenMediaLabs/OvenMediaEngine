@@ -153,9 +153,18 @@ namespace pvd
 
 		// For RTP
 		void RegisterRtpClock(uint32_t track_id, double clock_rate);
+		void LatchRtpStartupSnapshots();
+		void ClearRtpClocks();
 		void UpdateSenderReportTimestamp(uint32_t track_id, uint32_t msw, uint32_t lsw, uint32_t timestamp);
+		bool DecideRtpTimestampMethodIfReady(bool start_wait_timer = true);
+		std::optional<int64_t> PeekRtpTimestampUs(uint32_t track_id, uint32_t rtp_timestamp);
+		void SeedStartTimestampUsIfUnset(int64_t start_timestamp_us);
 		bool AdjustRtpTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp, int64_t &adjusted_timestamp);
-		int64_t AdjustTimestampByDelta(uint32_t track_id, int64_t timestamp, int64_t max_timestamp);
+		bool AdjustRtpTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp,
+								int64_t &adjusted_pts, int64_t &adjusted_dts,
+								int64_t cts_offset_tb, bool allow_non_monotonic_pts = false);
+		int64_t AdjustTimestampByDelta(uint32_t track_id, int64_t timestamp, int64_t max_timestamp,
+									   int64_t initial_timestamp = 0, bool allow_non_monotonic_pts = false);
 
 		int64_t GetBaseTimestamp(uint32_t track_id);
 		
@@ -168,16 +177,33 @@ namespace pvd
 			WITH_RTCP_SR
 		};
 
-		void SetRtpTimestampMethod(RtpTimestampCalculationMethod method) { _rtp_timestamp_method = method; }
-
-		inline int64_t Rescale(int64_t value, int64_t to_timescale, int64_t from_timescale) 
+		void SetRtpTimestampMethod(RtpTimestampCalculationMethod method)
 		{
-			return ((value / from_timescale) * to_timescale) + (((value % from_timescale) * to_timescale + (from_timescale / 2)) / from_timescale);
+			ov::ScopedLock lock(_source_stream_timestamp_mutex);
+			_rtp_timestamp_method = method;
+			_rtp_timestamp_method_fixed = (method != RtpTimestampCalculationMethod::UNDER_DECISION);
+		}
+		RtpTimestampCalculationMethod GetRtpTimestampMethod() const
+		{
+			ov::ScopedLock lock(_source_stream_timestamp_mutex);
+			return _rtp_timestamp_method;
+		}
+		void SetRtcpSrWaitTimeoutMs(int64_t timeout_ms)
+		{
+			ov::ScopedLock lock(_source_stream_timestamp_mutex);
+			_rtcp_sr_wait_timeout_ms = timeout_ms;
+		}
+
+		inline int64_t Rescale(int64_t value, int64_t to_timescale, int64_t from_timescale)
+		{
+			int64_t half = (value >= 0) ? (from_timescale / 2) : -(from_timescale / 2);
+			return ((value / from_timescale) * to_timescale) + (((value % from_timescale) * to_timescale + half) / from_timescale);
 		}
 
 	private:
 		void ResetSourceStreamTimestamp();
-		int64_t GetDeltaTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp) OV_REQUIRES(_source_stream_timestamp_mutex);
+		int64_t GetDeltaTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp,
+								  bool allow_non_monotonic_pts = false) OV_REQUIRES(_source_stream_timestamp_mutex);
 		void UpdateReconnectTimeToBasetime();
 
 		// Config hints registered by UpdatePacketConfigHint(), attached per packet in SendFrame()
@@ -190,6 +216,7 @@ namespace pvd
 		// TrackID : Timestamp(us)
 		// For the by delta update method
 		std::map<uint32_t, int64_t>			_source_timestamp_map OV_GUARDED_BY(_source_stream_timestamp_mutex);
+		std::map<uint32_t, int64_t>			_delta_timestamp_tb_map OV_GUARDED_BY(_source_stream_timestamp_mutex);
 
 		// For the by base timestamp method
 		std::map<uint32_t, int64_t>			_last_timestamp_us_map OV_GUARDED_BY(_source_stream_timestamp_mutex);
@@ -211,10 +238,12 @@ namespace pvd
 		std::shared_ptr<ov::Url> _requested_url = nullptr;
 		std::shared_ptr<ov::Url> _final_url = nullptr;
 
-		RtpTimestampCalculationMethod _rtp_timestamp_method = RtpTimestampCalculationMethod::UNDER_DECISION;
+		RtpTimestampCalculationMethod _rtp_timestamp_method OV_GUARDED_BY(_source_stream_timestamp_mutex) = RtpTimestampCalculationMethod::UNDER_DECISION;
+		bool _rtp_timestamp_method_fixed OV_GUARDED_BY(_source_stream_timestamp_mutex) = false;
+		int64_t _rtcp_sr_wait_timeout_ms OV_GUARDED_BY(_source_stream_timestamp_mutex) = 3000;
 
 		LipSyncClock 						_rtp_lip_sync_clock;
-		ov::StopWatch						_first_rtp_received_time;
+		ov::StopWatch						_first_rtp_received_time OV_GUARDED_BY(_source_stream_timestamp_mutex);
 
 		mutable ov::Mutex _source_stream_timestamp_mutex;
 

@@ -114,6 +114,7 @@ namespace pvd
 			ov::LockGuard lock(_connection_lock);
 			_connection_ready = false;
 			Release();
+			_rtsp_demuxer = RtspDemuxer();
 		}
 
 		_curr_url = url;
@@ -176,6 +177,7 @@ namespace pvd
 
 		RequestStop();
 		Release();
+		_rtsp_demuxer = RtspDemuxer();
 
 		ov::Node::Stop();
 
@@ -388,6 +390,7 @@ namespace pvd
 
 		int interleaved_channel = 0;
 
+		ClearRtpClocks();
 		_rtp_rtcp = std::make_shared<RtpRtcp>(RtpRtcpInterface::GetSharedPtr());
 
 		auto media_desc_list = _sdp.GetMediaList();
@@ -629,7 +632,14 @@ namespace pvd
 				}
 			}
 
-			AddTrack(track);
+			if (GetTrack(track->GetId()) != nullptr)
+			{
+				ChangeTrack(track);
+			}
+			else
+			{
+				AddTrack(track);
+			}
 
 			// Some RTSP servers ignore the ssrc of SETUP, so they use an interleaved channel instead.
 			RtpRtcp::RtpTrackIdentifier rtp_track_id(track->GetId());
