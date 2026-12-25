@@ -557,7 +557,8 @@ namespace pvd
 			}
 		}
 
-		if ((GetMediaTrackCount(cmn::MediaType::Video) + GetMediaTrackCount(cmn::MediaType::Audio)) == 1)
+		if (GetTimestampMode() != TimestampMode::Original &&
+			(GetMediaTrackCount(cmn::MediaType::Video) + GetMediaTrackCount(cmn::MediaType::Audio)) == 1)
 		{
 			logti("Since this stream has a single track, it computes PTS alone without RTCP SR.");
 			_rtp_timestamp_method = RtpTimestampCalculationMethod::SINGLE_DELTA;
@@ -615,7 +616,7 @@ namespace pvd
 
 	void Stream::SeedStartTimestampUsIfUnset(int64_t start_timestamp_us)
 	{
-		if (start_timestamp_us < 0)
+		if (start_timestamp_us < 0 || GetTimestampMode() == TimestampMode::Original)
 		{
 			return;
 		}
@@ -629,31 +630,41 @@ namespace pvd
 
 	bool Stream::AdjustRtpTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp, int64_t &adjusted_timestamp)
 	{
+		int64_t adjusted_dts = 0;
+		return AdjustRtpTimestamp(track_id, timestamp, max_timestamp, adjusted_timestamp, adjusted_dts, /*cts_offset_tb=*/0, /*allow_non_monotonic_pts=*/false);
+	}
+
+	bool Stream::AdjustRtpTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp,
+									int64_t &adjusted_pts, int64_t &adjusted_dts,
+									int64_t cts_offset_tb, bool allow_non_monotonic_pts)
+	{
 		if (DecideRtpTimestampMethodIfReady(/*start_wait_timer=*/true) == false)
 		{
 			return false;
 		}
 
-		RtpTimestampCalculationMethod method = RtpTimestampCalculationMethod::UNDER_DECISION;
-		{
-			ov::ScopedLock lock(_source_stream_timestamp_mutex);
-			method = _rtp_timestamp_method;
-		}
-
+		RtpTimestampCalculationMethod method = GetRtpTimestampMethod();
 		if (method == RtpTimestampCalculationMethod::WITH_RTCP_SR)
 		{
-			auto pts_base = _rtp_lip_sync_clock.CalcPTS(track_id, static_cast<uint32_t>(timestamp));
+			auto pts_base = _rtp_lip_sync_clock.CalcPTS(track_id, static_cast<uint32_t>(timestamp), allow_non_monotonic_pts);
 			if (pts_base.has_value() == false)
 			{
 				return false;
 			}
 
 			int64_t pts = static_cast<int64_t>(pts_base.value());
-			adjusted_timestamp = AdjustTimestampByBase(track_id, pts, pts, max_timestamp);
+			int64_t dts = std::max<int64_t>(0, pts - cts_offset_tb);
+			// LipSyncClock already unwraps 32-bit RTP timestamps into monotonic
+			// 64-bit ticks, so disable 32-bit wraparound guessing here.
+			AdjustTimestampByBase(track_id, pts, dts, std::numeric_limits<int64_t>::max());
+			adjusted_pts = pts;
+			adjusted_dts = dts;
 		}
 		else if (method == RtpTimestampCalculationMethod::SINGLE_DELTA)
 		{
-			adjusted_timestamp = AdjustTimestampByDelta(track_id, timestamp, max_timestamp);
+			int64_t initial_pts = std::max<int64_t>(0, cts_offset_tb);
+			adjusted_pts = AdjustTimestampByDelta(track_id, timestamp, max_timestamp, initial_pts);
+			adjusted_dts = adjusted_pts - cts_offset_tb;
 		}
 		else
 		{
@@ -726,26 +737,6 @@ namespace pvd
 		// 3. Calculate PTS/DTS (base_timestamp + (pts - start_timestamp))
 		int64_t final_pts_tb	 = base_ts_tb + (pts - start_timestamp_tb);
 		int64_t final_dts_tb	 = base_ts_tb + (dts - start_timestamp_tb);
-
-		// If a second track's initial NTP-anchored packet precedes _start_timestamp_us
-		// in zero-based mode, re-anchor _start_timestamp_us earlier so no track emits
-		// negative PTS/DTS downstream while preserving cross-track sync.
-		if (_base_timestamp_us == 0 &&
-			_last_origin_ts_map[1].find(track_id) == _last_origin_ts_map[1].end() &&
-			(final_dts_tb < 0 || final_pts_tb < 0))
-		{
-			int64_t min_tb = std::min(pts, dts);
-			int64_t candidate_start_us = Rescale(min_tb, us_scale, track_scale);
-			if (candidate_start_us >= 0 &&
-				candidate_start_us < _start_timestamp_us &&
-				(_start_timestamp_us - candidate_start_us) <= (kClockReanchorThresholdMs * 1000))
-			{
-				_start_timestamp_us = candidate_start_us;
-				start_timestamp_tb = Rescale(_start_timestamp_us, track_scale, us_scale);
-				final_pts_tb = std::max<int64_t>(0, base_ts_tb + (pts - start_timestamp_tb));
-				final_dts_tb = std::max<int64_t>(0, base_ts_tb + (dts - start_timestamp_tb));
-			}
-		}
 
 		// 4. Check wrap around and adjust PTS/DTS
 
@@ -847,7 +838,7 @@ namespace pvd
 	}
 
 	// This is a method of generating a PTS with an increment value (delta) when it cannot be used as a PTS because the start value of the timestamp is random like the RTP timestamp.
-	int64_t Stream::AdjustTimestampByDelta(uint32_t track_id, int64_t timestamp, int64_t max_timestamp)
+	int64_t Stream::AdjustTimestampByDelta(uint32_t track_id, int64_t timestamp, int64_t max_timestamp, int64_t initial_timestamp)
 	{
 		ov::ScopedLock lock(_source_stream_timestamp_mutex);
 
@@ -855,7 +846,7 @@ namespace pvd
 
 		if (_last_timestamp_us_map.find(track_id) == _last_timestamp_us_map.end())
 		{
-			curr_timestamp = 0;
+			curr_timestamp = initial_timestamp;
 		}
 		else
 		{

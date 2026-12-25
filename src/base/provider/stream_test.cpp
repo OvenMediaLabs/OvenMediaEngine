@@ -164,7 +164,7 @@ TEST(LipSyncClockTest, HandlesZeroRtpTimestampAnd32BitWrapBetweenSrAndRtp)
 	auto w1 = wrap_clock.CalcPTS(1, 0x00000100u + 3000u);
 	ASSERT_TRUE(w0.has_value());
 	ASSERT_TRUE(w1.has_value());
-	EXPECT_EQ(*w0, 3600ULL * 90000ULL + 512ULL);
+	EXPECT_EQ(*w0, 3991334000ULL * 90000ULL + 512ULL);
 	EXPECT_EQ(*w1 - *w0, 3000u);
 }
 
@@ -185,32 +185,35 @@ TEST(LipSyncClockTest, PreservesExactQ32PrecisionAndMonotonicityUnderBackwardSrJ
 	auto a0 = clock.CalcPTS(2, 50000u);
 	ASSERT_TRUE(v0.has_value());
 	ASSERT_TRUE(a0.has_value());
+	EXPECT_EQ(*v0, static_cast<uint64_t>(kNtpSec) * 90000ULL);
 
-	// Convert both to microseconds: audio must be +40,000 us relative to video.
-	int64_t v0_us = static_cast<int64_t>(*v0) * 1000000LL / 90000LL;
-	int64_t a0_us = static_cast<int64_t>(*a0) * 1000000LL / 48000LL;
-	EXPECT_NEAR(a0_us - v0_us, 40000, 15);
+	// Convert difference to microseconds using relative offset to verify sub-ms precision.
+	int64_t v0_rel_us = static_cast<int64_t>(*v0 - static_cast<uint64_t>(kNtpSec) * 90000ULL) * 1000000LL / 90000LL;
+	int64_t a0_rel_us = static_cast<int64_t>(*a0 - static_cast<uint64_t>(kNtpSec) * 48000ULL) * 1000000LL / 48000LL;
+	EXPECT_NEAR(a0_rel_us - v0_rel_us, 40000, 15);
 
-	// Next audio SR advances RTP by +960 (20ms) while NTP only advances +5ms (-15ms backward jitter).
-	constexpr uint32_t kLsw45Ms = static_cast<uint32_t>((45ULL << 32) / 1000ULL);
-	ASSERT_TRUE(clock.UpdateSenderReportTime(2, kNtpSec, kLsw45Ms, 50960u));
-
-	// Even if SR slewed back by 25ms (> 20ms packet step), PTS must never move backwards.
+	// Next audio SR advances RTP by +1920 (40ms) while NTP slews backwards (-5ms relative to a0, -45ms drift).
 	constexpr uint32_t kLsw35Ms = static_cast<uint32_t>((35ULL << 32) / 1000ULL);
 	ASSERT_TRUE(clock.UpdateSenderReportTime(2, kNtpSec, kLsw35Ms, 51920u));
 	auto a1 = clock.CalcPTS(2, 50960u);
-	ASSERT_TRUE(a1.has_value());
-	EXPECT_GE(*a1, *a0);
-
 	auto a2 = clock.CalcPTS(2, 51920u);
 	auto a3 = clock.CalcPTS(2, 52880u);
+	auto a4 = clock.CalcPTS(2, 53840u);
+	auto a5 = clock.CalcPTS(2, 54800u);
+	ASSERT_TRUE(a1.has_value());
 	ASSERT_TRUE(a2.has_value());
 	ASSERT_TRUE(a3.has_value());
-	EXPECT_GE(*a2, *a1);
+	ASSERT_TRUE(a4.has_value());
+	ASSERT_TRUE(a5.has_value());
+	// Forward RTP progression must remain strictly monotonic while slewing to the new SR offset.
+	EXPECT_GT(*a1, *a0);
+	EXPECT_GT(*a2, *a1);
 	EXPECT_GT(*a3, *a2);
+	EXPECT_GT(*a4, *a3);
+	EXPECT_GT(*a5, *a4);
 }
 
-TEST(ProviderStreamClockTest, AdjustRtpTimestampKeepsCrossTrackPtsNonNegative)
+TEST(ProviderStreamClockTest, SeededStartOriginKeepsZeroBasedCrossTrackPtsExactWithoutDiscontinuity)
 {
 	RtpSyncTestStream stream;
 	stream.AddTrack(MakeTrack(1, cmn::MediaType::Video, 90000));
@@ -223,21 +226,61 @@ TEST(ProviderStreamClockTest, AdjustRtpTimestampKeepsCrossTrackPtsNonNegative)
 	stream.UpdateSenderReportTimestamp(1, kNtpSec, 0u, 90000u);
 	stream.UpdateSenderReportTimestamp(2, kNtpSec, kLsw40Ms, 48000u);
 
-	// Audio packet (+40ms NTP) arrives before video frame (0ms NTP).
-	// Without re-anchoring _start_timestamp_us, video frame 0 got negative PTS (-3600).
+	// Pre-seed common origin from the minimum across buffered tracks before emitting packet 0.
+	auto v_peek = stream.PeekRtpTimestampUs(1, 90000u);
+	auto a_peek = stream.PeekRtpTimestampUs(2, 48000u);
+	ASSERT_TRUE(v_peek.has_value());
+	ASSERT_TRUE(a_peek.has_value());
+	stream.SeedStartTimestampUsIfUnset(std::min(*v_peek, *a_peek));
+
+	// Emit audio (+40ms) first, then video (+0ms), then audio (+60ms): zero discontinuity!
 	int64_t audio_pts_0 = -1;
-	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 48000, std::numeric_limits<uint32_t>::max(), audio_pts_0));
-	EXPECT_EQ(audio_pts_0, 0);
-
 	int64_t video_pts_0 = -1;
-	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 90000, std::numeric_limits<uint32_t>::max(), video_pts_0));
-	EXPECT_GE(video_pts_0, 0);
-
-	// Subsequent packets on both tracks are strictly positive and NTP-aligned (+60ms audio vs +33.33ms video).
 	int64_t audio_pts_1 = -1;
-	int64_t video_pts_1 = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 48000, std::numeric_limits<uint32_t>::max(), audio_pts_0));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 90000, std::numeric_limits<uint32_t>::max(), video_pts_0));
 	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 48960, std::numeric_limits<uint32_t>::max(), audio_pts_1));
-	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 93000, std::numeric_limits<uint32_t>::max(), video_pts_1));
-	EXPECT_NEAR(audio_pts_1, 2880, 2);  // 60ms at 48kHz
-	EXPECT_NEAR(video_pts_1, 3000, 2);  // 33.33ms at 90kHz
+
+	EXPECT_NEAR(audio_pts_0, 1920, 2);
+	EXPECT_EQ(video_pts_0, 0);
+	EXPECT_NEAR(audio_pts_1 - audio_pts_0, 960, 1);  // exact +20ms step, no 60ms jump
+}
+
+TEST(ProviderStreamClockTest, OriginalTimestampModePreservesAbsoluteNtpAndSkipsStartupSeeding)
+{
+	RtpSyncTestStream stream_a;
+	stream_a.SetTimestampMode(TimestampMode::Original);
+	stream_a.AddTrack(MakeTrack(1, cmn::MediaType::Video, 90000));
+	stream_a.AddTrack(MakeTrack(2, cmn::MediaType::Audio, 48000));
+	stream_a.RegisterRtpClock(1, 1.0 / 90000.0);
+	stream_a.RegisterRtpClock(2, 1.0 / 48000.0);
+
+	constexpr uint32_t kNtpSec = 3991334000u;
+	constexpr uint32_t kLsw40Ms = static_cast<uint32_t>((40ULL << 32) / 1000ULL);
+	stream_a.UpdateSenderReportTimestamp(1, kNtpSec, 0u, 90000u);
+	stream_a.UpdateSenderReportTimestamp(2, kNtpSec, kLsw40Ms, 48000u);
+
+	// Seeding must be ignored in TimestampMode::Original so emitting audio (+40ms)
+	// before video (+0ms) does not shift output timestamps by +40ms.
+	auto v_peek = stream_a.PeekRtpTimestampUs(1, 90000u);
+	ASSERT_TRUE(v_peek.has_value());
+	stream_a.SeedStartTimestampUsIfUnset(*v_peek);
+
+	int64_t a0 = -1;
+	int64_t v0 = -1;
+	ASSERT_TRUE(stream_a.AdjustRtpTimestamp(2, 48000, std::numeric_limits<uint32_t>::max(), a0));
+	ASSERT_TRUE(stream_a.AdjustRtpTimestamp(1, 90000, std::numeric_limits<uint32_t>::max(), v0));
+	EXPECT_NEAR(v0, static_cast<int64_t>(kNtpSec) * 90000LL, 2);
+	EXPECT_NEAR(a0, static_cast<int64_t>(kNtpSec) * 48000LL + 1920LL, 2);
+
+	// An independently started Original-mode stream 10s later shares the exact same NTP epoch.
+	RtpSyncTestStream stream_b;
+	stream_b.SetTimestampMode(TimestampMode::Original);
+	stream_b.AddTrack(MakeTrack(1, cmn::MediaType::Video, 90000));
+	stream_b.RegisterRtpClock(1, 1.0 / 90000.0);
+	stream_b.UpdateSenderReportTimestamp(1, kNtpSec + 10u, 0u, 5000u);
+
+	int64_t v_b0 = -1;
+	ASSERT_TRUE(stream_b.AdjustRtpTimestamp(1, 5000, std::numeric_limits<uint32_t>::max(), v_b0));
+	EXPECT_NEAR(v_b0 - v0, 10LL * 90000LL, 2);
 }

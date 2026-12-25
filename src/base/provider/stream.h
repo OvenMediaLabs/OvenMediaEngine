@@ -158,7 +158,10 @@ namespace pvd
 		std::optional<int64_t> PeekRtpTimestampUs(uint32_t track_id, uint32_t rtp_timestamp);
 		void SeedStartTimestampUsIfUnset(int64_t start_timestamp_us);
 		bool AdjustRtpTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp, int64_t &adjusted_timestamp);
-		int64_t AdjustTimestampByDelta(uint32_t track_id, int64_t timestamp, int64_t max_timestamp);
+		bool AdjustRtpTimestamp(uint32_t track_id, int64_t timestamp, int64_t max_timestamp,
+								int64_t &adjusted_pts, int64_t &adjusted_dts,
+								int64_t cts_offset_tb, bool allow_non_monotonic_pts = false);
+		int64_t AdjustTimestampByDelta(uint32_t track_id, int64_t timestamp, int64_t max_timestamp, int64_t initial_timestamp = 0);
 
 		int64_t GetBaseTimestamp(uint32_t track_id);
 		
@@ -175,6 +178,11 @@ namespace pvd
 		{
 			ov::ScopedLock lock(_source_stream_timestamp_mutex);
 			_rtp_timestamp_method = method;
+		}
+		RtpTimestampCalculationMethod GetRtpTimestampMethod() const
+		{
+			ov::ScopedLock lock(_source_stream_timestamp_mutex);
+			return _rtp_timestamp_method;
 		}
 
 		inline int64_t Rescale(int64_t value, int64_t to_timescale, int64_t from_timescale)

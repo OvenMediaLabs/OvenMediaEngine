@@ -935,10 +935,12 @@ namespace pvd
 		std::optional<int32_t> cts_opt;
 		if (cts_enabled == true)
 		{
-			auto cts_extension_opt = first_rtp_packet->GetExtension<int24_t>(_cts_extmap_id);
+			// CompositionTime is a 3-byte signed 24-bit big-endian integer
+			// (sizeof(uint24_t) == 3, whereas sizeof(int24_t) == 4).
+			auto cts_extension_opt = first_rtp_packet->GetExtension<uint24_t>(_cts_extmap_id);
 			if (cts_extension_opt.has_value() == true)
 			{
-				cts_opt = cts_extension_opt.value();
+				cts_opt = static_cast<int32_t>(int24_t(static_cast<int32_t>(static_cast<uint32_t>(cts_extension_opt.value()))));
 			}
 			else
 			{
@@ -955,6 +957,11 @@ namespace pvd
 				if (_pre_sr_decided.load(std::memory_order_relaxed) == false)
 				{
 					buffered = true;
+					if (_pending_pre_sr_frames.empty())
+					{
+						_first_pre_sr_frame_time = std::chrono::steady_clock::now();
+					}
+					_pending_pre_sr_track_ids.insert(track_id);
 					_pending_pre_sr_frames.push_back(PendingPreSrFrame{
 						track_id,
 						first_rtp_packet->PayloadType(),
@@ -980,7 +987,7 @@ namespace pvd
 						}
 					}
 
-					if (_pre_sr_flushing == false && DecideRtpTimestampMethodIfReady(/*start_wait_timer=*/true) == true)
+					if (_pre_sr_flushing == false && CanDrainPreSrFramesLocked(/*start_wait_timer=*/true) == true)
 					{
 						_pre_sr_flushing = true;
 						should_flush = true;
@@ -998,8 +1005,11 @@ namespace pvd
 			}
 		}
 
-		int64_t adjusted_timestamp = 0;
-		if (AdjustRtpTimestamp(track_id, first_rtp_packet->Timestamp(), std::numeric_limits<uint32_t>::max(), adjusted_timestamp) == false)
+		int64_t cts_offset_tb = (cts_enabled && cts_opt.has_value()) ? (static_cast<int64_t>(cts_opt.value()) * 90LL) : 0LL;
+		int64_t adjusted_pts = 0;
+		int64_t adjusted_dts = 0;
+		if (AdjustRtpTimestamp(track_id, first_rtp_packet->Timestamp(), std::numeric_limits<uint32_t>::max(),
+							   adjusted_pts, adjusted_dts, cts_offset_tb, cts_enabled) == false)
 		{
 			MonitorInstance->IncreaseBytesIn(*Stream::GetSharedPtr(), bitstream->GetLength());
 			return;
@@ -1012,8 +1022,38 @@ namespace pvd
 							  bitstream_format,
 							  packet_type,
 							  cts_enabled,
-							  cts_opt,
-							  adjusted_timestamp);
+							  adjusted_pts,
+							  adjusted_dts);
+	}
+
+	bool WebRTCStream::CanDrainPreSrFramesLocked(bool start_wait_timer)
+	{
+		if (_pending_pre_sr_frames.empty())
+		{
+			return false;
+		}
+
+		if (DecideRtpTimestampMethodIfReady(start_wait_timer) == false)
+		{
+			return false;
+		}
+
+		if (GetRtpTimestampMethod() == RtpTimestampCalculationMethod::WITH_RTCP_SR)
+		{
+			size_t expected_tracks = GetMediaTrackCount(cmn::MediaType::Video) + GetMediaTrackCount(cmn::MediaType::Audio);
+			if (expected_tracks > 1 && _pending_pre_sr_track_ids.size() < expected_tracks)
+			{
+				auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+									  std::chrono::steady_clock::now() - _first_pre_sr_frame_time)
+									  .count();
+				if (elapsed_ms < kMaxPreSrTrackAlignWaitMs && _pending_pre_sr_frames.size() < kMaxPendingPreSrFrames)
+				{
+					return false;
+				}
+			}
+		}
+
+		return true;
 	}
 
 	void WebRTCStream::DrainPreSrFrames()
@@ -1030,6 +1070,7 @@ namespace pvd
 				std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
 				if (_pending_pre_sr_frames.empty())
 				{
+					_pending_pre_sr_track_ids.clear();
 					_pre_sr_flushing = false;
 					_pre_sr_decided.store(true, std::memory_order_release);
 					break;
@@ -1041,23 +1082,30 @@ namespace pvd
 			if (seeded_start == false)
 			{
 				seeded_start = true;
-				std::optional<int64_t> min_start_us;
-				std::set<uint32_t> seen_tracks;
-				for (const auto &item : batch)
+				if (GetRtpTimestampMethod() == RtpTimestampCalculationMethod::WITH_RTCP_SR &&
+					GetTimestampMode() != TimestampMode::Original)
 				{
-					if (seen_tracks.insert(item.track_id).second == false)
+					std::optional<int64_t> min_start_us;
+					for (const auto &item : batch)
 					{
-						continue;
+						auto pts_us = PeekRtpTimestampUs(item.track_id, item.rtp_timestamp);
+						if (pts_us.has_value() == false)
+						{
+							continue;
+						}
+						int64_t cts_us = (item.cts_enabled && item.cts.has_value())
+											 ? (static_cast<int64_t>(item.cts.value()) * 1000LL)
+											 : 0LL;
+						int64_t candidate_us = std::min(*pts_us, *pts_us - cts_us);
+						if (!min_start_us.has_value() || candidate_us < *min_start_us)
+						{
+							min_start_us = candidate_us;
+						}
 					}
-					auto ts_us = PeekRtpTimestampUs(item.track_id, item.rtp_timestamp);
-					if (ts_us.has_value() && (!min_start_us.has_value() || *ts_us < *min_start_us))
+					if (min_start_us.has_value())
 					{
-						min_start_us = *ts_us;
+						SeedStartTimestampUsIfUnset(*min_start_us);
 					}
-				}
-				if (min_start_us.has_value())
-				{
-					SeedStartTimestampUsIfUnset(*min_start_us);
 				}
 			}
 
@@ -1079,8 +1127,13 @@ namespace pvd
 					}
 				}
 
-				int64_t adjusted_timestamp = 0;
-				if (AdjustRtpTimestamp(item.track_id, item.rtp_timestamp, std::numeric_limits<uint32_t>::max(), adjusted_timestamp) == false)
+				int64_t cts_offset_tb = (item.cts_enabled && item.cts.has_value())
+											? (static_cast<int64_t>(item.cts.value()) * 90LL)
+											: 0LL;
+				int64_t adjusted_pts = 0;
+				int64_t adjusted_dts = 0;
+				if (AdjustRtpTimestamp(item.track_id, item.rtp_timestamp, std::numeric_limits<uint32_t>::max(),
+									   adjusted_pts, adjusted_dts, cts_offset_tb, item.cts_enabled) == false)
 				{
 					continue;
 				}
@@ -1092,8 +1145,8 @@ namespace pvd
 									  item.bitstream_format,
 									  item.packet_type,
 									  item.cts_enabled,
-									  item.cts,
-									  adjusted_timestamp);
+									  adjusted_pts,
+									  adjusted_dts);
 			}
 
 			for (uint32_t overflow_tid : overflow_tracks)
@@ -1121,24 +1174,17 @@ namespace pvd
 											 cmn::BitstreamFormat bitstream_format,
 											 cmn::PacketType packet_type,
 											 bool cts_enabled,
-											 std::optional<int32_t> cts,
-											 int64_t adjusted_timestamp)
+											 int64_t adjusted_pts,
+											 int64_t adjusted_dts)
 	{
-		int64_t dts = adjusted_timestamp;
-		if (cts_enabled == true && cts.has_value())
-		{
-			dts = adjusted_timestamp - (cts.value() * 90);
-			logtt("PTS(%" PRId64 ") CTS(%d) DTS(%" PRId64 ")", adjusted_timestamp, cts.value(), dts);
-		}
-
-		logtt("Payload Type(%d) Timestamp(%u) PTS(%" PRId64 ") Time scale(%f) Adjust Timestamp(%f)",
-			  payload_type, rtp_timestamp, adjusted_timestamp, track->GetTimeBase().GetExpr(), static_cast<double>(adjusted_timestamp) * track->GetTimeBase().GetExpr());
+		logtt("Payload Type(%d) Timestamp(%u) PTS(%" PRId64 ") DTS(%" PRId64 ") Time scale(%f) Adjust Timestamp(%f)",
+			  payload_type, rtp_timestamp, adjusted_pts, adjusted_dts, track->GetTimeBase().GetExpr(), static_cast<double>(adjusted_pts) * track->GetTimeBase().GetExpr());
 
 		auto frame = std::make_shared<MediaPacket>(track->GetMediaType(),
 												   track->GetId(),
 												   bitstream,
-												   adjusted_timestamp,
-												   dts,
+												   adjusted_pts,
+												   adjusted_dts,
 												   -1LL,
 												   MediaPacketFlag::Unknown,
 												   bitstream_format,
@@ -1154,7 +1200,7 @@ namespace pvd
 
 				// PTS order to DTS order
 				// Q and Flush (if slice type is I or P)
-				_dts_ordered_frame_buffer.emplace(dts, frame);
+				_dts_ordered_frame_buffer.emplace(adjusted_dts, frame);
 
 				switch (bitstream_format)
 				{
@@ -1164,7 +1210,7 @@ namespace pvd
 						{
 							auto last_slice_type = _h264_bitstream_parser.GetLastSliceType();
 
-							logtt("PTS(%" PRId64 ") DTS(%" PRId64 ") Slice Type(%d)", adjusted_timestamp, dts, last_slice_type.has_value()?static_cast<int>(last_slice_type.value()):-1);
+							logtt("PTS(%" PRId64 ") DTS(%" PRId64 ") Slice Type(%d)", adjusted_pts, adjusted_dts, last_slice_type.has_value()?static_cast<int>(last_slice_type.value()):-1);
 
 							if (last_slice_type.has_value() == true && last_slice_type.value() != H264SliceType::B)
 							{
@@ -1374,7 +1420,7 @@ namespace pvd
 					std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
 					if (_pre_sr_decided.load(std::memory_order_relaxed) == false &&
 						_pre_sr_flushing == false &&
-						DecideRtpTimestampMethodIfReady(/*start_wait_timer=*/false) == true)
+						CanDrainPreSrFramesLocked(/*start_wait_timer=*/false) == true)
 					{
 						_pre_sr_flushing = true;
 						should_flush = true;

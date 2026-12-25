@@ -83,10 +83,41 @@ namespace
 		}
 	};
 
+	class TestCtsExtension : public RtpHeaderExtension
+	{
+	public:
+		TestCtsExtension(uint8_t id, int32_t cts_ms)
+			: RtpHeaderExtension(id),
+			  _cts_ms(cts_ms)
+		{
+			UpdateData();
+		}
+
+	protected:
+		bool SetData(const std::shared_ptr<ov::Data> &) override
+		{
+			return true;
+		}
+
+		std::shared_ptr<ov::Data> GetData(HeaderType) override
+		{
+			uint32_t raw = static_cast<uint32_t>(_cts_ms) & 0xFFFFFFu;
+			uint8_t buf[3] = {
+				static_cast<uint8_t>((raw >> 16) & 0xFFu),
+				static_cast<uint8_t>((raw >> 8) & 0xFFu),
+				static_cast<uint8_t>(raw & 0xFFu)};
+			return std::make_shared<ov::Data>(buf, sizeof(buf));
+		}
+
+	private:
+		int32_t _cts_ms = 0;
+	};
+
 	std::shared_ptr<SessionDescription> BuildTestSdp(SessionDescription::SdpType type,
 													 const ov::String &fingerprint,
 													 MediaDescription::Direction dir,
-													 bool with_ssrc)
+													 bool with_ssrc,
+													 bool with_cts_ext = false)
 	{
 		auto sdp = std::make_shared<SessionDescription>(type);
 		sdp->SetOrigin("Test", 1000, 2, "IN", 4, "127.0.0.1");
@@ -105,6 +136,10 @@ namespace
 		video->UseDtls(true);
 		video->UseRtcpMux(true);
 		video->SetDirection(dir);
+		if (with_cts_ext)
+		{
+			video->AddExtmap(5, "uri:ietf:rtc:rtp-hdrext:video:CompositionTime");
+		}
 		auto h264 = std::make_shared<PayloadAttr>();
 		h264->SetRtpmap(108, "H264", 90000);
 		h264->SetFmtp("packetization-mode=1;profile-level-id=42e01f");
@@ -239,6 +274,184 @@ TEST(WebRTCStreamRtcpSrStartup, BuffersPreSrKeyframeAndAudioThenFlushesInNtpSync
 	EXPECT_GT(router->packets[1]->GetDataLength(), 16u);  // SPS/PPS + IDR preserved!
 	EXPECT_NEAR(router->packets[0]->GetPts(), 1920, 2);
 	EXPECT_NEAR(router->packets[2]->GetPts(), 2880, 2);
+
+	stream->Stop();
+}
+
+
+TEST(WebRTCStreamRtcpSrStartup, WaitsForBothTracksWhenSrsArriveBeforeMedia)
+{
+	auto local_cert = std::make_shared<Certificate>();
+	ASSERT_EQ(local_cert->Generate(), nullptr);
+	auto peer_cert = std::make_shared<Certificate>();
+	ASSERT_EQ(peer_cert->Generate(), nullptr);
+
+	auto offer_sdp = BuildTestSdp(SessionDescription::SdpType::Offer,
+								  peer_cert->GetFingerprint("sha-256"),
+								  MediaDescription::Direction::SendOnly,
+								  /*with_ssrc=*/true);
+	auto answer_sdp = BuildTestSdp(SessionDescription::SdpType::Answer,
+								   local_cert->GetFingerprint("sha-256"),
+								   MediaDescription::Direction::RecvOnly,
+								   /*with_ssrc=*/false);
+
+	auto router = std::make_shared<RecordingMediaRouterApp>();
+	auto app = std::make_shared<TestWebRTCApp>();
+	app->SetMediaRouterApplication(router);
+
+	RtcpSrWebrtcConfig config;
+	auto stream = pvd::WebRTCStream::Create(StreamSourceType::WebRTC, "whip_sr_first", nullptr,
+											answer_sdp, offer_sdp, local_cert, nullptr, 1, nullptr, config);
+	ASSERT_NE(stream, nullptr);
+	stream->SetApplication(app);
+
+	// Both SRs arrive BEFORE any RTP media frame!
+	constexpr uint32_t kNtpSec = 3991334000u;
+	constexpr uint32_t kLsw40Ms = static_cast<uint32_t>((40ULL << 32) / 1000ULL);
+	auto sr_video = std::make_shared<SenderReport>();
+	sr_video->SetSenderSsrc(111111);
+	sr_video->SetMsw(kNtpSec);
+	sr_video->SetLsw(0u);
+	sr_video->SetTimestamp(100000u);
+	stream->OnRtcpReceived(sr_video);
+
+	auto sr_audio = std::make_shared<SenderReport>();
+	sr_audio->SetSenderSsrc(222222);
+	sr_audio->SetMsw(kNtpSec);
+	sr_audio->SetLsw(kLsw40Ms);
+	sr_audio->SetTimestamp(50000u);
+	stream->OnRtcpReceived(sr_audio);
+
+	auto make_opus = [](uint16_t seq, uint32_t ts) {
+		auto p = std::make_shared<RtpPacket>();
+		p->SetPayloadType(111);
+		p->SetSequenceNumber(seq);
+		p->SetTimestamp(ts);
+		p->SetSsrc(222222);
+		p->SetMarker(true);
+		const uint8_t opus[] = {0x78, 0x11, 0x22, 0x33};
+		p->SetPayload(opus, sizeof(opus));
+		return p;
+	};
+	auto make_h264_idr = [](uint16_t seq, uint32_t ts) {
+		const uint8_t stap_a[] = {
+			0x78,
+			0x00, 0x09, 0x67, 0x42, 0xE0, 0x1F, 0xDA, 0x05, 0x82, 0x59, 0x00,
+			0x00, 0x04, 0x68, 0xCE, 0x3C, 0x80,
+			0x00, 0x05, 0x65, 0x88, 0x84, 0x21, 0xA0};
+		auto p = std::make_shared<RtpPacket>();
+		p->SetPayloadType(108);
+		p->SetSequenceNumber(seq);
+		p->SetTimestamp(ts);
+		p->SetSsrc(111111);
+		p->SetMarker(true);
+		p->SetPayload(stap_a, sizeof(stap_a));
+		return p;
+	};
+
+	// Audio (+40ms) arrives first; must wait briefly for video (+0ms) before picking origin.
+	stream->OnRtpFrameReceived({make_opus(1, 50000)});
+	EXPECT_TRUE(router->packets.empty());
+
+	// Video (+0ms) arrives -> both tracks present -> common origin (0ms) fixed once, no discontinuity!
+	stream->OnRtpFrameReceived({make_h264_idr(10, 100000)});
+	stream->OnRtpFrameReceived({make_opus(2, 50960)});
+
+	ASSERT_EQ(router->packets.size(), 3u);
+	EXPECT_NEAR(router->packets[0]->GetPts(), 1920, 2);
+	EXPECT_EQ(router->packets[1]->GetPts(), 0);
+	EXPECT_NEAR(router->packets[2]->GetPts() - router->packets[0]->GetPts(), 960, 1);
+
+	stream->Stop();
+}
+
+TEST(WebRTCStreamRtcpSrStartup, IncludesCompositionTimeDtsInStartupOrigin)
+{
+	auto local_cert = std::make_shared<Certificate>();
+	ASSERT_EQ(local_cert->Generate(), nullptr);
+	auto peer_cert = std::make_shared<Certificate>();
+	ASSERT_EQ(peer_cert->Generate(), nullptr);
+
+	auto offer_sdp = BuildTestSdp(SessionDescription::SdpType::Offer,
+								  peer_cert->GetFingerprint("sha-256"),
+								  MediaDescription::Direction::SendOnly,
+								  /*with_ssrc=*/true,
+								  /*with_cts_ext=*/true);
+	auto answer_sdp = BuildTestSdp(SessionDescription::SdpType::Answer,
+								   local_cert->GetFingerprint("sha-256"),
+								   MediaDescription::Direction::RecvOnly,
+								   /*with_ssrc=*/false,
+								   /*with_cts_ext=*/true);
+
+	auto router = std::make_shared<RecordingMediaRouterApp>();
+	auto app = std::make_shared<TestWebRTCApp>();
+	app->SetMediaRouterApplication(router);
+
+	RtcpSrWebrtcConfig config;
+	auto stream = pvd::WebRTCStream::Create(StreamSourceType::WebRTC, "whip_cts", nullptr,
+											answer_sdp, offer_sdp, local_cert, nullptr, 1, nullptr, config);
+	ASSERT_NE(stream, nullptr);
+	stream->SetApplication(app);
+
+	// Video frame 0 has PTS = +40ms and CTS = +40ms (so DTS = 0ms); audio packet 0 has PTS = +40ms.
+	auto make_opus = [](uint16_t seq, uint32_t ts) {
+		auto p = std::make_shared<RtpPacket>();
+		p->SetPayloadType(111);
+		p->SetSequenceNumber(seq);
+		p->SetTimestamp(ts);
+		p->SetSsrc(222222);
+		p->SetMarker(true);
+		const uint8_t opus[] = {0x78, 0x11, 0x22, 0x33};
+		p->SetPayload(opus, sizeof(opus));
+		return p;
+	};
+	auto make_h264_idr_with_cts = [](uint16_t seq, uint32_t ts, int32_t cts_ms) {
+		const uint8_t stap_a[] = {
+			0x78,
+			0x00, 0x09, 0x67, 0x42, 0xE0, 0x1F, 0xDA, 0x05, 0x82, 0x59, 0x00,
+			0x00, 0x04, 0x68, 0xCE, 0x3C, 0x80,
+			0x00, 0x05, 0x65, 0x88, 0x84, 0x21, 0xA0};
+		auto src = std::make_shared<RtpPacket>();
+		src->SetPayloadType(108);
+		src->SetSequenceNumber(seq);
+		src->SetTimestamp(ts);
+		src->SetSsrc(111111);
+		src->SetMarker(true);
+		RtpHeaderExtensions extensions;
+		extensions.AddExtention(std::make_shared<TestCtsExtension>(5, cts_ms));
+		src->SetExtensions(extensions);
+		src->SetPayload(stap_a, sizeof(stap_a));
+		return std::make_shared<RtpPacket>(src->GetData());
+	};
+
+	stream->OnRtpFrameReceived({make_opus(1, 50000)});
+	stream->OnRtpFrameReceived({make_h264_idr_with_cts(10, 103600, /*cts_ms=*/40)});
+
+	constexpr uint32_t kNtpSec = 3991334000u;
+	constexpr uint32_t kLsw40Ms = static_cast<uint32_t>((40ULL << 32) / 1000ULL);
+	// Video SR: rtp_ts 100000 == NTP kNtpSec.000s (so video frame 0 at 103600 has PTS=+40ms, DTS=0ms)
+	auto sr_video = std::make_shared<SenderReport>();
+	sr_video->SetSenderSsrc(111111);
+	sr_video->SetMsw(kNtpSec);
+	sr_video->SetLsw(0u);
+	sr_video->SetTimestamp(100000u);
+	stream->OnRtcpReceived(sr_video);
+
+	// Audio SR: rtp_ts 50000 == NTP kNtpSec.040s (so audio packet 0 at 50000 has PTS=+40ms)
+	auto sr_audio = std::make_shared<SenderReport>();
+	sr_audio->SetSenderSsrc(222222);
+	sr_audio->SetMsw(kNtpSec);
+	sr_audio->SetLsw(kLsw40Ms);
+	sr_audio->SetTimestamp(50000u);
+	stream->OnRtcpReceived(sr_audio);
+
+	ASSERT_EQ(router->packets.size(), 2u);
+	EXPECT_EQ(router->packets[0]->GetMediaType(), cmn::MediaType::Audio);
+	EXPECT_NEAR(router->packets[0]->GetPts(), 1920, 2);  // +40ms
+	EXPECT_EQ(router->packets[1]->GetMediaType(), cmn::MediaType::Video);
+	EXPECT_NEAR(router->packets[1]->GetPts(), 3600, 2);  // +40ms (aligned with audio!)
+	EXPECT_GE(router->packets[1]->GetDts(), 0);
+	EXPECT_NEAR(router->packets[1]->GetDts(), 0, 2);     // DTS = 0ms (non-negative!)
 
 	stream->Stop();
 }

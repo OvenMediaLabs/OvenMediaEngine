@@ -10,6 +10,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -113,8 +114,9 @@ namespace pvd
 								   cmn::BitstreamFormat bitstream_format,
 								   cmn::PacketType packet_type,
 								   bool cts_enabled,
-								   std::optional<int32_t> cts,
-								   int64_t adjusted_timestamp);
+								   int64_t adjusted_pts,
+								   int64_t adjusted_dts);
+		bool CanDrainPreSrFramesLocked(bool start_wait_timer);
 		void DrainPreSrFrames();
 		static bool IsKeyframe(cmn::MediaCodecId codec_id, const std::shared_ptr<const ov::Data> &data);
 
@@ -177,10 +179,13 @@ namespace pvd
 			std::optional<int32_t> cts;
 		};
 		static constexpr size_t kMaxPendingPreSrFrames = 256;
+		static constexpr int64_t kMaxPreSrTrackAlignWaitMs = 500;
 		std::atomic<bool> _pre_sr_decided{false};
 		std::mutex _pre_sr_buffer_lock;
 		bool _pre_sr_flushing = false;
+		std::chrono::steady_clock::time_point _first_pre_sr_frame_time{};
 		std::deque<PendingPreSrFrame> _pending_pre_sr_frames;
+		std::set<uint32_t> _pending_pre_sr_track_ids;
 		std::set<uint32_t> _pre_sr_overflow_video_tracks;
 
 		// RID to track ID mapping
