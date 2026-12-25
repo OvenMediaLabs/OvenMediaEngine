@@ -1114,7 +1114,7 @@ namespace pvd
 				if (_pre_sr_decided.load(std::memory_order_relaxed) == false)
 				{
 					buffered = true;
-					if (_pending_pre_sr_frames.empty())
+					if (_pending_pre_sr_frames.empty() && !_pre_sr_latched_snapshots)
 					{
 						_first_pre_sr_frame_time = std::chrono::steady_clock::now();
 					}
@@ -1187,6 +1187,11 @@ namespace pvd
 		if (_pending_pre_sr_frames.empty())
 		{
 			return false;
+		}
+
+		if (_pre_sr_latched_snapshots)
+		{
+			return true;
 		}
 
 		if (DecideRtpTimestampMethodIfReady(start_wait_timer) == false)
