@@ -102,7 +102,105 @@ namespace pvd
 
 	WebRTCStream::~WebRTCStream()
 	{
+		StopPreSrTimer();
 		logtt("WebRTCStream(%s/%d) is destroyed", GetName().CStr(), GetId());
+	}
+
+	void WebRTCStream::SetPreSrTimeouts(int64_t track_align_wait_ms, int64_t sr_wait_timeout_ms, int timer_poll_ms)
+	{
+		{
+			std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
+			_pre_sr_track_align_wait_ms = std::max<int64_t>(0, track_align_wait_ms);
+		}
+		SetRtcpSrWaitTimeoutMs(std::max<int64_t>(0, sr_wait_timeout_ms));
+		{
+			std::lock_guard<std::mutex> timer_lock(_pre_sr_timer_stop_lock);
+			_pre_sr_timer_poll_ms = std::max<int>(1, timer_poll_ms);
+		}
+	}
+
+	void WebRTCStream::EnsurePreSrTimerStarted()
+	{
+		if (_pre_sr_timer_started.load(std::memory_order_acquire))
+		{
+			return;
+		}
+
+		std::lock_guard<std::mutex> timer_lock(_pre_sr_timer_stop_lock);
+		if (_pre_sr_timer_started.load(std::memory_order_relaxed) || _pre_sr_timer_stopped)
+		{
+			return;
+		}
+
+		_pre_sr_timer_started.store(true, std::memory_order_release);
+		_pre_sr_timer.Start();
+
+		std::weak_ptr<pvd::Stream> weak_self = Stream::GetSharedPtr();
+		_pre_sr_timer.Push(
+			[weak_self](void *) -> ov::DelayQueueAction {
+				auto stream_base = weak_self.lock();
+				if (stream_base == nullptr)
+				{
+					return ov::DelayQueueAction::Stop;
+				}
+				return std::static_pointer_cast<WebRTCStream>(stream_base)->OnPreSrTimerTick();
+			},
+			_pre_sr_timer_poll_ms);
+	}
+
+	void WebRTCStream::StopPreSrTimer()
+	{
+		std::lock_guard<std::mutex> timer_lock(_pre_sr_timer_stop_lock);
+		_pre_sr_timer_stopped = true;
+		_pre_sr_timer.Clear();
+		_pre_sr_timer.Stop();
+	}
+
+	ov::DelayQueueAction WebRTCStream::OnPreSrTimerTick()
+	{
+		if (_pre_sr_decided.load(std::memory_order_acquire) ||
+			GetState() == Stream::State::STOPPED ||
+			GetState() == Stream::State::TERMINATED)
+		{
+			return ov::DelayQueueAction::Stop;
+		}
+
+		std::shared_lock<std::shared_mutex> stop_lock(_start_stop_lock, std::try_to_lock);
+		if (stop_lock.owns_lock() == false)
+		{
+			if (GetState() == Stream::State::STOPPED || GetState() == Stream::State::TERMINATED)
+			{
+				return ov::DelayQueueAction::Stop;
+			}
+			return ov::DelayQueueAction::Repeat;
+		}
+
+		if (GetState() == Stream::State::STOPPED || GetState() == Stream::State::TERMINATED)
+		{
+			return ov::DelayQueueAction::Stop;
+		}
+
+		bool should_flush = false;
+		{
+			std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
+			if (_pre_sr_decided.load(std::memory_order_relaxed))
+			{
+				return ov::DelayQueueAction::Stop;
+			}
+			if (_pre_sr_flushing == false && CanDrainPreSrFramesLocked(/*start_wait_timer=*/false) == true)
+			{
+				_pre_sr_flushing = true;
+				should_flush = true;
+			}
+		}
+
+		if (should_flush)
+		{
+			DrainPreSrFrames();
+			return ov::DelayQueueAction::Stop;
+		}
+
+		return ov::DelayQueueAction::Repeat;
 	}
 
 	bool WebRTCStream::Start()
@@ -739,6 +837,8 @@ namespace pvd
 	{
 		bool result;
 
+		StopPreSrTimer();
+
 		{
 			std::lock_guard<std::shared_mutex> lock(_start_stop_lock);
 
@@ -999,6 +1099,10 @@ namespace pvd
 			{
 				DrainPreSrFrames();
 			}
+			else if (buffered)
+			{
+				EnsurePreSrTimerStarted();
+			}
 			if (buffered)
 			{
 				return;
@@ -1046,7 +1150,7 @@ namespace pvd
 				auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
 									  std::chrono::steady_clock::now() - _first_pre_sr_frame_time)
 									  .count();
-				if (elapsed_ms < kMaxPreSrTrackAlignWaitMs && _pending_pre_sr_frames.size() < kMaxPendingPreSrFrames)
+				if (elapsed_ms < _pre_sr_track_align_wait_ms && _pending_pre_sr_frames.size() < kMaxPendingPreSrFrames)
 				{
 					return false;
 				}

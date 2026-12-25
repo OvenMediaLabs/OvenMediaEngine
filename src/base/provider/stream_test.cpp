@@ -284,3 +284,61 @@ TEST(ProviderStreamClockTest, OriginalTimestampModePreservesAbsoluteNtpAndSkipsS
 	ASSERT_TRUE(stream_b.AdjustRtpTimestamp(1, 5000, std::numeric_limits<uint32_t>::max(), v_b0));
 	EXPECT_NEAR(v_b0 - v0, 10LL * 90000LL, 2);
 }
+
+
+TEST(LipSyncClockTest, OneTickDeltaRemainsStrictlyIncreasingAndCtsBoundsDtsSlew)
+{
+	// 1. A 1-tick RTP increment after a 1-tick backward SR adjustment must still advance PTS strictly.
+	LipSyncClock one_tick_clock;
+	ASSERT_TRUE(one_tick_clock.RegisterRtpClock(1, 1.0 / 90000.0));
+	constexpr uint32_t kNtpSec = 3991334000u;
+	constexpr uint32_t kOneTick90kLsw = static_cast<uint32_t>(((1ULL << 32) + 45000ULL) / 90000ULL);
+	ASSERT_TRUE(one_tick_clock.UpdateSenderReportTime(1, kNtpSec, kOneTick90kLsw, 1000u));
+	auto p0 = one_tick_clock.CalcPTS(1, 1000u);
+	ASSERT_TRUE(p0.has_value());
+
+	// Second SR shifts offset backward by 1 tick (RTP advanced +10, NTP advanced +9 ticks).
+	constexpr uint32_t kTenTick90kLsw = static_cast<uint32_t>(((10ULL << 32) + 45000ULL) / 90000ULL);
+	ASSERT_TRUE(one_tick_clock.UpdateSenderReportTime(1, kNtpSec, kTenTick90kLsw, 1010u));
+
+	auto p1 = one_tick_clock.CalcPTS(1, 1001u);  // delta == 1 -> slew must be 0 so p1 > p0
+	auto p2 = one_tick_clock.CalcPTS(1, 1003u);  // delta == 2 -> slew == 1 so p2 > p1 and converged
+	ASSERT_TRUE(p1.has_value());
+	ASSERT_TRUE(p2.has_value());
+	EXPECT_GT(*p1, *p0);
+	EXPECT_GT(*p2, *p1);
+
+	// 2. CTS B-frame video: PTS/CTS 60/60ms (DTS=0) then -45ms backward SR shift, then 150/120ms (raw DTS=30ms),
+	//    90/30ms (raw DTS=60ms), 120/30ms (raw DTS=90ms). DTS must advance strictly (0 < 15ms < 30ms < 45ms).
+	RtpSyncTestStream stream;
+	stream.AddTrack(MakeTrack(1, cmn::MediaType::Video, 90000));
+	stream.AddTrack(MakeTrack(2, cmn::MediaType::Audio, 48000));
+	stream.RegisterRtpClock(1, 1.0 / 90000.0);
+	stream.RegisterRtpClock(2, 1.0 / 48000.0);
+
+	constexpr uint32_t kLsw55Ms = static_cast<uint32_t>((55ULL << 32) / 1000ULL);
+	stream.UpdateSenderReportTimestamp(1, kNtpSec, 0u, 100000u);
+	stream.UpdateSenderReportTimestamp(2, kNtpSec, 0u, 50000u);
+
+	int64_t pts0 = -1, dts0 = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 105400, std::numeric_limits<uint32_t>::max(), pts0, dts0, 5400, true));
+	EXPECT_EQ(dts0, 0);
+	EXPECT_EQ(pts0, 5400);
+
+	// Next video SR advances RTP by 100ms (+9000 ticks) while NTP only advances 55ms (-45ms backward shift).
+	stream.UpdateSenderReportTimestamp(1, kNtpSec, kLsw55Ms, 109000u);
+
+	int64_t pts1 = -1, dts1 = -1;
+	int64_t pts2 = -1, dts2 = -1;
+	int64_t pts3 = -1, dts3 = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 113500, std::numeric_limits<uint32_t>::max(), pts1, dts1, 10800, true));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 108100, std::numeric_limits<uint32_t>::max(), pts2, dts2, 2700, true));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 110800, std::numeric_limits<uint32_t>::max(), pts3, dts3, 2700, true));
+
+	EXPECT_GT(dts1, dts0);
+	EXPECT_GT(dts2, dts1);
+	EXPECT_GT(dts3, dts2);
+	EXPECT_NEAR(dts1, 1350, 2);  // +15ms (not -15ms!)
+	EXPECT_NEAR(dts2, 2700, 2);  // +30ms
+	EXPECT_NEAR(dts3, 4050, 2);  // +45ms
+}

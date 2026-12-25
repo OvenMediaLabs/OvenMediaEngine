@@ -184,6 +184,11 @@ namespace pvd
 			ov::ScopedLock lock(_source_stream_timestamp_mutex);
 			return _rtp_timestamp_method;
 		}
+		void SetRtcpSrWaitTimeoutMs(int64_t timeout_ms)
+		{
+			ov::ScopedLock lock(_source_stream_timestamp_mutex);
+			_rtcp_sr_wait_timeout_ms = timeout_ms;
+		}
 
 		inline int64_t Rescale(int64_t value, int64_t to_timescale, int64_t from_timescale)
 		{
@@ -228,6 +233,7 @@ namespace pvd
 		std::shared_ptr<ov::Url> _final_url = nullptr;
 
 		RtpTimestampCalculationMethod _rtp_timestamp_method OV_GUARDED_BY(_source_stream_timestamp_mutex) = RtpTimestampCalculationMethod::UNDER_DECISION;
+		int64_t _rtcp_sr_wait_timeout_ms OV_GUARDED_BY(_source_stream_timestamp_mutex) = 3000;
 
 		LipSyncClock 						_rtp_lip_sync_clock;
 		ov::StopWatch						_first_rtp_received_time OV_GUARDED_BY(_source_stream_timestamp_mutex);

@@ -572,7 +572,7 @@ namespace pvd
 			return true;
 		}
 
-		if (_first_rtp_received_time.IsStart() && _first_rtp_received_time.Elapsed() > 3000)
+		if (_first_rtp_received_time.IsStart() && _first_rtp_received_time.Elapsed() > _rtcp_sr_wait_timeout_ms)
 		{
 			logtw("Since the RTCP SR was not received within 3 seconds, the PTS is calculated for each track without RTCP SR. (Lip-Sync may be out of sync)");
 			_rtp_timestamp_method = RtpTimestampCalculationMethod::SINGLE_DELTA;
@@ -646,7 +646,7 @@ namespace pvd
 		RtpTimestampCalculationMethod method = GetRtpTimestampMethod();
 		if (method == RtpTimestampCalculationMethod::WITH_RTCP_SR)
 		{
-			auto pts_base = _rtp_lip_sync_clock.CalcPTS(track_id, static_cast<uint32_t>(timestamp), allow_non_monotonic_pts);
+			auto pts_base = _rtp_lip_sync_clock.CalcPTS(track_id, static_cast<uint32_t>(timestamp), cts_offset_tb, allow_non_monotonic_pts);
 			if (pts_base.has_value() == false)
 			{
 				return false;

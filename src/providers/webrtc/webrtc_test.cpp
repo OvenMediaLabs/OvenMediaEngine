@@ -455,3 +455,116 @@ TEST(WebRTCStreamRtcpSrStartup, IncludesCompositionTimeDtsInStartupOrigin)
 
 	stream->Stop();
 }
+
+
+TEST(WebRTCStreamRtcpSrStartup, DeadlineTimerDrainsStaticKeyframeWithoutFurtherPackets)
+{
+	auto local_cert = std::make_shared<Certificate>();
+	ASSERT_EQ(local_cert->Generate(), nullptr);
+	auto peer_cert = std::make_shared<Certificate>();
+	ASSERT_EQ(peer_cert->Generate(), nullptr);
+
+	auto make_h264_idr = [](uint16_t seq, uint32_t ts) {
+		const uint8_t stap_a[] = {
+			0x78,
+			0x00, 0x09, 0x67, 0x42, 0xE0, 0x1F, 0xDA, 0x05, 0x82, 0x59, 0x00,
+			0x00, 0x04, 0x68, 0xCE, 0x3C, 0x80,
+			0x00, 0x05, 0x65, 0x88, 0x84, 0x21, 0xA0};
+		auto p = std::make_shared<RtpPacket>();
+		p->SetPayloadType(108);
+		p->SetSequenceNumber(seq);
+		p->SetTimestamp(ts);
+		p->SetSsrc(111111);
+		p->SetMarker(true);
+		p->SetPayload(stap_a, sizeof(stap_a));
+		return p;
+	};
+
+	// Case 1: Both SRs arrive and 1 static video IDR keyframe arrives, while negotiated audio is silent (0 packets).
+	{
+		auto offer_sdp = BuildTestSdp(SessionDescription::SdpType::Offer,
+									  peer_cert->GetFingerprint("sha-256"),
+									  MediaDescription::Direction::SendOnly,
+									  /*with_ssrc=*/true);
+		auto answer_sdp = BuildTestSdp(SessionDescription::SdpType::Answer,
+									   local_cert->GetFingerprint("sha-256"),
+									   MediaDescription::Direction::RecvOnly,
+									   /*with_ssrc=*/false);
+
+		auto router = std::make_shared<RecordingMediaRouterApp>();
+		auto app = std::make_shared<TestWebRTCApp>();
+		app->SetMediaRouterApplication(router);
+
+		RtcpSrWebrtcConfig config;
+		auto stream = pvd::WebRTCStream::Create(StreamSourceType::WebRTC, "whip_static_align", nullptr,
+												answer_sdp, offer_sdp, local_cert, nullptr, 1, nullptr, config);
+		ASSERT_NE(stream, nullptr);
+		stream->SetApplication(app);
+		stream->SetPreSrTimeouts(/*track_align_wait_ms=*/30, /*sr_wait_timeout_ms=*/3000, /*timer_poll_ms=*/10);
+
+		constexpr uint32_t kNtpSec = 3991334000u;
+		auto sr_video = std::make_shared<SenderReport>();
+		sr_video->SetSenderSsrc(111111);
+		sr_video->SetMsw(kNtpSec);
+		sr_video->SetLsw(0u);
+		sr_video->SetTimestamp(100000u);
+		stream->OnRtcpReceived(sr_video);
+
+		auto sr_audio = std::make_shared<SenderReport>();
+		sr_audio->SetSenderSsrc(222222);
+		sr_audio->SetMsw(kNtpSec);
+		sr_audio->SetLsw(0u);
+		sr_audio->SetTimestamp(50000u);
+		stream->OnRtcpReceived(sr_audio);
+
+		stream->OnRtpFrameReceived({make_h264_idr(1, 100000)});
+		EXPECT_TRUE(router->packets.empty());
+
+		// No more RTP or RTCP packets arrive; deadline timer must drain the buffered keyframe automatically.
+		for (int i = 0; i < 40 && router->packets.empty(); ++i)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		ASSERT_EQ(router->packets.size(), 1u);
+		EXPECT_EQ(router->packets[0]->GetMediaType(), cmn::MediaType::Video);
+		EXPECT_EQ(router->packets[0]->GetPts(), 0);
+
+		stream->Stop();
+	}
+
+	// Case 2: 1 static video IDR keyframe arrives and NO RTCP SRs ever arrive; timer drains on no-SR fallback.
+	{
+		auto offer_sdp = BuildTestSdp(SessionDescription::SdpType::Offer,
+									  peer_cert->GetFingerprint("sha-256"),
+									  MediaDescription::Direction::SendOnly,
+									  /*with_ssrc=*/true);
+		auto answer_sdp = BuildTestSdp(SessionDescription::SdpType::Answer,
+									   local_cert->GetFingerprint("sha-256"),
+									   MediaDescription::Direction::RecvOnly,
+									   /*with_ssrc=*/false);
+
+		auto router = std::make_shared<RecordingMediaRouterApp>();
+		auto app = std::make_shared<TestWebRTCApp>();
+		app->SetMediaRouterApplication(router);
+
+		RtcpSrWebrtcConfig config;
+		auto stream = pvd::WebRTCStream::Create(StreamSourceType::WebRTC, "whip_no_sr_timer", nullptr,
+												answer_sdp, offer_sdp, local_cert, nullptr, 1, nullptr, config);
+		ASSERT_NE(stream, nullptr);
+		stream->SetApplication(app);
+		stream->SetPreSrTimeouts(/*track_align_wait_ms=*/30, /*sr_wait_timeout_ms=*/40, /*timer_poll_ms=*/10);
+
+		stream->OnRtpFrameReceived({make_h264_idr(1, 100000)});
+		EXPECT_TRUE(router->packets.empty());
+
+		for (int i = 0; i < 40 && router->packets.empty(); ++i)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		ASSERT_EQ(router->packets.size(), 1u);
+		EXPECT_EQ(router->packets[0]->GetMediaType(), cmn::MediaType::Video);
+		EXPECT_EQ(router->packets[0]->GetPts(), 0);
+
+		stream->Stop();
+	}
+}

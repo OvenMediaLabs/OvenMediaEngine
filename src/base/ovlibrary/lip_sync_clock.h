@@ -9,7 +9,9 @@ public:
 
 	bool RegisterRtpClock(uint32_t id, double timebase);
 
-	std::optional<uint64_t> CalcPTS(uint32_t id, uint32_t rtp_timestamp, bool allow_non_monotonic_pts = false);
+	std::optional<uint64_t> CalcPTS(uint32_t id, uint32_t rtp_timestamp,
+									int64_t cts_offset_ticks = 0,
+									bool allow_non_monotonic_pts = false);
 	std::optional<uint64_t> PeekPTS(uint32_t id, uint32_t rtp_timestamp);
 	bool UpdateSenderReportTime(uint32_t id, uint32_t ntp_msw, uint32_t ntp_lsw, uint32_t rtcp_timestamp);
 
@@ -30,6 +32,7 @@ private:
 		int64_t      _active_sr_offset = 0;  // slewed smoothly on minor backward SR jitter
 		uint32_t     _last_rtp_timestamp = 0;
 		int64_t      _extended_rtp_timestamp = 0;
+		int64_t      _last_extended_dts = 0;
 	};
 
 	std::shared_mutex _map_lock;

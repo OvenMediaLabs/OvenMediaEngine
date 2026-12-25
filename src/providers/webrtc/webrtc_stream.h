@@ -16,6 +16,7 @@
 #include <optional>
 #include <set>
 
+#include <base/ovlibrary/delay_queue.h>
 #include <base/provider/push_provider/stream.h>
 
 #include "modules/ice/ice_port.h"
@@ -96,6 +97,9 @@ namespace pvd
 
 		void SetOvenCapabilities(const ov::String &capabilities);
 
+		// Configures pre-SR track-alignment and SR-fallback deadlines (used by unit tests).
+		void SetPreSrTimeouts(int64_t track_align_wait_ms, int64_t sr_wait_timeout_ms, int timer_poll_ms = 50);
+
 	private:
 		bool CreateChannel(const std::shared_ptr<const MediaDescription> &local_media_desc, 
 							const std::shared_ptr<const MediaDescription> &remote_media_desc,
@@ -118,6 +122,9 @@ namespace pvd
 								   int64_t adjusted_dts);
 		bool CanDrainPreSrFramesLocked(bool start_wait_timer);
 		void DrainPreSrFrames();
+		void EnsurePreSrTimerStarted();
+		void StopPreSrTimer();
+		ov::DelayQueueAction OnPreSrTimerTick();
 		static bool IsKeyframe(cmn::MediaCodecId codec_id, const std::shared_ptr<const ov::Data> &data);
 
 		ov::StopWatch _fir_timer;
@@ -179,7 +186,10 @@ namespace pvd
 			std::optional<int32_t> cts;
 		};
 		static constexpr size_t kMaxPendingPreSrFrames = 256;
-		static constexpr int64_t kMaxPreSrTrackAlignWaitMs = 500;
+		static constexpr int64_t kDefaultPreSrTrackAlignWaitMs = 500;
+		static constexpr int kDefaultPreSrTimerPollMs = 50;
+		int64_t _pre_sr_track_align_wait_ms = kDefaultPreSrTrackAlignWaitMs;
+		int _pre_sr_timer_poll_ms = kDefaultPreSrTimerPollMs;
 		std::atomic<bool> _pre_sr_decided{false};
 		std::mutex _pre_sr_buffer_lock;
 		bool _pre_sr_flushing = false;
@@ -198,5 +208,11 @@ namespace pvd
 		session_id_t _ice_session_id = 0;
 
 		std::shared_ptr<const ac::RequestInfo> _request_info;
+
+		// Declared last so its worker thread is joined before any other member is destroyed.
+		std::atomic<bool> _pre_sr_timer_started{false};
+		std::mutex _pre_sr_timer_stop_lock;
+		bool _pre_sr_timer_stopped = false;
+		ov::DelayQueue _pre_sr_timer{"PreSR"};
 	};
 }

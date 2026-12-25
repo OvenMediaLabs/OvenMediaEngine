@@ -97,7 +97,9 @@ std::optional<uint64_t> LipSyncClock::PeekPTS(uint32_t id, uint32_t rtp_timestam
 	return static_cast<uint64_t>(pts);
 }
 
-std::optional<uint64_t> LipSyncClock::CalcPTS(uint32_t id, uint32_t rtp_timestamp, bool allow_non_monotonic_pts)
+std::optional<uint64_t> LipSyncClock::CalcPTS(uint32_t id, uint32_t rtp_timestamp,
+											  int64_t cts_offset_ticks,
+											  bool allow_non_monotonic_pts)
 {
 	auto clock = GetClock(id);
 	if (clock == nullptr)
@@ -113,6 +115,7 @@ std::optional<uint64_t> LipSyncClock::CalcPTS(uint32_t id, uint32_t rtp_timestam
 	}
 
 	int32_t delta = 0;
+	int64_t dts_delta = 0;
 	if (clock->_first_rtp)
 	{
 		// Anchor in the shared 32-bit RTP clock space relative to the SR so a
@@ -120,6 +123,7 @@ std::optional<uint64_t> LipSyncClock::CalcPTS(uint32_t id, uint32_t rtp_timestam
 		int32_t initial_diff = static_cast<int32_t>(rtp_timestamp - clock->_last_rtcp_timestamp);
 		clock->_extended_rtp_timestamp = clock->_extended_rtcp_timestamp + initial_diff;
 		clock->_last_rtp_timestamp = rtp_timestamp;
+		clock->_last_extended_dts = clock->_extended_rtp_timestamp - cts_offset_ticks;
 		clock->_first_rtp = false;
 	}
 	else
@@ -135,15 +139,23 @@ std::optional<uint64_t> LipSyncClock::CalcPTS(uint32_t id, uint32_t rtp_timestam
 			logtw("RTP timestamp is not monotonic: %u -> %u", clock->_last_rtp_timestamp, rtp_timestamp);
 			delta = 0;
 		}
+
+		int64_t extended_dts = clock->_extended_rtp_timestamp - cts_offset_ticks;
+		if (extended_dts > clock->_last_extended_dts)
+		{
+			dts_delta = extended_dts - clock->_last_extended_dts;
+			clock->_last_extended_dts = extended_dts;
+		}
 	}
 
-	// Smoothly slew any minor backward SR offset adjustment across forward
-	// packets so forward RTP progression remains strictly monotonic while
-	// converging to the latest SR mapping.
-	if (delta > 0 && clock->_active_sr_offset > clock->_target_sr_offset)
+	// Smoothly slew any minor backward SR offset adjustment bounded by half of
+	// the forward decode-timestamp step (allowing 0 slew when dts_delta == 1)
+	// so both PTS (on non-CTS tracks) and DTS (on CTS B-frame tracks) advance
+	// strictly monotonically while converging to the latest SR mapping.
+	if (dts_delta > 0 && clock->_active_sr_offset > clock->_target_sr_offset)
 	{
 		int64_t diff = clock->_active_sr_offset - clock->_target_sr_offset;
-		int64_t slew = std::min<int64_t>(diff, std::max<int64_t>(1, static_cast<int64_t>(delta) / 2));
+		int64_t slew = std::min<int64_t>(diff, dts_delta / 2);
 		clock->_active_sr_offset -= slew;
 	}
 
