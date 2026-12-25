@@ -189,17 +189,22 @@ namespace pvd
 			{
 				return ov::DelayQueueAction::Stop;
 			}
-			if (_pre_sr_flushing == false && CanDrainPreSrFramesLocked(/*start_wait_timer=*/false) == true)
+			if (_pre_sr_timer_draining)
+			{
+				should_flush = true;
+			}
+			else if (_pre_sr_flushing == false && CanDrainPreSrFramesLocked(/*start_wait_timer=*/false) == true)
 			{
 				_pre_sr_flushing = true;
+				_pre_sr_timer_draining = true;
 				should_flush = true;
 			}
 		}
 
 		if (should_flush)
 		{
-			DrainPreSrFrames();
-			return ov::DelayQueueAction::Stop;
+			bool completed = DrainPreSrFrames(/*bounded_for_timer=*/true);
+			return completed ? ov::DelayQueueAction::Stop : ov::DelayQueueAction::Repeat;
 		}
 
 		return ov::DelayQueueAction::Repeat;
@@ -853,6 +858,10 @@ namespace pvd
 				_pending_pre_sr_frames.clear();
 				_pending_pre_sr_track_ids.clear();
 				_pre_sr_overflow_video_tracks.clear();
+				_pre_sr_checked_video_tracks.clear();
+				_pre_sr_video_tracks_needing_pli.clear();
+				_pre_sr_flushing = false;
+				_pre_sr_timer_draining = false;
 				_pre_sr_decided.store(true, std::memory_order_release);
 			}
 
@@ -1179,16 +1188,25 @@ namespace pvd
 		return true;
 	}
 
-	void WebRTCStream::DrainPreSrFrames()
+	bool WebRTCStream::DrainPreSrFrames(bool bounded_for_timer)
 	{
-		bool seeded_start = false;
-		std::set<uint32_t> checked_video_tracks;
+		struct SeedCandidate
+		{
+			uint32_t track_id = 0;
+			uint32_t rtp_timestamp = 0;
+			bool cts_enabled = false;
+			std::optional<int32_t> cts;
+		};
+
+		bool completed = false;
 		std::set<uint32_t> video_tracks_needing_pli;
 
 		while (true)
 		{
 			std::deque<PendingPreSrFrame> batch;
+			std::vector<SeedCandidate> seed_candidates;
 			std::set<uint32_t> overflow_tracks;
+			std::set<uint32_t> checked_video_tracks;
 			{
 				std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
 				if (_pre_sr_stopped.load(std::memory_order_acquire) || _pending_pre_sr_frames.empty())
@@ -1196,30 +1214,58 @@ namespace pvd
 					_pending_pre_sr_frames.clear();
 					_pending_pre_sr_track_ids.clear();
 					_pre_sr_overflow_video_tracks.clear();
+					_pre_sr_checked_video_tracks.clear();
+					video_tracks_needing_pli.swap(_pre_sr_video_tracks_needing_pli);
 					_pre_sr_flushing = false;
+					_pre_sr_timer_draining = false;
 					_pre_sr_decided.store(true, std::memory_order_release);
+					completed = true;
 					break;
 				}
-				batch.swap(_pending_pre_sr_frames);
+
+				if (_pre_sr_seeded_start == false)
+				{
+					_pre_sr_seeded_start = true;
+					seed_candidates.reserve(_pending_pre_sr_frames.size());
+					for (const auto &pending : _pending_pre_sr_frames)
+					{
+						seed_candidates.push_back(
+							SeedCandidate{pending.track_id, pending.rtp_timestamp, pending.cts_enabled, pending.cts});
+					}
+				}
+
+				if (bounded_for_timer && _pending_pre_sr_frames.size() > kMaxPreSrTimerDrainFramesPerTick)
+				{
+					for (size_t i = 0; i < kMaxPreSrTimerDrainFramesPerTick; ++i)
+					{
+						batch.push_back(std::move(_pending_pre_sr_frames.front()));
+						_pending_pre_sr_frames.pop_front();
+					}
+				}
+				else
+				{
+					batch.swap(_pending_pre_sr_frames);
+				}
+
 				overflow_tracks.swap(_pre_sr_overflow_video_tracks);
+				checked_video_tracks = _pre_sr_checked_video_tracks;
 			}
 
-			if (seeded_start == false)
+			if (!seed_candidates.empty())
 			{
-				seeded_start = true;
 				if (GetRtpTimestampMethod() == RtpTimestampCalculationMethod::WITH_RTCP_SR &&
 					GetTimestampMode() != TimestampMode::Original)
 				{
 					std::optional<int64_t> min_start_us;
-					for (const auto &item : batch)
+					for (const auto &cand : seed_candidates)
 					{
-						auto pts_us = PeekRtpTimestampUs(item.track_id, item.rtp_timestamp);
+						auto pts_us = PeekRtpTimestampUs(cand.track_id, cand.rtp_timestamp);
 						if (pts_us.has_value() == false)
 						{
 							continue;
 						}
-						int64_t cts_us = (item.cts_enabled && item.cts.has_value())
-											 ? (static_cast<int64_t>(item.cts.value()) * 1000LL)
+						int64_t cts_us = (cand.cts_enabled && cand.cts.has_value())
+											 ? (static_cast<int64_t>(cand.cts.value()) * 1000LL)
 											 : 0LL;
 						int64_t candidate_us = std::min(*pts_us, *pts_us - cts_us);
 						if (!min_start_us.has_value() || candidate_us < *min_start_us)
@@ -1234,6 +1280,7 @@ namespace pvd
 				}
 			}
 
+			std::set<uint32_t> batch_plis;
 			for (const auto &item : batch)
 			{
 				if (_pre_sr_stopped.load(std::memory_order_acquire))
@@ -1253,7 +1300,7 @@ namespace pvd
 				{
 					if (IsKeyframe(track->GetCodecId(), item.bitstream) == false)
 					{
-						video_tracks_needing_pli.insert(item.track_id);
+						batch_plis.insert(item.track_id);
 					}
 				}
 
@@ -1270,33 +1317,65 @@ namespace pvd
 									  cts_offset_tb);
 			}
 
-			if (_pre_sr_stopped.load(std::memory_order_acquire))
-			{
-				std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
-				_pending_pre_sr_frames.clear();
-				_pending_pre_sr_track_ids.clear();
-				_pre_sr_overflow_video_tracks.clear();
-				_pre_sr_flushing = false;
-				_pre_sr_decided.store(true, std::memory_order_release);
-				break;
-			}
-
 			for (uint32_t overflow_tid : overflow_tracks)
 			{
 				if (checked_video_tracks.count(overflow_tid) == 0)
 				{
-					video_tracks_needing_pli.insert(overflow_tid);
+					batch_plis.insert(overflow_tid);
+				}
+			}
+
+			{
+				std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
+				if (_pre_sr_stopped.load(std::memory_order_acquire))
+				{
+					_pending_pre_sr_frames.clear();
+					_pending_pre_sr_track_ids.clear();
+					_pre_sr_overflow_video_tracks.clear();
+					_pre_sr_checked_video_tracks.clear();
+					_pre_sr_video_tracks_needing_pli.clear();
+					_pre_sr_flushing = false;
+					_pre_sr_timer_draining = false;
+					_pre_sr_decided.store(true, std::memory_order_release);
+					completed = true;
+					break;
+				}
+
+				_pre_sr_checked_video_tracks.insert(checked_video_tracks.begin(), checked_video_tracks.end());
+				_pre_sr_video_tracks_needing_pli.insert(batch_plis.begin(), batch_plis.end());
+
+				if (_pending_pre_sr_frames.empty())
+				{
+					_pending_pre_sr_track_ids.clear();
+					_pre_sr_overflow_video_tracks.clear();
+					_pre_sr_checked_video_tracks.clear();
+					video_tracks_needing_pli.swap(_pre_sr_video_tracks_needing_pli);
+					_pre_sr_flushing = false;
+					_pre_sr_timer_draining = false;
+					_pre_sr_decided.store(true, std::memory_order_release);
+					completed = true;
+					break;
+				}
+
+				if (bounded_for_timer)
+				{
+					// Yield the shared PreSR DelayQueue worker after one bounded
+					// chunk while retaining exclusive _pre_sr_flushing ownership.
+					completed = false;
+					break;
 				}
 			}
 		}
 
-		if (!_pre_sr_stopped.load(std::memory_order_acquire) && _rtp_rtcp != nullptr)
+		if (completed && !_pre_sr_stopped.load(std::memory_order_acquire) && _rtp_rtcp != nullptr)
 		{
 			for (uint32_t tid : video_tracks_needing_pli)
 			{
 				_rtp_rtcp->SendPLI(tid);
 			}
 		}
+
+		return completed;
 	}
 
 	void WebRTCStream::EmitDepacketizedFrame(const std::shared_ptr<const MediaTrack> &track,

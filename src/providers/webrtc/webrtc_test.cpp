@@ -808,3 +808,62 @@ TEST(WebRTCStreamRtcpSrStartup, DisabledRtcpBasedTimestampEmitsStartupFramesImme
 
 	stream->Stop();
 }
+
+
+TEST(WebRTCStreamRtcpSrStartup, BoundedTimerDrainYieldsBetweenChunksAndDeliversAllFramesInOrder)
+{
+	auto local_cert = std::make_shared<Certificate>();
+	ASSERT_EQ(local_cert->Generate(), nullptr);
+	auto peer_cert = std::make_shared<Certificate>();
+	ASSERT_EQ(peer_cert->Generate(), nullptr);
+
+	auto offer_sdp = BuildTestSdp(SessionDescription::SdpType::Offer,
+								  peer_cert->GetFingerprint("sha-256"),
+								  MediaDescription::Direction::SendOnly,
+								  /*with_ssrc=*/true);
+	auto answer_sdp = BuildTestSdp(SessionDescription::SdpType::Answer,
+								   local_cert->GetFingerprint("sha-256"),
+								   MediaDescription::Direction::RecvOnly,
+								   /*with_ssrc=*/false);
+
+	auto router = std::make_shared<RecordingMediaRouterApp>();
+	auto app = std::make_shared<TestWebRTCApp>();
+	app->SetMediaRouterApplication(router);
+
+	RtcpSrWebrtcConfig config;
+	auto stream = pvd::WebRTCStream::Create(StreamSourceType::WebRTC, "whip_chunked_timer", nullptr,
+											answer_sdp, offer_sdp, local_cert, nullptr, 1, nullptr, config);
+	ASSERT_NE(stream, nullptr);
+	stream->SetApplication(app);
+	stream->SetPreSrTimeouts(/*track_align_wait_ms=*/20, /*sr_wait_timeout_ms=*/30, /*timer_poll_ms=*/5);
+
+	auto make_opus = [](uint16_t seq, uint32_t ts) {
+		auto p = std::make_shared<RtpPacket>();
+		p->SetPayloadType(111);
+		p->SetSequenceNumber(seq);
+		p->SetTimestamp(ts);
+		p->SetSsrc(222222);
+		p->SetMarker(true);
+		const uint8_t opus[] = {0x78, 0x11, 0x22, 0x33};
+		p->SetPayload(opus, sizeof(opus));
+		return p;
+	};
+
+	// Queue 75 packets (> 2 * 32-frame timer chunks) with no SRs so the PreSR
+	// timer drains across 3 bounded ticks without starving the shared queue.
+	constexpr size_t kFrameCount = 75;
+	for (size_t i = 0; i < kFrameCount; ++i)
+	{
+		stream->OnRtpFrameReceived({make_opus(static_cast<uint16_t>(1 + i), static_cast<uint32_t>(50000 + i * 960))});
+	}
+	EXPECT_TRUE(router->Empty());
+
+	auto packets = router->WaitForCount(kFrameCount, std::chrono::milliseconds(1000));
+	ASSERT_EQ(packets.size(), kFrameCount);
+	for (size_t i = 0; i < kFrameCount; ++i)
+	{
+		EXPECT_EQ(packets[i]->GetPts(), static_cast<int64_t>(i * 960));
+	}
+
+	stream->Stop();
+}

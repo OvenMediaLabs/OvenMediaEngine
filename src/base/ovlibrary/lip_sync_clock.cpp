@@ -69,6 +69,7 @@ void LipSyncClock::Reset()
 		clock->_last_rtcp_timestamp = 0;
 		clock->_extended_rtcp_timestamp = 0;
 		clock->_target_sr_offset = 0;
+		clock->_latched_startup_sr.reset();
 		clock->_last_rtp_timestamp = 0;
 		clock->_extended_rtp_timestamp = 0;
 		clock->_dts_offset_history.clear();
@@ -130,9 +131,12 @@ int64_t LipSyncClock::EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool 
 
 	if (clock._dts_offset_history.empty())
 	{
-		int64_t offset = clock._target_sr_offset;
+		int64_t offset = clock._latched_startup_sr.has_value()
+							 ? clock._latched_startup_sr->sr_offset
+							 : clock._target_sr_offset;
 		if (record)
 		{
+			clock._latched_startup_sr.reset();
 			RecordDtsOffset(clock, extended_dts, offset, max_window_ticks);
 		}
 		return offset;
@@ -242,8 +246,18 @@ std::optional<uint64_t> LipSyncClock::PeekPTS(uint32_t id, uint32_t rtp_timestam
 	int64_t extended_rtp = 0;
 	if (clock->_first_rtp)
 	{
-		int32_t initial_diff = static_cast<int32_t>(rtp_timestamp - clock->_last_rtcp_timestamp);
-		extended_rtp = clock->_extended_rtcp_timestamp + initial_diff;
+		// Latch the SR mapping seen during startup origin peeking so concurrent
+		// RTCP SR updates before the first buffered frame's CalcPTS() cannot
+		// shift the initial offset below the seeded zero-based origin.
+		if (!clock->_latched_startup_sr.has_value())
+		{
+			clock->_latched_startup_sr = SrSnapshot{
+				clock->_last_rtcp_timestamp,
+				clock->_extended_rtcp_timestamp,
+				clock->_target_sr_offset};
+		}
+		int32_t initial_diff = static_cast<int32_t>(rtp_timestamp - clock->_latched_startup_sr->rtcp_timestamp);
+		extended_rtp = clock->_latched_startup_sr->extended_rtcp_timestamp + initial_diff;
 	}
 	else
 	{
@@ -276,10 +290,17 @@ std::optional<uint64_t> LipSyncClock::CalcPTS(uint32_t id, uint32_t rtp_timestam
 	int32_t delta = 0;
 	if (clock->_first_rtp)
 	{
-		// Anchor in the shared 32-bit RTP clock space relative to the SR so a
-		// 32-bit wrap between SR and the first RTP packet is handled cleanly.
-		int32_t initial_diff = static_cast<int32_t>(rtp_timestamp - clock->_last_rtcp_timestamp);
-		clock->_extended_rtp_timestamp = clock->_extended_rtcp_timestamp + initial_diff;
+		// Anchor in the shared 32-bit RTP clock space relative to the SR
+		// (consuming any latched startup SR snapshot from PeekPTS) so a 32-bit
+		// wrap or concurrent SR update between PeekPTS and CalcPTS is exact.
+		uint32_t anchor_rtcp_ts = clock->_latched_startup_sr.has_value()
+									  ? clock->_latched_startup_sr->rtcp_timestamp
+									  : clock->_last_rtcp_timestamp;
+		int64_t anchor_extended_rtcp_ts = clock->_latched_startup_sr.has_value()
+											  ? clock->_latched_startup_sr->extended_rtcp_timestamp
+											  : clock->_extended_rtcp_timestamp;
+		int32_t initial_diff = static_cast<int32_t>(rtp_timestamp - anchor_rtcp_ts);
+		clock->_extended_rtp_timestamp = anchor_extended_rtcp_ts + initial_diff;
 		clock->_last_rtp_timestamp = rtp_timestamp;
 		clock->_first_rtp = false;
 	}

@@ -610,3 +610,38 @@ TEST(ProviderStreamClockTest, SrToNoSrAndBackReconnectConvertsMicrosecondsToTrac
 	EXPECT_NEAR(v_sr_0, 903000, 2);
 	EXPECT_NEAR(a_sr_0, 481600, 2);
 }
+
+TEST(ProviderStreamClockTest, ConcurrentSrUpdateBetweenPeekAndFirstConvertPreservesNonNegativeOrigin)
+{
+	RtpSyncTestStream stream;
+	stream.AddTrack(MakeTrack(1, cmn::MediaType::Video, 90000));
+	stream.AddTrack(MakeTrack(2, cmn::MediaType::Audio, 48000));
+	stream.RegisterRtpClock(1, 1.0 / 90000.0);
+	stream.RegisterRtpClock(2, 1.0 / 48000.0);
+
+	constexpr uint32_t kNtpSec = 3991334000u;
+	constexpr uint32_t kLsw40Ms = static_cast<uint32_t>((40ULL << 32) / 1000ULL);
+	stream.UpdateSenderReportTimestamp(1, kNtpSec, 0u, 90000u);
+	stream.UpdateSenderReportTimestamp(2, kNtpSec, kLsw40Ms, 48000u);
+
+	auto v_peek = stream.PeekRtpTimestampUs(1, 90000u);
+	auto a_peek = stream.PeekRtpTimestampUs(2, 48000u);
+	ASSERT_TRUE(v_peek.has_value());
+	ASSERT_TRUE(a_peek.has_value());
+	stream.SeedStartTimestampUsIfUnset(std::min(*v_peek, *a_peek));
+
+	// Concurrent video SR arrives BEFORE the first buffered video frame is converted:
+	// RTP advances +10ms (+900 ticks) while NTP advances only +5ms (-5ms backward SR shift).
+	constexpr uint32_t kLsw5Ms = static_cast<uint32_t>((5ULL << 32) / 1000ULL);
+	stream.UpdateSenderReportTimestamp(1, kNtpSec, kLsw5Ms, 90900u);
+
+	int64_t v_pts_0 = -1, v_dts_0 = -1;
+	int64_t v_pts_1 = -1, v_dts_1 = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 90000, std::numeric_limits<uint32_t>::max(), v_pts_0, v_dts_0, 0, false));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 93000, std::numeric_limits<uint32_t>::max(), v_pts_1, v_dts_1, 0, false));
+
+	// Startup frame 0 must use the latched SR snapshot (0, not -450 / -5ms!), and frame 1 slews smoothly.
+	EXPECT_EQ(v_pts_0, 0);
+	EXPECT_EQ(v_dts_0, 0);
+	EXPECT_GT(v_pts_1, v_pts_0);
+}

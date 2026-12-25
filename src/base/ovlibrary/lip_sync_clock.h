@@ -21,6 +21,13 @@ public:
 	size_t GetDtsHistorySize(uint32_t id);
 
 private:
+	struct SrSnapshot
+	{
+		uint32_t rtcp_timestamp = 0;
+		int64_t extended_rtcp_timestamp = 0;
+		int64_t sr_offset = 0;
+	};
+
 	struct Clock
 	{
 		std::mutex   _lock;
@@ -33,6 +40,7 @@ private:
 		uint32_t     _last_rtcp_timestamp = 0;
 		int64_t      _extended_rtcp_timestamp = 0;
 		int64_t      _target_sr_offset = 0;  // sr_ntp_ticks - _extended_rtcp_timestamp
+		std::optional<SrSnapshot> _latched_startup_sr;
 		uint32_t     _last_rtp_timestamp = 0;
 		int64_t      _extended_rtp_timestamp = 0;
 		// Bounded history of (extended_dts -> applied_sr_offset) across the

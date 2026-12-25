@@ -120,7 +120,7 @@ namespace pvd
 								   bool cts_enabled,
 								   int64_t cts_offset_tb);
 		bool CanDrainPreSrFramesLocked(bool start_wait_timer);
-		void DrainPreSrFrames();
+		bool DrainPreSrFrames(bool bounded_for_timer = false);
 		void EnsurePreSrTimerScheduled();
 		ov::DelayQueueAction OnPreSrTimerTick();
 		static ov::DelayQueue &GetPreSrDeadlineQueue();
@@ -203,6 +203,7 @@ namespace pvd
 			std::optional<int32_t> cts;
 		};
 		static constexpr size_t kMaxPendingPreSrFrames = 256;
+		static constexpr size_t kMaxPreSrTimerDrainFramesPerTick = 32;
 		static constexpr int64_t kDefaultPreSrTrackAlignWaitMs = 500;
 		static constexpr int kDefaultPreSrTimerPollMs = 50;
 		int64_t _pre_sr_track_align_wait_ms = kDefaultPreSrTrackAlignWaitMs;
@@ -212,10 +213,14 @@ namespace pvd
 		std::atomic<bool> _pre_sr_timer_scheduled{false};
 		std::mutex _pre_sr_buffer_lock;
 		bool _pre_sr_flushing = false;
+		bool _pre_sr_timer_draining = false;
+		bool _pre_sr_seeded_start = false;
 		std::chrono::steady_clock::time_point _first_pre_sr_frame_time{};
 		std::deque<PendingPreSrFrame> _pending_pre_sr_frames;
 		std::set<uint32_t> _pending_pre_sr_track_ids;
 		std::set<uint32_t> _pre_sr_overflow_video_tracks;
+		std::set<uint32_t> _pre_sr_checked_video_tracks;
+		std::set<uint32_t> _pre_sr_video_tracks_needing_pli;
 
 		// RID to track ID mapping
 		// Key: "mid:rid" when the SDP a=mid identifier is available (disambiguates across m= sections with reused RIDs),
