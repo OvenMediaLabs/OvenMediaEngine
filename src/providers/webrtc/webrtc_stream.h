@@ -122,9 +122,9 @@ namespace pvd
 								   int64_t adjusted_dts);
 		bool CanDrainPreSrFramesLocked(bool start_wait_timer);
 		void DrainPreSrFrames();
-		void EnsurePreSrTimerStarted();
-		void StopPreSrTimer();
+		void EnsurePreSrTimerScheduled();
 		ov::DelayQueueAction OnPreSrTimerTick();
+		static ov::DelayQueue &GetPreSrDeadlineQueue();
 		static bool IsKeyframe(cmn::MediaCodecId codec_id, const std::shared_ptr<const ov::Data> &data);
 
 		ov::StopWatch _fir_timer;
@@ -189,8 +189,10 @@ namespace pvd
 		static constexpr int64_t kDefaultPreSrTrackAlignWaitMs = 500;
 		static constexpr int kDefaultPreSrTimerPollMs = 50;
 		int64_t _pre_sr_track_align_wait_ms = kDefaultPreSrTrackAlignWaitMs;
-		int _pre_sr_timer_poll_ms = kDefaultPreSrTimerPollMs;
+		std::atomic<int> _pre_sr_timer_poll_ms{kDefaultPreSrTimerPollMs};
 		std::atomic<bool> _pre_sr_decided{false};
+		std::atomic<bool> _pre_sr_stopped{false};
+		std::atomic<bool> _pre_sr_timer_scheduled{false};
 		std::mutex _pre_sr_buffer_lock;
 		bool _pre_sr_flushing = false;
 		std::chrono::steady_clock::time_point _first_pre_sr_frame_time{};
@@ -208,11 +210,5 @@ namespace pvd
 		session_id_t _ice_session_id = 0;
 
 		std::shared_ptr<const ac::RequestInfo> _request_info;
-
-		// Declared last so its worker thread is joined before any other member is destroyed.
-		std::atomic<bool> _pre_sr_timer_started{false};
-		std::mutex _pre_sr_timer_stop_lock;
-		bool _pre_sr_timer_stopped = false;
-		ov::DelayQueue _pre_sr_timer{"PreSR"};
 	};
 }

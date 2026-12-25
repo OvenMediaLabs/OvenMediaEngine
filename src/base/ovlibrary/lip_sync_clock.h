@@ -28,12 +28,15 @@ private:
 		uint64_t     _clock_rate = 0;
 		uint32_t     _last_rtcp_timestamp = 0;
 		int64_t      _extended_rtcp_timestamp = 0;
+		int64_t      _slew_start_dts = 0;
+		int64_t      _slew_start_offset = 0;
 		int64_t      _target_sr_offset = 0;  // sr_ntp_ticks - _extended_rtcp_timestamp
-		int64_t      _active_sr_offset = 0;  // slewed smoothly on minor backward SR jitter
 		uint32_t     _last_rtp_timestamp = 0;
 		int64_t      _extended_rtp_timestamp = 0;
-		int64_t      _last_extended_dts = 0;
+		int64_t      _max_extended_dts = 0;
 	};
+
+	static int64_t EvalSrOffset(const Clock &clock, int64_t extended_dts);
 
 	std::shared_mutex _map_lock;
 	// Id, Clock

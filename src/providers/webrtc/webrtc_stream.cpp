@@ -102,8 +102,17 @@ namespace pvd
 
 	WebRTCStream::~WebRTCStream()
 	{
-		StopPreSrTimer();
+		_pre_sr_stopped.store(true, std::memory_order_release);
 		logtt("WebRTCStream(%s/%d) is destroyed", GetName().CStr(), GetId());
+	}
+
+	ov::DelayQueue &WebRTCStream::GetPreSrDeadlineQueue()
+	{
+		// Shared across all WebRTC streams so no per-stream timer thread persists after startup.
+		// Initialized on first use (after the logger) so its thread joins before logger teardown.
+		static ov::DelayQueue queue{"PreSR"};
+		[[maybe_unused]] static const bool started = queue.Start();
+		return queue;
 	}
 
 	void WebRTCStream::SetPreSrTimeouts(int64_t track_align_wait_ms, int64_t sr_wait_timeout_ms, int timer_poll_ms)
@@ -113,30 +122,25 @@ namespace pvd
 			_pre_sr_track_align_wait_ms = std::max<int64_t>(0, track_align_wait_ms);
 		}
 		SetRtcpSrWaitTimeoutMs(std::max<int64_t>(0, sr_wait_timeout_ms));
-		{
-			std::lock_guard<std::mutex> timer_lock(_pre_sr_timer_stop_lock);
-			_pre_sr_timer_poll_ms = std::max<int>(1, timer_poll_ms);
-		}
+		_pre_sr_timer_poll_ms.store(std::max<int>(1, timer_poll_ms), std::memory_order_relaxed);
 	}
 
-	void WebRTCStream::EnsurePreSrTimerStarted()
+	void WebRTCStream::EnsurePreSrTimerScheduled()
 	{
-		if (_pre_sr_timer_started.load(std::memory_order_acquire))
+		if (_pre_sr_stopped.load(std::memory_order_acquire) ||
+			_pre_sr_decided.load(std::memory_order_acquire))
 		{
 			return;
 		}
 
-		std::lock_guard<std::mutex> timer_lock(_pre_sr_timer_stop_lock);
-		if (_pre_sr_timer_started.load(std::memory_order_relaxed) || _pre_sr_timer_stopped)
+		bool expected = false;
+		if (_pre_sr_timer_scheduled.compare_exchange_strong(expected, true, std::memory_order_acq_rel) == false)
 		{
 			return;
 		}
-
-		_pre_sr_timer_started.store(true, std::memory_order_release);
-		_pre_sr_timer.Start();
 
 		std::weak_ptr<pvd::Stream> weak_self = Stream::GetSharedPtr();
-		_pre_sr_timer.Push(
+		GetPreSrDeadlineQueue().Push(
 			[weak_self](void *) -> ov::DelayQueueAction {
 				auto stream_base = weak_self.lock();
 				if (stream_base == nullptr)
@@ -145,20 +149,13 @@ namespace pvd
 				}
 				return std::static_pointer_cast<WebRTCStream>(stream_base)->OnPreSrTimerTick();
 			},
-			_pre_sr_timer_poll_ms);
-	}
-
-	void WebRTCStream::StopPreSrTimer()
-	{
-		std::lock_guard<std::mutex> timer_lock(_pre_sr_timer_stop_lock);
-		_pre_sr_timer_stopped = true;
-		_pre_sr_timer.Clear();
-		_pre_sr_timer.Stop();
+			_pre_sr_timer_poll_ms.load(std::memory_order_relaxed));
 	}
 
 	ov::DelayQueueAction WebRTCStream::OnPreSrTimerTick()
 	{
-		if (_pre_sr_decided.load(std::memory_order_acquire) ||
+		if (_pre_sr_stopped.load(std::memory_order_acquire) ||
+			_pre_sr_decided.load(std::memory_order_acquire) ||
 			GetState() == Stream::State::STOPPED ||
 			GetState() == Stream::State::TERMINATED)
 		{
@@ -168,14 +165,18 @@ namespace pvd
 		std::shared_lock<std::shared_mutex> stop_lock(_start_stop_lock, std::try_to_lock);
 		if (stop_lock.owns_lock() == false)
 		{
-			if (GetState() == Stream::State::STOPPED || GetState() == Stream::State::TERMINATED)
+			if (_pre_sr_stopped.load(std::memory_order_acquire) ||
+				GetState() == Stream::State::STOPPED ||
+				GetState() == Stream::State::TERMINATED)
 			{
 				return ov::DelayQueueAction::Stop;
 			}
 			return ov::DelayQueueAction::Repeat;
 		}
 
-		if (GetState() == Stream::State::STOPPED || GetState() == Stream::State::TERMINATED)
+		if (_pre_sr_stopped.load(std::memory_order_acquire) ||
+			GetState() == Stream::State::STOPPED ||
+			GetState() == Stream::State::TERMINATED)
 		{
 			return ov::DelayQueueAction::Stop;
 		}
@@ -837,10 +838,18 @@ namespace pvd
 	{
 		bool result;
 
-		StopPreSrTimer();
+		_pre_sr_stopped.store(true, std::memory_order_release);
 
 		{
 			std::lock_guard<std::shared_mutex> lock(_start_stop_lock);
+
+			{
+				std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
+				_pending_pre_sr_frames.clear();
+				_pending_pre_sr_track_ids.clear();
+				_pre_sr_overflow_video_tracks.clear();
+				_pre_sr_decided.store(true, std::memory_order_release);
+			}
 
 			if (GetState() == Stream::State::STOPPED || GetState() == Stream::State::TERMINATED)
 			{
@@ -1101,7 +1110,7 @@ namespace pvd
 			}
 			else if (buffered)
 			{
-				EnsurePreSrTimerStarted();
+				EnsurePreSrTimerScheduled();
 			}
 			if (buffered)
 			{

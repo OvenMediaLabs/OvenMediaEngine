@@ -342,3 +342,47 @@ TEST(LipSyncClockTest, OneTickDeltaRemainsStrictlyIncreasingAndCtsBoundsDtsSlew)
 	EXPECT_NEAR(dts2, 2700, 2);  // +30ms
 	EXPECT_NEAR(dts3, 4050, 2);  // +45ms
 }
+
+
+TEST(LipSyncClockTest, PtsOrderedCtsFramesPreserveMonotonicDtsAfterReorder)
+{
+	// Frames arrive out of the RTP jitter buffer in PTS order (I, B, B, P):
+	//   I0: PTS=60ms,  CTS=60ms  -> raw DTS =  0ms
+	//   B1: PTS=90ms,  CTS=30ms  -> raw DTS = 60ms
+	//   B2: PTS=120ms, CTS=30ms  -> raw DTS = 90ms
+	//   P3: PTS=150ms, CTS=120ms -> raw DTS = 30ms
+	// With a -45ms backward SR shift right after I0, evaluating SR slew by
+	// decode timestamp (rather than arrival order) must yield reordered DTS
+	// values 0, +15, +30, +45ms (strictly increasing).
+	RtpSyncTestStream stream;
+	stream.AddTrack(MakeTrack(1, cmn::MediaType::Video, 90000));
+	stream.AddTrack(MakeTrack(2, cmn::MediaType::Audio, 48000));
+	stream.RegisterRtpClock(1, 1.0 / 90000.0);
+	stream.RegisterRtpClock(2, 1.0 / 48000.0);
+
+	constexpr uint32_t kNtpSec = 3991334000u;
+	constexpr uint32_t kLsw55Ms = static_cast<uint32_t>((55ULL << 32) / 1000ULL);
+	stream.UpdateSenderReportTimestamp(1, kNtpSec, 0u, 100000u);
+	stream.UpdateSenderReportTimestamp(2, kNtpSec, 0u, 50000u);
+
+	int64_t pts_i0 = -1, dts_i0 = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 105400, std::numeric_limits<uint32_t>::max(), pts_i0, dts_i0, 5400, true));
+	EXPECT_EQ(dts_i0, 0);
+
+	// -45ms backward SR shift (+100ms RTP vs +55ms NTP).
+	stream.UpdateSenderReportTimestamp(1, kNtpSec, kLsw55Ms, 109000u);
+
+	int64_t pts_b1 = -1, dts_b1 = -1;
+	int64_t pts_b2 = -1, dts_b2 = -1;
+	int64_t pts_p3 = -1, dts_p3 = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 108100, std::numeric_limits<uint32_t>::max(), pts_b1, dts_b1, 2700, true));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 110800, std::numeric_limits<uint32_t>::max(), pts_b2, dts_b2, 2700, true));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 113500, std::numeric_limits<uint32_t>::max(), pts_p3, dts_p3, 10800, true));
+
+	EXPECT_NEAR(dts_p3, 1350, 2);  // +15ms
+	EXPECT_NEAR(dts_b1, 2700, 2);  // +30ms
+	EXPECT_NEAR(dts_b2, 4050, 2);  // +45ms
+	EXPECT_LT(dts_i0, dts_p3);
+	EXPECT_LT(dts_p3, dts_b1);
+	EXPECT_LT(dts_b1, dts_b2);
+}

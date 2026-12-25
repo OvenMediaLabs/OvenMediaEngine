@@ -23,6 +23,9 @@ TEST(WebRTCStartBitrateHint, ReplacesOfferedValue)
 }
 
 
+#include <condition_variable>
+#include <mutex>
+
 #include "base/info/application.h"
 #include "base/mediarouter/mediarouter_application_interface.h"
 #include "modules/rtp_rtcp/rtcp_info/sender_report.h"
@@ -68,11 +71,38 @@ namespace
 							  const std::shared_ptr<info::Stream> &,
 							  const std::shared_ptr<MediaPacket> &packet) override
 		{
-			packets.push_back(packet);
+			{
+				std::lock_guard<std::mutex> lock(_mutex);
+				_packets.push_back(packet);
+			}
+			_cv.notify_all();
 			return true;
 		}
 
-		std::vector<std::shared_ptr<MediaPacket>> packets;
+		std::vector<std::shared_ptr<MediaPacket>> Snapshot() const
+		{
+			std::lock_guard<std::mutex> lock(_mutex);
+			return _packets;
+		}
+
+		bool Empty() const
+		{
+			std::lock_guard<std::mutex> lock(_mutex);
+			return _packets.empty();
+		}
+
+		std::vector<std::shared_ptr<MediaPacket>> WaitForCount(size_t expected_count,
+															   std::chrono::milliseconds timeout) const
+		{
+			std::unique_lock<std::mutex> lock(_mutex);
+			_cv.wait_for(lock, timeout, [&] { return _packets.size() >= expected_count; });
+			return _packets;
+		}
+
+	private:
+		mutable std::mutex _mutex;
+		mutable std::condition_variable _cv;
+		std::vector<std::shared_ptr<MediaPacket>> _packets;
 	};
 	class TestWebRTCApp : public pvd::Application
 	{
@@ -241,7 +271,7 @@ TEST(WebRTCStreamRtcpSrStartup, BuffersPreSrKeyframeAndAudioThenFlushesInNtpSync
 	stream->OnRtpFrameReceived({make_opus(2, 50960)});
 
 	// Still waiting for both RTCP SRs -> buffered, nothing dropped or emitted yet.
-	EXPECT_TRUE(router->packets.empty());
+	EXPECT_TRUE(router->Empty());
 
 	// First SR (video at NTP t = 3991334000.000s -> rtp_ts = 100000): still waiting for audio SR.
 	constexpr uint32_t kNtpSec = 3991334000u;
@@ -252,7 +282,7 @@ TEST(WebRTCStreamRtcpSrStartup, BuffersPreSrKeyframeAndAudioThenFlushesInNtpSync
 	sr_video->SetLsw(0u);
 	sr_video->SetTimestamp(100000u);
 	stream->OnRtcpReceived(sr_video);
-	EXPECT_TRUE(router->packets.empty());
+	EXPECT_TRUE(router->Empty());
 
 	// Second SR (audio at NTP t = 3991334000.040s -> rtp_ts = 50000): both SRs present -> immediate flush!
 	auto sr_audio = std::make_shared<SenderReport>();
@@ -262,18 +292,19 @@ TEST(WebRTCStreamRtcpSrStartup, BuffersPreSrKeyframeAndAudioThenFlushesInNtpSync
 	sr_audio->SetTimestamp(50000u);
 	stream->OnRtcpReceived(sr_audio);
 
-	ASSERT_EQ(router->packets.size(), 3u);
+	auto packets = router->Snapshot();
+	ASSERT_EQ(packets.size(), 3u);
 	// Arrival order preserved: audio[0], video[0] (IDR keyframe!), audio[1]
-	EXPECT_EQ(router->packets[0]->GetMediaType(), cmn::MediaType::Audio);
-	EXPECT_EQ(router->packets[1]->GetMediaType(), cmn::MediaType::Video);
-	EXPECT_EQ(router->packets[2]->GetMediaType(), cmn::MediaType::Audio);
+	EXPECT_EQ(packets[0]->GetMediaType(), cmn::MediaType::Audio);
+	EXPECT_EQ(packets[1]->GetMediaType(), cmn::MediaType::Video);
+	EXPECT_EQ(packets[2]->GetMediaType(), cmn::MediaType::Audio);
 
 	// Earliest track (video at +0ms) anchors PTS = 0; audio[0] (+40ms) = 1920 samples; audio[1] (+60ms) = 2880 samples!
-	EXPECT_EQ(router->packets[1]->GetPts(), 0);
-	EXPECT_EQ(router->packets[1]->GetDts(), 0);
-	EXPECT_GT(router->packets[1]->GetDataLength(), 16u);  // SPS/PPS + IDR preserved!
-	EXPECT_NEAR(router->packets[0]->GetPts(), 1920, 2);
-	EXPECT_NEAR(router->packets[2]->GetPts(), 2880, 2);
+	EXPECT_EQ(packets[1]->GetPts(), 0);
+	EXPECT_EQ(packets[1]->GetDts(), 0);
+	EXPECT_GT(packets[1]->GetDataLength(), 16u);  // SPS/PPS + IDR preserved!
+	EXPECT_NEAR(packets[0]->GetPts(), 1920, 2);
+	EXPECT_NEAR(packets[2]->GetPts(), 2880, 2);
 
 	stream->Stop();
 }
@@ -351,16 +382,17 @@ TEST(WebRTCStreamRtcpSrStartup, WaitsForBothTracksWhenSrsArriveBeforeMedia)
 
 	// Audio (+40ms) arrives first; must wait briefly for video (+0ms) before picking origin.
 	stream->OnRtpFrameReceived({make_opus(1, 50000)});
-	EXPECT_TRUE(router->packets.empty());
+	EXPECT_TRUE(router->Empty());
 
 	// Video (+0ms) arrives -> both tracks present -> common origin (0ms) fixed once, no discontinuity!
 	stream->OnRtpFrameReceived({make_h264_idr(10, 100000)});
 	stream->OnRtpFrameReceived({make_opus(2, 50960)});
 
-	ASSERT_EQ(router->packets.size(), 3u);
-	EXPECT_NEAR(router->packets[0]->GetPts(), 1920, 2);
-	EXPECT_EQ(router->packets[1]->GetPts(), 0);
-	EXPECT_NEAR(router->packets[2]->GetPts() - router->packets[0]->GetPts(), 960, 1);
+	auto packets = router->Snapshot();
+	ASSERT_EQ(packets.size(), 3u);
+	EXPECT_NEAR(packets[0]->GetPts(), 1920, 2);
+	EXPECT_EQ(packets[1]->GetPts(), 0);
+	EXPECT_NEAR(packets[2]->GetPts() - packets[0]->GetPts(), 960, 1);
 
 	stream->Stop();
 }
@@ -445,13 +477,14 @@ TEST(WebRTCStreamRtcpSrStartup, IncludesCompositionTimeDtsInStartupOrigin)
 	sr_audio->SetTimestamp(50000u);
 	stream->OnRtcpReceived(sr_audio);
 
-	ASSERT_EQ(router->packets.size(), 2u);
-	EXPECT_EQ(router->packets[0]->GetMediaType(), cmn::MediaType::Audio);
-	EXPECT_NEAR(router->packets[0]->GetPts(), 1920, 2);  // +40ms
-	EXPECT_EQ(router->packets[1]->GetMediaType(), cmn::MediaType::Video);
-	EXPECT_NEAR(router->packets[1]->GetPts(), 3600, 2);  // +40ms (aligned with audio!)
-	EXPECT_GE(router->packets[1]->GetDts(), 0);
-	EXPECT_NEAR(router->packets[1]->GetDts(), 0, 2);     // DTS = 0ms (non-negative!)
+	auto packets = router->Snapshot();
+	ASSERT_EQ(packets.size(), 2u);
+	EXPECT_EQ(packets[0]->GetMediaType(), cmn::MediaType::Audio);
+	EXPECT_NEAR(packets[0]->GetPts(), 1920, 2);  // +40ms
+	EXPECT_EQ(packets[1]->GetMediaType(), cmn::MediaType::Video);
+	EXPECT_NEAR(packets[1]->GetPts(), 3600, 2);  // +40ms (aligned with audio!)
+	EXPECT_GE(packets[1]->GetDts(), 0);
+	EXPECT_NEAR(packets[1]->GetDts(), 0, 2);     // DTS = 0ms (non-negative!)
 
 	stream->Stop();
 }
@@ -518,16 +551,13 @@ TEST(WebRTCStreamRtcpSrStartup, DeadlineTimerDrainsStaticKeyframeWithoutFurtherP
 		stream->OnRtcpReceived(sr_audio);
 
 		stream->OnRtpFrameReceived({make_h264_idr(1, 100000)});
-		EXPECT_TRUE(router->packets.empty());
+		EXPECT_TRUE(router->Empty());
 
 		// No more RTP or RTCP packets arrive; deadline timer must drain the buffered keyframe automatically.
-		for (int i = 0; i < 40 && router->packets.empty(); ++i)
-		{
-			std::this_thread::sleep_for(std::chrono::milliseconds(10));
-		}
-		ASSERT_EQ(router->packets.size(), 1u);
-		EXPECT_EQ(router->packets[0]->GetMediaType(), cmn::MediaType::Video);
-		EXPECT_EQ(router->packets[0]->GetPts(), 0);
+		auto packets = router->WaitForCount(1u, std::chrono::milliseconds(500));
+		ASSERT_EQ(packets.size(), 1u);
+		EXPECT_EQ(packets[0]->GetMediaType(), cmn::MediaType::Video);
+		EXPECT_EQ(packets[0]->GetPts(), 0);
 
 		stream->Stop();
 	}
@@ -555,15 +585,12 @@ TEST(WebRTCStreamRtcpSrStartup, DeadlineTimerDrainsStaticKeyframeWithoutFurtherP
 		stream->SetPreSrTimeouts(/*track_align_wait_ms=*/30, /*sr_wait_timeout_ms=*/40, /*timer_poll_ms=*/10);
 
 		stream->OnRtpFrameReceived({make_h264_idr(1, 100000)});
-		EXPECT_TRUE(router->packets.empty());
+		EXPECT_TRUE(router->Empty());
 
-		for (int i = 0; i < 40 && router->packets.empty(); ++i)
-		{
-			std::this_thread::sleep_for(std::chrono::milliseconds(10));
-		}
-		ASSERT_EQ(router->packets.size(), 1u);
-		EXPECT_EQ(router->packets[0]->GetMediaType(), cmn::MediaType::Video);
-		EXPECT_EQ(router->packets[0]->GetPts(), 0);
+		auto packets = router->WaitForCount(1u, std::chrono::milliseconds(500));
+		ASSERT_EQ(packets.size(), 1u);
+		EXPECT_EQ(packets[0]->GetMediaType(), cmn::MediaType::Video);
+		EXPECT_EQ(packets[0]->GetPts(), 0);
 
 		stream->Stop();
 	}
