@@ -1068,12 +1068,21 @@ namespace pvd
 			}
 		}
 
+		if (_pre_sr_stopped.load(std::memory_order_acquire))
+		{
+			return;
+		}
+
 		if (_pre_sr_decided.load(std::memory_order_acquire) == false)
 		{
 			bool should_flush = false;
 			bool buffered = false;
 			{
 				std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
+				if (_pre_sr_stopped.load(std::memory_order_relaxed))
+				{
+					return;
+				}
 				if (_pre_sr_decided.load(std::memory_order_relaxed) == false)
 				{
 					buffered = true;
@@ -1182,9 +1191,11 @@ namespace pvd
 			std::set<uint32_t> overflow_tracks;
 			{
 				std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
-				if (_pending_pre_sr_frames.empty())
+				if (_pre_sr_stopped.load(std::memory_order_acquire) || _pending_pre_sr_frames.empty())
 				{
+					_pending_pre_sr_frames.clear();
 					_pending_pre_sr_track_ids.clear();
+					_pre_sr_overflow_video_tracks.clear();
 					_pre_sr_flushing = false;
 					_pre_sr_decided.store(true, std::memory_order_release);
 					break;
@@ -1225,6 +1236,11 @@ namespace pvd
 
 			for (const auto &item : batch)
 			{
+				if (_pre_sr_stopped.load(std::memory_order_acquire))
+				{
+					break;
+				}
+
 				auto track = GetTrack(item.track_id);
 				if (track == nullptr)
 				{
@@ -1254,6 +1270,17 @@ namespace pvd
 									  cts_offset_tb);
 			}
 
+			if (_pre_sr_stopped.load(std::memory_order_acquire))
+			{
+				std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
+				_pending_pre_sr_frames.clear();
+				_pending_pre_sr_track_ids.clear();
+				_pre_sr_overflow_video_tracks.clear();
+				_pre_sr_flushing = false;
+				_pre_sr_decided.store(true, std::memory_order_release);
+				break;
+			}
+
 			for (uint32_t overflow_tid : overflow_tracks)
 			{
 				if (checked_video_tracks.count(overflow_tid) == 0)
@@ -1263,7 +1290,7 @@ namespace pvd
 			}
 		}
 
-		if (_rtp_rtcp != nullptr)
+		if (!_pre_sr_stopped.load(std::memory_order_acquire) && _rtp_rtcp != nullptr)
 		{
 			for (uint32_t tid : video_tracks_needing_pli)
 			{
@@ -1587,12 +1614,14 @@ namespace pvd
 
 			UpdateSenderReportTimestamp(track_id.value(), sr->GetMsw(), sr->GetLsw(), sr->GetTimestamp());
 
-			if (_pre_sr_decided.load(std::memory_order_acquire) == false)
+			if (_pre_sr_stopped.load(std::memory_order_acquire) == false &&
+				_pre_sr_decided.load(std::memory_order_acquire) == false)
 			{
 				bool should_flush = false;
 				{
 					std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
-					if (_pre_sr_decided.load(std::memory_order_relaxed) == false &&
+					if (_pre_sr_stopped.load(std::memory_order_relaxed) == false &&
+						_pre_sr_decided.load(std::memory_order_relaxed) == false &&
 						_pre_sr_flushing == false &&
 						CanDrainPreSrFramesLocked(/*start_wait_timer=*/false) == true)
 					{
