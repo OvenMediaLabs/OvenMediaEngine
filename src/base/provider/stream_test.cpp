@@ -134,6 +134,8 @@ namespace
 		}
 
 		using pvd::Stream::AdjustRtpTimestamp;
+		using pvd::Stream::ClearRtpClocks;
+		using pvd::Stream::OnSourceChanged;
 		using pvd::Stream::PeekRtpTimestampUs;
 		using pvd::Stream::RegisterRtpClock;
 		using pvd::Stream::SeedStartTimestampUsIfUnset;
@@ -394,4 +396,108 @@ TEST(LipSyncClockTest, PtsOrderedCtsFramesPreserveMonotonicDtsAfterReorder)
 	EXPECT_LT(dts_i0, dts_p3);
 	EXPECT_LT(dts_p3, dts_b1);
 	EXPECT_LT(dts_b1, dts_b2);
+}
+
+TEST(ProviderStreamClockTest, SourceChangeAndReregisterResetRtpClockForLowerSessionOrigin)
+{
+	constexpr uint32_t kNtpSec = 3991334000u;
+
+	// 1. Re-registering an existing track ID replaces clock state and clears readiness.
+	LipSyncClock clock;
+	ASSERT_TRUE(clock.RegisterRtpClock(2, 1.0 / 48000.0));
+	ASSERT_TRUE(clock.UpdateSenderReportTime(2, kNtpSec, 0u, 48000000u));
+	EXPECT_TRUE(clock.IsEnabled());
+	auto p_old = clock.CalcPTS(2, 48000000u);
+	ASSERT_TRUE(p_old.has_value());
+
+	ASSERT_TRUE(clock.RegisterRtpClock(2, 1.0 / 48000.0));
+	EXPECT_FALSE(clock.IsEnabled());
+	ASSERT_TRUE(clock.UpdateSenderReportTime(2, kNtpSec + 5u, 0u, 1000u));
+	EXPECT_TRUE(clock.IsEnabled());
+	auto p_new_0 = clock.CalcPTS(2, 1000u);
+	auto p_new_1 = clock.CalcPTS(2, 1960u);
+	ASSERT_TRUE(p_new_0.has_value());
+	ASSERT_TRUE(p_new_1.has_value());
+	EXPECT_EQ(*p_new_1 - *p_new_0, 960u);
+
+	// 2. Full PullStream/RtspcStream reconnect sequence: ClearRtpClocks + RegisterRtpClock + OnSourceChanged.
+	RtpSyncTestStream stream;
+	stream.AddTrack(MakeTrack(0, cmn::MediaType::Video, 90000));
+	stream.AddTrack(MakeTrack(2, cmn::MediaType::Audio, 48000));
+	stream.RegisterRtpClock(0, 1.0 / 90000.0);
+	stream.RegisterRtpClock(2, 1.0 / 48000.0);
+
+	stream.UpdateSenderReportTimestamp(0, kNtpSec, 0u, 90000000u);
+	stream.UpdateSenderReportTimestamp(2, kNtpSec, 0u, 48000000u);
+
+	int64_t v_s1_0 = -1, v_s1_1 = -1;
+	int64_t a_s1_0 = -1, a_s1_1 = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(0, 90000000, std::numeric_limits<uint32_t>::max(), v_s1_0));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 48000000, std::numeric_limits<uint32_t>::max(), a_s1_0));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(0, 90003000, std::numeric_limits<uint32_t>::max(), v_s1_1));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 48000960, std::numeric_limits<uint32_t>::max(), a_s1_1));
+	EXPECT_EQ(a_s1_1 - a_s1_0, 960);
+
+	// Reconnect to a new RTSP session whose RTP timestamps start near zero (2000 / 1000).
+	stream.ClearRtpClocks();
+	stream.RegisterRtpClock(0, 1.0 / 90000.0);
+	stream.RegisterRtpClock(2, 1.0 / 48000.0);
+	stream.OnSourceChanged();
+
+	// Before the new session's SRs arrive, packets wait for SR readiness rather than using stale clocks.
+	int64_t pre_sr_pts = -1;
+	EXPECT_FALSE(stream.AdjustRtpTimestamp(2, 1000, std::numeric_limits<uint32_t>::max(), pre_sr_pts));
+
+	stream.UpdateSenderReportTimestamp(0, kNtpSec + 10u, 0u, 2000u);
+	stream.UpdateSenderReportTimestamp(2, kNtpSec + 10u, 0u, 1000u);
+
+	int64_t a_s2_0 = -1, a_s2_1 = -1;
+	int64_t v_s2_0 = -1, v_s2_1 = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 1000, std::numeric_limits<uint32_t>::max(), a_s2_0));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 1960, std::numeric_limits<uint32_t>::max(), a_s2_1));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(0, 2000, std::numeric_limits<uint32_t>::max(), v_s2_0));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(0, 5000, std::numeric_limits<uint32_t>::max(), v_s2_1));
+
+	// Timestamps continue seamlessly from Session 1 and advance immediately without freezing.
+	EXPECT_GE(a_s2_0, a_s1_1);
+	EXPECT_EQ(a_s2_1 - a_s2_0, 960);
+	EXPECT_GE(v_s2_0, v_s1_1);
+	EXPECT_EQ(v_s2_1 - v_s2_0, 3000);
+}
+
+TEST(LipSyncClockTest, OutOfOrderInsertionsPruneDtsHistoryEntriesAndWindow)
+{
+	LipSyncClock clock;
+	ASSERT_TRUE(clock.RegisterRtpClock(1, 1.0 / 90000.0));
+
+	constexpr uint32_t kNtpSec = 3991334000u;
+	ASSERT_TRUE(clock.UpdateSenderReportTime(1, kNtpSec, 0u, 100000u));
+
+	// Advance to t = 20s (1,800,000 ticks at 90 kHz); the t = 0 entry (> 10s old) is pruned.
+	ASSERT_TRUE(clock.CalcPTS(1, 100000u).has_value());
+	ASSERT_TRUE(clock.CalcPTS(1, 1900000u).has_value());
+	EXPECT_EQ(clock.GetDtsHistorySize(1), 1u);
+
+	// Inject an out-of-order CTS packet whose extended_dts is 15s older than newest_dts (> 10s window),
+	// followed by >100 out-of-order CTS packets inside the 10s window, then a backward SR slew.
+	ASSERT_TRUE(clock.CalcPTS(1, 1900000u, /*cts_offset_ticks=*/1350000, /*allow_non_monotonic_pts=*/true).has_value());
+	EXPECT_EQ(clock.GetDtsHistorySize(1), 1u);
+
+	for (int i = 1; i <= 120; ++i)
+	{
+		auto p = clock.CalcPTS(1, 1900000u + static_cast<uint32_t>(i * 10),
+							   /*cts_offset_ticks=*/static_cast<int64_t>(i * 20),
+							   /*allow_non_monotonic_pts=*/true);
+		ASSERT_TRUE(p.has_value());
+	}
+	EXPECT_EQ(clock.GetDtsHistorySize(1), 64u);
+
+	// Shift SR offset by -20ms at +100ms RTP (+80ms NTP). Because the >10s entry at extended_dts=550,000
+	// was pruned immediately upon insertion, a subsequent frame at extended_dts=1,903,000 slews cleanly
+	// from the recent anchor rather than interpolating against a stale >10s-old entry.
+	constexpr uint32_t kLsw20s080Ms = static_cast<uint32_t>((80ULL << 32) / 1000ULL);
+	ASSERT_TRUE(clock.UpdateSenderReportTime(1, kNtpSec + 20u, kLsw20s080Ms, 1909000u));
+	auto p_next = clock.CalcPTS(1, 1903000u, 0, true);
+	ASSERT_TRUE(p_next.has_value());
+	EXPECT_GT(*p_next, static_cast<uint64_t>(kNtpSec + 20u) * 90000ULL);
 }

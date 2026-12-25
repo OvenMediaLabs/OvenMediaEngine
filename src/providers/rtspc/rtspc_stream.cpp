@@ -388,6 +388,7 @@ namespace pvd
 
 		int interleaved_channel = 0;
 
+		ClearRtpClocks();
 		_rtp_rtcp = std::make_shared<RtpRtcp>(RtpRtcpInterface::GetSharedPtr());
 
 		auto media_desc_list = _sdp.GetMediaList();

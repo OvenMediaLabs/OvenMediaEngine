@@ -521,11 +521,24 @@ namespace pvd
 		_start_timestamp_us = -1LL;
 
 		_source_timestamp_map.clear();
+		_last_origin_ts_map[0].clear();
+		_last_origin_ts_map[1].clear();
+		_wraparound_count_map[0].clear();
+		_wraparound_count_map[1].clear();
+
+		_rtp_lip_sync_clock.Reset();
+		_rtp_timestamp_method = RtpTimestampCalculationMethod::UNDER_DECISION;
+		_first_rtp_received_time.Stop();
 	}
 
 	void Stream::RegisterRtpClock(uint32_t track_id, double clock_rate)
 	{
 		_rtp_lip_sync_clock.RegisterRtpClock(track_id, clock_rate);
+	}
+
+	void Stream::ClearRtpClocks()
+	{
+		_rtp_lip_sync_clock.Clear();
 	}
 
 	void Stream::UpdateSenderReportTimestamp(uint32_t track_id, uint32_t msw, uint32_t lsw, uint32_t timestamp)

@@ -8,6 +8,8 @@ public:
 	LipSyncClock() = default;
 
 	bool RegisterRtpClock(uint32_t id, double timebase);
+	void Reset();
+	void Clear();
 
 	std::optional<uint64_t> CalcPTS(uint32_t id, uint32_t rtp_timestamp,
 									int64_t cts_offset_ticks = 0,
@@ -16,11 +18,13 @@ public:
 	bool UpdateSenderReportTime(uint32_t id, uint32_t ntp_msw, uint32_t ntp_lsw, uint32_t rtcp_timestamp);
 
 	bool IsEnabled();
+	size_t GetDtsHistorySize(uint32_t id);
 
 private:
 	struct Clock
 	{
 		std::mutex   _lock;
+		uint64_t     _generation = 0;
 		bool         _updated = false;
 		bool         _first_sr = true;
 		bool         _first_rtp = true;
@@ -37,6 +41,7 @@ private:
 		std::map<int64_t, int64_t> _dts_offset_history;
 	};
 
+	static void RecordDtsOffset(Clock &clock, int64_t extended_dts, int64_t chosen_offset, int64_t max_window_ticks);
 	static int64_t EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool record);
 
 	std::shared_mutex _map_lock;

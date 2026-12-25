@@ -153,6 +153,7 @@ namespace pvd
 
 		// For RTP
 		void RegisterRtpClock(uint32_t track_id, double clock_rate);
+		void ClearRtpClocks();
 		void UpdateSenderReportTimestamp(uint32_t track_id, uint32_t msw, uint32_t lsw, uint32_t timestamp);
 		bool DecideRtpTimestampMethodIfReady(bool start_wait_timer = true);
 		std::optional<int64_t> PeekRtpTimestampUs(uint32_t track_id, uint32_t rtp_timestamp);

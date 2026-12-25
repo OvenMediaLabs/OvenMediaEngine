@@ -45,15 +45,58 @@ bool LipSyncClock::RegisterRtpClock(uint32_t id, double timebase)
 	}
 
 	std::lock_guard<std::shared_mutex> lock(_map_lock);
-	_clock_map.emplace(id, clock);
+	_clock_map[id] = clock;
+	_clock_enabled_map.erase(id);
 
 	return true;
+}
+
+void LipSyncClock::Reset()
+{
+	std::lock_guard<std::shared_mutex> map_lock(_map_lock);
+	_clock_enabled_map.clear();
+	for (auto &[id, clock] : _clock_map)
+	{
+		if (clock == nullptr)
+		{
+			continue;
+		}
+		std::lock_guard<std::mutex> clock_lock(clock->_lock);
+		++clock->_generation;
+		clock->_updated = false;
+		clock->_first_sr = true;
+		clock->_first_rtp = true;
+		clock->_last_rtcp_timestamp = 0;
+		clock->_extended_rtcp_timestamp = 0;
+		clock->_target_sr_offset = 0;
+		clock->_last_rtp_timestamp = 0;
+		clock->_extended_rtp_timestamp = 0;
+		clock->_dts_offset_history.clear();
+	}
+}
+
+void LipSyncClock::Clear()
+{
+	std::lock_guard<std::shared_mutex> map_lock(_map_lock);
+	_clock_enabled_map.clear();
+	_clock_map.clear();
 }
 
 bool LipSyncClock::IsEnabled()
 {
 	std::shared_lock<std::shared_mutex> lock(_map_lock);
 	return !_clock_map.empty() && _clock_enabled_map.size() == _clock_map.size();
+}
+
+size_t LipSyncClock::GetDtsHistorySize(uint32_t id)
+{
+	auto clock = GetClock(id);
+	if (clock == nullptr)
+	{
+		return 0;
+	}
+	std::lock_guard<std::mutex> lock(clock->_lock);
+	return clock->_dts_offset_history.size();
 }
 
 std::shared_ptr<LipSyncClock::Clock> LipSyncClock::GetClock(uint32_t id)
@@ -67,9 +110,21 @@ std::shared_ptr<LipSyncClock::Clock> LipSyncClock::GetClock(uint32_t id)
 	return it->second;
 }
 
-int64_t LipSyncClock::EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool record)
+void LipSyncClock::RecordDtsOffset(Clock &clock, int64_t extended_dts, int64_t chosen_offset, int64_t max_window_ticks)
 {
 	constexpr size_t kMaxDtsHistoryEntries = 64;
+	clock._dts_offset_history[extended_dts] = chosen_offset;
+	int64_t newest_dts = clock._dts_offset_history.rbegin()->first;
+	while (clock._dts_offset_history.size() > kMaxDtsHistoryEntries ||
+		   (clock._dts_offset_history.size() > 1 &&
+			(newest_dts - clock._dts_offset_history.begin()->first) > max_window_ticks))
+	{
+		clock._dts_offset_history.erase(clock._dts_offset_history.begin());
+	}
+}
+
+int64_t LipSyncClock::EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool record)
+{
 	int64_t max_window_ticks = static_cast<int64_t>((clock._clock_rate > 0 ? clock._clock_rate : 90000ULL) * 10);
 
 	if (clock._dts_offset_history.empty())
@@ -77,7 +132,7 @@ int64_t LipSyncClock::EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool 
 		int64_t offset = clock._target_sr_offset;
 		if (record)
 		{
-			clock._dts_offset_history.emplace(extended_dts, offset);
+			RecordDtsOffset(clock, extended_dts, offset, max_window_ticks);
 		}
 		return offset;
 	}
@@ -117,13 +172,7 @@ int64_t LipSyncClock::EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool 
 			{
 				clock._dts_offset_history.clear();
 			}
-			clock._dts_offset_history[extended_dts] = chosen_offset;
-			while (clock._dts_offset_history.size() > kMaxDtsHistoryEntries ||
-				   (clock._dts_offset_history.size() > 2 &&
-					(extended_dts - clock._dts_offset_history.begin()->first) > max_window_ticks))
-			{
-				clock._dts_offset_history.erase(clock._dts_offset_history.begin());
-			}
+			RecordDtsOffset(clock, extended_dts, chosen_offset, max_window_ticks);
 		}
 		return chosen_offset;
 	}
@@ -141,7 +190,7 @@ int64_t LipSyncClock::EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool 
 		int64_t chosen_offset = upper->second;
 		if (record)
 		{
-			clock._dts_offset_history.emplace(extended_dts, chosen_offset);
+			RecordDtsOffset(clock, extended_dts, chosen_offset, max_window_ticks);
 		}
 		return chosen_offset;
 	}
@@ -153,7 +202,7 @@ int64_t LipSyncClock::EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool 
 	int64_t chosen_offset = prev->second + ((off_delta / span) * pos) + (((off_delta % span) * pos) / span);
 	if (record)
 	{
-		clock._dts_offset_history.emplace(extended_dts, chosen_offset);
+		RecordDtsOffset(clock, extended_dts, chosen_offset, max_window_ticks);
 	}
 	return chosen_offset;
 }
@@ -257,6 +306,7 @@ bool LipSyncClock::UpdateSenderReportTime(uint32_t id, uint32_t ntp_msw, uint32_
 
 	int64_t sr_pts = 0;
 	int64_t extended_rtcp_ts = 0;
+	uint64_t generation = 0;
 	{
 		// Initialize clock state under clock->_lock BEFORE publishing readiness
 		// in _clock_enabled_map so readers that observe IsEnabled() == true are
@@ -284,11 +334,22 @@ bool LipSyncClock::UpdateSenderReportTime(uint32_t id, uint32_t ntp_msw, uint32_
 		sr_pts = ConvertNtpToTicks(ntp_msw, ntp_lsw, clock->_clock_rate, clock->_timebase);
 		clock->_target_sr_offset = sr_pts - clock->_extended_rtcp_timestamp;
 		clock->_updated = true;
+		generation = clock->_generation;
 		extended_rtcp_ts = clock->_extended_rtcp_timestamp;
 	}
 
 	{
 		std::lock_guard<std::shared_mutex> map_lock(_map_lock);
+		auto it = _clock_map.find(id);
+		if (it == _clock_map.end() || it->second != clock)
+		{
+			return false;
+		}
+		std::lock_guard<std::mutex> clock_lock(clock->_lock);
+		if (!clock->_updated || clock->_generation != generation)
+		{
+			return false;
+		}
 		_clock_enabled_map[id] = true;
 	}
 
