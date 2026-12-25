@@ -135,6 +135,7 @@ namespace
 
 		using pvd::Stream::AdjustRtpTimestamp;
 		using pvd::Stream::ClearRtpClocks;
+		using pvd::Stream::LatchRtpStartupSnapshots;
 		using pvd::Stream::OnSourceChanged;
 		using pvd::Stream::PeekRtpTimestampUs;
 		using pvd::Stream::RegisterRtpClock;
@@ -350,16 +351,11 @@ TEST(LipSyncClockTest, OneTickDeltaRemainsStrictlyIncreasingAndCtsBoundsDtsSlew)
 }
 
 
-TEST(LipSyncClockTest, PtsOrderedCtsFramesPreserveMonotonicDtsAfterReorder)
+TEST(LipSyncClockTest, DecodeOrderedCtsFramesPreserveMonotonicDtsAcrossMidGopSrs)
 {
-	// Frames arrive out of the RTP jitter buffer in PTS order (I, B, B, P):
-	//   I0: PTS=60ms,  CTS=60ms  -> raw DTS =  0ms
-	//   B1: PTS=90ms,  CTS=30ms  -> raw DTS = 60ms
-	//   B2: PTS=120ms, CTS=30ms  -> raw DTS = 90ms
-	//   P3: PTS=150ms, CTS=120ms -> raw DTS = 30ms
-	// With a -45ms backward SR shift right after I0, evaluating SR slew by
-	// decode timestamp (rather than arrival order) must yield reordered DTS
-	// values 0, +15, +30, +45ms (strictly increasing).
+	// After DTS reordering (I0 -> P3 -> B1 -> B2), raw DTS is monotonic (0, 30, 60, 90ms)
+	// while PTS is non-monotonic (60, 150, 90, 120ms). Even with multiple -45ms SRs
+	// arriving mid-GOP, emitted DTS values advance strictly (0, +15, +30, +45ms).
 	RtpSyncTestStream stream;
 	stream.AddTrack(MakeTrack(1, cmn::MediaType::Video, 90000));
 	stream.AddTrack(MakeTrack(2, cmn::MediaType::Audio, 48000));
@@ -368,6 +364,7 @@ TEST(LipSyncClockTest, PtsOrderedCtsFramesPreserveMonotonicDtsAfterReorder)
 
 	constexpr uint32_t kNtpSec = 3991334000u;
 	constexpr uint32_t kLsw55Ms = static_cast<uint32_t>((55ULL << 32) / 1000ULL);
+	constexpr uint32_t kLsw155Ms = static_cast<uint32_t>((155ULL << 32) / 1000ULL);
 	stream.UpdateSenderReportTimestamp(1, kNtpSec, 0u, 100000u);
 	stream.UpdateSenderReportTimestamp(2, kNtpSec, 0u, 50000u);
 
@@ -375,25 +372,19 @@ TEST(LipSyncClockTest, PtsOrderedCtsFramesPreserveMonotonicDtsAfterReorder)
 	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 105400, std::numeric_limits<uint32_t>::max(), pts_i0, dts_i0, 5400, true));
 	EXPECT_EQ(dts_i0, 0);
 
-	// -45ms backward SR shift (+100ms RTP vs +55ms NTP).
 	stream.UpdateSenderReportTimestamp(1, kNtpSec, kLsw55Ms, 109000u);
+	stream.UpdateSenderReportTimestamp(1, kNtpSec, kLsw155Ms, 118000u);
 
+	int64_t pts_p3 = -1, dts_p3 = -1;
 	int64_t pts_b1 = -1, dts_b1 = -1;
 	int64_t pts_b2 = -1, dts_b2 = -1;
-	int64_t pts_p3 = -1, dts_p3 = -1;
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 113500, std::numeric_limits<uint32_t>::max(), pts_p3, dts_p3, 10800, true));
 	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 108100, std::numeric_limits<uint32_t>::max(), pts_b1, dts_b1, 2700, true));
 	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 110800, std::numeric_limits<uint32_t>::max(), pts_b2, dts_b2, 2700, true));
 
-	// Another forward SR carrying the same -45ms offset arrives mid-GOP after B2 and before P3:
-	// P3 must still interpolate within the reorder window rather than dropping to -15ms.
-	constexpr uint32_t kLsw155Ms = static_cast<uint32_t>((155ULL << 32) / 1000ULL);
-	stream.UpdateSenderReportTimestamp(1, kNtpSec, kLsw155Ms, 118000u);
-
-	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 113500, std::numeric_limits<uint32_t>::max(), pts_p3, dts_p3, 10800, true));
-
-	EXPECT_NEAR(dts_p3, 1350, 2);  // +15ms (not -15ms!)
-	EXPECT_NEAR(dts_b1, 2700, 2);  // +30ms
-	EXPECT_NEAR(dts_b2, 4050, 2);  // +45ms
+	EXPECT_NEAR(dts_p3, 1350, 2);
+	EXPECT_NEAR(dts_b1, 2700, 2);
+	EXPECT_NEAR(dts_b2, 4050, 2);
 	EXPECT_LT(dts_i0, dts_p3);
 	EXPECT_LT(dts_p3, dts_b1);
 	EXPECT_LT(dts_b1, dts_b2);
@@ -485,74 +476,73 @@ TEST(ProviderStreamClockTest, SourceChangeAndReregisterResetRtpClockForLowerSess
 	EXPECT_EQ(a_s3_1 - a_s3_0, 960);
 }
 
-TEST(LipSyncClockTest, OutOfOrderInsertionsPruneDtsHistoryEntriesAndWindow)
+TEST(LipSyncClockTest, MultiInsertionRequiresDecodeOrderAndNeverCollides)
 {
-	LipSyncClock clock;
-	ASSERT_TRUE(clock.RegisterRtpClock(1, 1.0 / 90000.0));
-
 	constexpr uint32_t kNtpSec = 3991334000u;
-	ASSERT_TRUE(clock.UpdateSenderReportTime(1, kNtpSec, 0u, 100000u));
+	// 65 ticks at 90 kHz: SR 1 at rtp=1000, ntp=+65 ticks; SR 2 at rtp=1200 (+200), ntp=+200 ticks (-65 tick shift).
+	constexpr uint32_t k65Tick90kLsw = static_cast<uint32_t>(((65ULL << 32) + 45000ULL) / 90000ULL);
+	constexpr uint32_t k200Tick90kLsw = static_cast<uint32_t>(((200ULL << 32) + 45000ULL) / 90000ULL);
 
-	// Advance to t = 20s (1,800,000 ticks at 90 kHz); the t = 0 entry (> 10s old) is pruned.
-	ASSERT_TRUE(clock.CalcPTS(1, 100000u).has_value());
-	ASSERT_TRUE(clock.CalcPTS(1, 1900000u).has_value());
-	EXPECT_EQ(clock.GetDtsHistorySize(1), 1u);
-
-	// Inject an out-of-order CTS packet whose extended_dts is 15s older than newest_dts (> 10s window),
-	// followed by >100 out-of-order CTS packets inside the 10s window, then a backward SR slew.
-	ASSERT_TRUE(clock.CalcPTS(1, 1900000u, /*cts_offset_ticks=*/1350000, /*allow_non_monotonic_pts=*/true).has_value());
-	EXPECT_EQ(clock.GetDtsHistorySize(1), 1u);
-
-	for (int i = 1; i <= 120; ++i)
+	// 1. Direct out-of-decode-order calls (1000 -> 1130 -> 1003 -> 1002) are rejected
+	//    rather than producing colliding output DTS values, without corrupting clock state.
 	{
-		auto p = clock.CalcPTS(1, 1900000u + static_cast<uint32_t>(i * 10),
-							   /*cts_offset_ticks=*/static_cast<int64_t>(i * 20),
-							   /*allow_non_monotonic_pts=*/true);
-		ASSERT_TRUE(p.has_value());
+		LipSyncClock raw_clock;
+		ASSERT_TRUE(raw_clock.RegisterRtpClock(1, 1.0 / 90000.0));
+		ASSERT_TRUE(raw_clock.UpdateSenderReportTime(1, kNtpSec, k65Tick90kLsw, 1000u));
+
+		auto p_1000 = raw_clock.CalcPTS(1, 1000u, /*cts_offset_ticks=*/0, /*allow_non_monotonic_pts=*/true);
+		ASSERT_TRUE(p_1000.has_value());
+
+		ASSERT_TRUE(raw_clock.UpdateSenderReportTime(1, kNtpSec, k200Tick90kLsw, 1200u));
+
+		auto p_1130 = raw_clock.CalcPTS(1, 1130u, /*cts_offset_ticks=*/0, /*allow_non_monotonic_pts=*/true);
+		ASSERT_TRUE(p_1130.has_value());
+
+		EXPECT_FALSE(raw_clock.CalcPTS(1, 1133u, /*cts_offset_ticks=*/130, /*allow_non_monotonic_pts=*/true).has_value());  // DTS 1003 < 1130
+		EXPECT_FALSE(raw_clock.CalcPTS(1, 1134u, /*cts_offset_ticks=*/132, /*allow_non_monotonic_pts=*/true).has_value());  // DTS 1002 < 1130
+
+		// Subsequent decode-ordered frame (DTS 1132 > 1130) continues cleanly.
+		auto p_1132 = raw_clock.CalcPTS(1, 1132u, /*cts_offset_ticks=*/0, /*allow_non_monotonic_pts=*/true);
+		ASSERT_TRUE(p_1132.has_value());
+		EXPECT_GT(*p_1132, *p_1130);
 	}
-	EXPECT_EQ(clock.GetDtsHistorySize(1), 64u);
 
-	// Shift SR offset by -20ms at +100ms RTP (+80ms NTP). Because the >10s entry at extended_dts=550,000
-	// was pruned immediately upon insertion, a subsequent frame at extended_dts=1,903,000 slews cleanly
-	// from the recent anchor rather than interpolating against a stale >10s-old entry.
-	constexpr uint32_t kLsw20s080Ms = static_cast<uint32_t>((80ULL << 32) / 1000ULL);
-	ASSERT_TRUE(clock.UpdateSenderReportTime(1, kNtpSec + 20u, kLsw20s080Ms, 1909000u));
-	auto p_next = clock.CalcPTS(1, 1903000u, 0, true);
-	ASSERT_TRUE(p_next.has_value());
-	EXPECT_GT(*p_next, static_cast<uint64_t>(kNtpSec + 20u) * 90000ULL);
-}
+	// 2. When {1000, 1130, 1003, 1002} are reordered into decode order {1000, 1002, 1003, 1130}
+	//    before CalcPTS (as WebRTCStream::EmitDepacketizedFrame does), all 4 output DTS values
+	//    are strictly increasing and collision-free (relative DTS: 0, 1, 2, 66).
+	{
+		LipSyncClock ordered_clock;
+		ASSERT_TRUE(ordered_clock.RegisterRtpClock(1, 1.0 / 90000.0));
+		ASSERT_TRUE(ordered_clock.UpdateSenderReportTime(1, kNtpSec, k65Tick90kLsw, 1000u));
 
-TEST(LipSyncClockTest, IntermediateReorderedDtsInsertionDoesNotCollapseTimestamps)
-{
-	LipSyncClock clock;
-	ASSERT_TRUE(clock.RegisterRtpClock(1, 1.0 / 90000.0));
+		auto p_1000 = ordered_clock.CalcPTS(1, 1000u, /*cts_offset_ticks=*/0, /*allow_non_monotonic_pts=*/true);
+		ASSERT_TRUE(p_1000.has_value());
+		uint64_t dts_1000 = *p_1000;
 
-	constexpr uint32_t kNtpSec = 3991334000u;
-	constexpr uint32_t kOneTick90kLsw = static_cast<uint32_t>(((1ULL << 32) + 45000ULL) / 90000ULL);
-	ASSERT_TRUE(clock.UpdateSenderReportTime(1, kNtpSec, kOneTick90kLsw, 1000u));
+		ASSERT_TRUE(ordered_clock.UpdateSenderReportTime(1, kNtpSec, k200Tick90kLsw, 1200u));
 
-	// Frame 0: PTS=1002, CTS=2 -> raw DTS = 1000.
-	auto p_1000 = clock.CalcPTS(1, 1002u, /*cts_offset_ticks=*/2, /*allow_non_monotonic_pts=*/true);
-	ASSERT_TRUE(p_1000.has_value());
-	uint64_t dts_1000 = *p_1000 - 2u;
+		// Reordered decode sequence:
+		//   P (PTS=1134, CTS=132 -> raw DTS=1002)
+		//   B (PTS=1133, CTS=130 -> raw DTS=1003)
+		//   B (PTS=1130, CTS=0   -> raw DTS=1130)
+		auto p_1002 = ordered_clock.CalcPTS(1, 1134u, /*cts_offset_ticks=*/132, /*allow_non_monotonic_pts=*/true);
+		auto p_1003 = ordered_clock.CalcPTS(1, 1133u, /*cts_offset_ticks=*/130, /*allow_non_monotonic_pts=*/true);
+		auto p_1130 = ordered_clock.CalcPTS(1, 1130u, /*cts_offset_ticks=*/0, /*allow_non_monotonic_pts=*/true);
+		ASSERT_TRUE(p_1002.has_value());
+		ASSERT_TRUE(p_1003.has_value());
+		ASSERT_TRUE(p_1130.has_value());
 
-	// Second SR shifts offset backward by 1 tick (+10 RTP ticks, +9 NTP ticks).
-	constexpr uint32_t kTenTick90kLsw = static_cast<uint32_t>(((10ULL << 32) + 45000ULL) / 90000ULL);
-	ASSERT_TRUE(clock.UpdateSenderReportTime(1, kNtpSec, kTenTick90kLsw, 1010u));
+		uint64_t dts_1002 = *p_1002 - 132u;
+		uint64_t dts_1003 = *p_1003 - 130u;
+		uint64_t dts_1130 = *p_1130;
 
-	// Frame 1 (B-frame arriving before P-frame): PTS=1003, CTS=1 -> raw DTS = 1002.
-	auto p_1002 = clock.CalcPTS(1, 1003u, /*cts_offset_ticks=*/1, /*allow_non_monotonic_pts=*/true);
-	ASSERT_TRUE(p_1002.has_value());
-	uint64_t dts_1002 = *p_1002 - 1u;
-
-	// Frame 2 (P-frame arriving after B-frame): PTS=1004, CTS=3 -> intermediate raw DTS = 1001.
-	auto p_1001 = clock.CalcPTS(1, 1004u, /*cts_offset_ticks=*/3, /*allow_non_monotonic_pts=*/true);
-	ASSERT_TRUE(p_1001.has_value());
-	uint64_t dts_1001 = *p_1001 - 3u;
-
-	// Intermediate raw DTS 1001 must remain strictly distinct from both 1000 and 1002.
-	EXPECT_LT(dts_1000, dts_1001);
-	EXPECT_LT(dts_1001, dts_1002);
+		EXPECT_EQ(dts_1002 - dts_1000, 1u);
+		EXPECT_EQ(dts_1003 - dts_1000, 2u);
+		EXPECT_EQ(dts_1130 - dts_1000, 66u);
+		EXPECT_LT(dts_1000, dts_1002);
+		EXPECT_LT(dts_1002, dts_1003);
+		EXPECT_LT(dts_1003, dts_1130);
+	}
 }
 
 TEST(ProviderStreamClockTest, SrToNoSrAndBackReconnectConvertsMicrosecondsToTrackTicks)
@@ -620,28 +610,33 @@ TEST(ProviderStreamClockTest, ConcurrentSrUpdateBetweenPeekAndFirstConvertPreser
 	stream.RegisterRtpClock(2, 1.0 / 48000.0);
 
 	constexpr uint32_t kNtpSec = 3991334000u;
-	constexpr uint32_t kLsw40Ms = static_cast<uint32_t>((40ULL << 32) / 1000ULL);
-	stream.UpdateSenderReportTimestamp(1, kNtpSec, 0u, 90000u);
-	stream.UpdateSenderReportTimestamp(2, kNtpSec, kLsw40Ms, 48000u);
+	constexpr uint32_t kLsw10Ms = static_cast<uint32_t>((10ULL << 32) / 1000ULL);
+	stream.UpdateSenderReportTimestamp(1, kNtpSec, kLsw10Ms, 90000u);
+	stream.UpdateSenderReportTimestamp(2, kNtpSec, kLsw10Ms, 48000u);
 
+	// Latch atomic cross-track SR snapshot when only video has a buffered startup frame (audio silent).
+	stream.LatchRtpStartupSnapshots();
 	auto v_peek = stream.PeekRtpTimestampUs(1, 90000u);
-	auto a_peek = stream.PeekRtpTimestampUs(2, 48000u);
 	ASSERT_TRUE(v_peek.has_value());
-	ASSERT_TRUE(a_peek.has_value());
-	stream.SeedStartTimestampUsIfUnset(std::min(*v_peek, *a_peek));
+	stream.SeedStartTimestampUsIfUnset(*v_peek);
 
-	// Concurrent video SR arrives BEFORE the first buffered video frame is converted:
-	// RTP advances +10ms (+900 ticks) while NTP advances only +5ms (-5ms backward SR shift).
-	constexpr uint32_t kLsw5Ms = static_cast<uint32_t>((5ULL << 32) / 1000ULL);
-	stream.UpdateSenderReportTimestamp(1, kNtpSec, kLsw5Ms, 90900u);
+	// Concurrent video AND audio SRs arrive BEFORE either track's first frame is converted:
+	// RTP advances +10ms while NTP advances only +5ms (-5ms backward SR shift on both tracks).
+	constexpr uint32_t kLsw15Ms = static_cast<uint32_t>((15ULL << 32) / 1000ULL);
+	stream.UpdateSenderReportTimestamp(1, kNtpSec, kLsw15Ms, 90900u);
+	stream.UpdateSenderReportTimestamp(2, kNtpSec, kLsw15Ms, 48480u);
 
 	int64_t v_pts_0 = -1, v_dts_0 = -1;
 	int64_t v_pts_1 = -1, v_dts_1 = -1;
+	int64_t a_pts_0 = -1, a_dts_0 = -1;
 	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 90000, std::numeric_limits<uint32_t>::max(), v_pts_0, v_dts_0, 0, false));
 	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 93000, std::numeric_limits<uint32_t>::max(), v_pts_1, v_dts_1, 0, false));
+	ASSERT_TRUE(stream.AdjustRtpTimestamp(2, 48000, std::numeric_limits<uint32_t>::max(), a_pts_0, a_dts_0, 0, false));
 
-	// Startup frame 0 must use the latched SR snapshot (0, not -450 / -5ms!), and frame 1 slews smoothly.
+	// Both tracks use the latched startup SR snapshot (0, not -5ms!), and subsequent frames slew smoothly.
 	EXPECT_EQ(v_pts_0, 0);
 	EXPECT_EQ(v_dts_0, 0);
+	EXPECT_EQ(a_pts_0, 0);
+	EXPECT_EQ(a_dts_0, 0);
 	EXPECT_GT(v_pts_1, v_pts_0);
 }

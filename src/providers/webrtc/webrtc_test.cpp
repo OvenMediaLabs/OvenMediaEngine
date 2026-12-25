@@ -706,6 +706,27 @@ TEST(WebRTCStreamRtcpSrStartup, ReordersCtsBFramesBeforeSrSlewWithoutDroppingFra
 	EXPECT_NEAR(packets[3]->GetDts(), 2700, 2);
 	EXPECT_NEAR(packets[4]->GetDts(), 4050, 2);
 
+	// Multi-insertion descending raw DTS sequence after another backward SR shift (-15ms more):
+	// B3 (raw DTS = 109440), B4 (raw DTS = 108270), P5 (raw DTS = 108180) must reorder
+	// into {108180, 108270, 109440} before SR slewing with strictly increasing DTS.
+	constexpr uint32_t kLsw140Ms = static_cast<uint32_t>((140ULL << 32) / 1000ULL);
+	auto sr_video_3 = std::make_shared<SenderReport>();
+	sr_video_3->SetSenderSsrc(111111);
+	sr_video_3->SetMsw(kNtpSec);
+	sr_video_3->SetLsw(kLsw140Ms);
+	sr_video_3->SetTimestamp(118000u);
+	stream->OnRtcpReceived(sr_video_3);
+
+	stream->OnRtpFrameReceived({make_h264_with_cts(14, 109440, 0, b_nalu, sizeof(b_nalu))});
+	stream->OnRtpFrameReceived({make_h264_with_cts(15, 109530, 14, b_nalu, sizeof(b_nalu))});
+	stream->OnRtpFrameReceived({make_h264_with_cts(16, 109620, 16, p_nalu, sizeof(p_nalu))});
+
+	packets = router->Snapshot();
+	ASSERT_EQ(packets.size(), 8u);
+	EXPECT_LT(packets[4]->GetDts(), packets[5]->GetDts());
+	EXPECT_LT(packets[5]->GetDts(), packets[6]->GetDts());
+	EXPECT_LT(packets[6]->GetDts(), packets[7]->GetDts());
+
 	stream->Stop();
 }
 

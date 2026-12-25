@@ -195,6 +195,7 @@ namespace pvd
 			}
 			else if (_pre_sr_flushing == false && CanDrainPreSrFramesLocked(/*start_wait_timer=*/false) == true)
 			{
+				LatchRtpStartupSnapshots();
 				_pre_sr_flushing = true;
 				_pre_sr_timer_draining = true;
 				should_flush = true;
@@ -856,6 +857,7 @@ namespace pvd
 			{
 				std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
 				_pending_pre_sr_frames.clear();
+				_deferred_pre_sr_reports.clear();
 				_pending_pre_sr_track_ids.clear();
 				_pre_sr_overflow_video_tracks.clear();
 				_pre_sr_checked_video_tracks.clear();
@@ -1127,6 +1129,7 @@ namespace pvd
 
 					if (_pre_sr_flushing == false && CanDrainPreSrFramesLocked(/*start_wait_timer=*/true) == true)
 					{
+						LatchRtpStartupSnapshots();
 						_pre_sr_flushing = true;
 						should_flush = true;
 					}
@@ -1200,6 +1203,7 @@ namespace pvd
 
 		bool completed = false;
 		std::set<uint32_t> video_tracks_needing_pli;
+		std::vector<DeferredSrReport> deferred_srs;
 
 		while (true)
 		{
@@ -1216,6 +1220,7 @@ namespace pvd
 					_pre_sr_overflow_video_tracks.clear();
 					_pre_sr_checked_video_tracks.clear();
 					video_tracks_needing_pli.swap(_pre_sr_video_tracks_needing_pli);
+					deferred_srs.swap(_deferred_pre_sr_reports);
 					_pre_sr_flushing = false;
 					_pre_sr_timer_draining = false;
 					_pre_sr_decided.store(true, std::memory_order_release);
@@ -1330,6 +1335,7 @@ namespace pvd
 				if (_pre_sr_stopped.load(std::memory_order_acquire))
 				{
 					_pending_pre_sr_frames.clear();
+					_deferred_pre_sr_reports.clear();
 					_pending_pre_sr_track_ids.clear();
 					_pre_sr_overflow_video_tracks.clear();
 					_pre_sr_checked_video_tracks.clear();
@@ -1350,6 +1356,7 @@ namespace pvd
 					_pre_sr_overflow_video_tracks.clear();
 					_pre_sr_checked_video_tracks.clear();
 					video_tracks_needing_pli.swap(_pre_sr_video_tracks_needing_pli);
+					deferred_srs.swap(_deferred_pre_sr_reports);
 					_pre_sr_flushing = false;
 					_pre_sr_timer_draining = false;
 					_pre_sr_decided.store(true, std::memory_order_release);
@@ -1367,11 +1374,18 @@ namespace pvd
 			}
 		}
 
-		if (completed && !_pre_sr_stopped.load(std::memory_order_acquire) && _rtp_rtcp != nullptr)
+		if (completed && !_pre_sr_stopped.load(std::memory_order_acquire))
 		{
-			for (uint32_t tid : video_tracks_needing_pli)
+			for (const auto &rep : deferred_srs)
 			{
-				_rtp_rtcp->SendPLI(tid);
+				UpdateSenderReportTimestamp(rep.track_id, rep.msw, rep.lsw, rep.timestamp);
+			}
+			if (_rtp_rtcp != nullptr)
+			{
+				for (uint32_t tid : video_tracks_needing_pli)
+				{
+					_rtp_rtcp->SendPLI(tid);
+				}
 			}
 		}
 
@@ -1691,28 +1705,55 @@ namespace pvd
 				return;
 			}
 
-			UpdateSenderReportTimestamp(track_id.value(), sr->GetMsw(), sr->GetLsw(), sr->GetTimestamp());
+			if (_pre_sr_stopped.load(std::memory_order_acquire))
+			{
+				return;
+			}
 
-			if (_pre_sr_stopped.load(std::memory_order_acquire) == false &&
-				_pre_sr_decided.load(std::memory_order_acquire) == false)
+			if (_pre_sr_decided.load(std::memory_order_acquire) == false)
 			{
 				bool should_flush = false;
+				bool handled_under_pre_lock = false;
 				{
 					std::lock_guard<std::mutex> pre_lock(_pre_sr_buffer_lock);
-					if (_pre_sr_stopped.load(std::memory_order_relaxed) == false &&
-						_pre_sr_decided.load(std::memory_order_relaxed) == false &&
-						_pre_sr_flushing == false &&
-						CanDrainPreSrFramesLocked(/*start_wait_timer=*/false) == true)
+					if (_pre_sr_stopped.load(std::memory_order_relaxed))
 					{
-						_pre_sr_flushing = true;
-						should_flush = true;
+						return;
+					}
+					if (_pre_sr_decided.load(std::memory_order_relaxed) == false)
+					{
+						handled_under_pre_lock = true;
+						if (_pre_sr_flushing)
+						{
+							// Startup drain is active: defer subsequent SR updates
+							// until all buffered startup frames have converted
+							// against the consistent startup SR snapshot.
+							_deferred_pre_sr_reports.push_back(
+								DeferredSrReport{track_id.value(), sr->GetMsw(), sr->GetLsw(), sr->GetTimestamp()});
+						}
+						else
+						{
+							UpdateSenderReportTimestamp(track_id.value(), sr->GetMsw(), sr->GetLsw(), sr->GetTimestamp());
+							if (CanDrainPreSrFramesLocked(/*start_wait_timer=*/false) == true)
+							{
+								LatchRtpStartupSnapshots();
+								_pre_sr_flushing = true;
+								should_flush = true;
+							}
+						}
 					}
 				}
 				if (should_flush)
 				{
 					DrainPreSrFrames();
 				}
+				if (handled_under_pre_lock)
+				{
+					return;
+				}
 			}
+
+			UpdateSenderReportTimestamp(track_id.value(), sr->GetMsw(), sr->GetLsw(), sr->GetTimestamp());
 		}
 	}
 

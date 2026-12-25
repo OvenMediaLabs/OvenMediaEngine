@@ -8,6 +8,7 @@ public:
 	LipSyncClock() = default;
 
 	bool RegisterRtpClock(uint32_t id, double timebase);
+	void LatchStartupSnapshots();
 	void Reset();
 	void Clear();
 
@@ -18,7 +19,6 @@ public:
 	bool UpdateSenderReportTime(uint32_t id, uint32_t ntp_msw, uint32_t ntp_lsw, uint32_t rtcp_timestamp);
 
 	bool IsEnabled();
-	size_t GetDtsHistorySize(uint32_t id);
 
 private:
 	struct SrSnapshot
@@ -43,14 +43,12 @@ private:
 		std::optional<SrSnapshot> _latched_startup_sr;
 		uint32_t     _last_rtp_timestamp = 0;
 		int64_t      _extended_rtp_timestamp = 0;
-		// Bounded history of (extended_dts -> applied_sr_offset) across the
-		// active B-frame reorder window so out-of-order frames keep monotonic
-		// DTS even when multiple SRs arrive mid-GOP.
-		std::map<int64_t, int64_t> _dts_offset_history;
+		bool         _has_last_dts = false;
+		int64_t      _last_extended_dts = 0;
+		int64_t      _applied_sr_offset = 0;
 	};
 
-	static void RecordDtsOffset(Clock &clock, int64_t extended_dts, int64_t chosen_offset, int64_t max_window_ticks);
-	static int64_t EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool allow_reordering, bool record);
+	static int64_t EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool record);
 
 	std::shared_mutex _map_lock;
 	// Id, Clock

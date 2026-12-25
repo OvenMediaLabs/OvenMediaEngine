@@ -546,6 +546,11 @@ namespace pvd
 		}
 	}
 
+	void Stream::LatchRtpStartupSnapshots()
+	{
+		_rtp_lip_sync_clock.LatchStartupSnapshots();
+	}
+
 	void Stream::ClearRtpClocks()
 	{
 		ov::ScopedLock lock(_source_stream_timestamp_mutex);
@@ -766,6 +771,11 @@ namespace pvd
 		// 3. Calculate PTS/DTS (base_timestamp + (pts - start_timestamp))
 		int64_t final_pts_tb	 = base_ts_tb + (pts - start_timestamp_tb);
 		int64_t final_dts_tb	 = base_ts_tb + (dts - start_timestamp_tb);
+		if (GetTimestampMode() != TimestampMode::Original)
+		{
+			final_pts_tb = std::max<int64_t>(0, final_pts_tb);
+			final_dts_tb = std::max<int64_t>(0, final_dts_tb);
+		}
 
 		// 4. Check wrap around and adjust PTS/DTS
 

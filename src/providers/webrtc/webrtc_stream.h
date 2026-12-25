@@ -216,7 +216,15 @@ namespace pvd
 		bool _pre_sr_timer_draining = false;
 		bool _pre_sr_seeded_start = false;
 		std::chrono::steady_clock::time_point _first_pre_sr_frame_time{};
+		struct DeferredSrReport
+		{
+			uint32_t track_id = 0;
+			uint32_t msw = 0;
+			uint32_t lsw = 0;
+			uint32_t timestamp = 0;
+		};
 		std::deque<PendingPreSrFrame> _pending_pre_sr_frames;
+		std::vector<DeferredSrReport> _deferred_pre_sr_reports;
 		std::set<uint32_t> _pending_pre_sr_track_ids;
 		std::set<uint32_t> _pre_sr_overflow_video_tracks;
 		std::set<uint32_t> _pre_sr_checked_video_tracks;
