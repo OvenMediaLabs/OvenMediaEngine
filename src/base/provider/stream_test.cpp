@@ -301,12 +301,15 @@ TEST(LipSyncClockTest, OneTickDeltaRemainsStrictlyIncreasingAndCtsBoundsDtsSlew)
 	constexpr uint32_t kTenTick90kLsw = static_cast<uint32_t>(((10ULL << 32) + 45000ULL) / 90000ULL);
 	ASSERT_TRUE(one_tick_clock.UpdateSenderReportTime(1, kNtpSec, kTenTick90kLsw, 1010u));
 
-	auto p1 = one_tick_clock.CalcPTS(1, 1001u);  // delta == 1 -> slew must be 0 so p1 > p0
-	auto p2 = one_tick_clock.CalcPTS(1, 1003u);  // delta == 2 -> slew == 1 so p2 > p1 and converged
+	auto p1 = one_tick_clock.CalcPTS(1, 1001u);  // delta == 1 (+1) -> slew == 0 so p1 > p0
+	auto p2 = one_tick_clock.CalcPTS(1, 1002u);  // consecutive +1 (+2 total) -> slew == 0 so p2 > p1
+	auto p3 = one_tick_clock.CalcPTS(1, 1004u);  // delta == 2 -> slew == 1 so p3 > p2 and converged
 	ASSERT_TRUE(p1.has_value());
 	ASSERT_TRUE(p2.has_value());
+	ASSERT_TRUE(p3.has_value());
 	EXPECT_GT(*p1, *p0);
 	EXPECT_GT(*p2, *p1);
+	EXPECT_GT(*p3, *p2);
 
 	// 2. CTS B-frame video: PTS/CTS 60/60ms (DTS=0) then -45ms backward SR shift, then 150/120ms (raw DTS=30ms),
 	//    90/30ms (raw DTS=60ms), 120/30ms (raw DTS=90ms). DTS must advance strictly (0 < 15ms < 30ms < 45ms).
@@ -377,9 +380,15 @@ TEST(LipSyncClockTest, PtsOrderedCtsFramesPreserveMonotonicDtsAfterReorder)
 	int64_t pts_p3 = -1, dts_p3 = -1;
 	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 108100, std::numeric_limits<uint32_t>::max(), pts_b1, dts_b1, 2700, true));
 	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 110800, std::numeric_limits<uint32_t>::max(), pts_b2, dts_b2, 2700, true));
+
+	// Another forward SR carrying the same -45ms offset arrives mid-GOP after B2 and before P3:
+	// P3 must still interpolate within the reorder window rather than dropping to -15ms.
+	constexpr uint32_t kLsw155Ms = static_cast<uint32_t>((155ULL << 32) / 1000ULL);
+	stream.UpdateSenderReportTimestamp(1, kNtpSec, kLsw155Ms, 118000u);
+
 	ASSERT_TRUE(stream.AdjustRtpTimestamp(1, 113500, std::numeric_limits<uint32_t>::max(), pts_p3, dts_p3, 10800, true));
 
-	EXPECT_NEAR(dts_p3, 1350, 2);  // +15ms
+	EXPECT_NEAR(dts_p3, 1350, 2);  // +15ms (not -15ms!)
 	EXPECT_NEAR(dts_b1, 2700, 2);  // +30ms
 	EXPECT_NEAR(dts_b2, 4050, 2);  // +45ms
 	EXPECT_LT(dts_i0, dts_p3);

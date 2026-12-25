@@ -67,21 +67,95 @@ std::shared_ptr<LipSyncClock::Clock> LipSyncClock::GetClock(uint32_t id)
 	return it->second;
 }
 
-int64_t LipSyncClock::EvalSrOffset(const Clock &clock, int64_t extended_dts)
+int64_t LipSyncClock::EvaluateSrOffset(Clock &clock, int64_t extended_dts, bool record)
 {
-	if (extended_dts <= clock._slew_start_dts)
+	constexpr size_t kMaxDtsHistoryEntries = 64;
+	int64_t max_window_ticks = static_cast<int64_t>((clock._clock_rate > 0 ? clock._clock_rate : 90000ULL) * 10);
+
+	if (clock._dts_offset_history.empty())
 	{
-		return clock._slew_start_offset;
+		int64_t offset = clock._target_sr_offset;
+		if (record)
+		{
+			clock._dts_offset_history.emplace(extended_dts, offset);
+		}
+		return offset;
 	}
 
-	if (clock._target_sr_offset >= clock._slew_start_offset)
+	auto last_it = std::prev(clock._dts_offset_history.end());
+	if (extended_dts > last_it->first)
 	{
-		return clock._target_sr_offset;
+		int64_t step_delta = extended_dts - last_it->first;
+		int64_t prev_offset = last_it->second;
+		int64_t chosen_offset = clock._target_sr_offset;
+		int64_t max_jitter_clamp = static_cast<int64_t>(
+			(clock._clock_rate > 0 ? clock._clock_rate : 90000ULL) * kMaxSrJitterClampSeconds);
+		bool reset_history = false;
+		if (clock._target_sr_offset < prev_offset)
+		{
+			int64_t diff = prev_offset - clock._target_sr_offset;
+			if (diff <= max_jitter_clamp)
+			{
+				// Bound slew by step_delta / 2 (0 when step_delta == 1) so
+				// consecutive 1-tick advances still progress strictly.
+				int64_t slew = std::min<int64_t>(diff, step_delta / 2);
+				chosen_offset = prev_offset - slew;
+			}
+			else
+			{
+				reset_history = true;
+			}
+		}
+		else if ((clock._target_sr_offset - prev_offset) > max_jitter_clamp)
+		{
+			reset_history = true;
+		}
+
+		if (record)
+		{
+			if (reset_history)
+			{
+				clock._dts_offset_history.clear();
+			}
+			clock._dts_offset_history[extended_dts] = chosen_offset;
+			while (clock._dts_offset_history.size() > kMaxDtsHistoryEntries ||
+				   (clock._dts_offset_history.size() > 2 &&
+					(extended_dts - clock._dts_offset_history.begin()->first) > max_window_ticks))
+			{
+				clock._dts_offset_history.erase(clock._dts_offset_history.begin());
+			}
+		}
+		return chosen_offset;
 	}
 
-	int64_t diff = clock._slew_start_offset - clock._target_sr_offset;
-	int64_t slew = std::min<int64_t>(diff, (extended_dts - clock._slew_start_dts) / 2);
-	return clock._slew_start_offset - slew;
+	// Out-of-order extended_dts within the B-frame reorder window: interpolate
+	// between the surrounding already-assigned DTS anchors so subsequent SRs
+	// arriving mid-GOP cannot retroactively shift pending frames past earlier ones.
+	auto upper = clock._dts_offset_history.lower_bound(extended_dts);
+	if (upper != clock._dts_offset_history.end() && upper->first == extended_dts)
+	{
+		return upper->second;
+	}
+	if (upper == clock._dts_offset_history.begin())
+	{
+		int64_t chosen_offset = upper->second;
+		if (record)
+		{
+			clock._dts_offset_history.emplace(extended_dts, chosen_offset);
+		}
+		return chosen_offset;
+	}
+
+	auto prev = std::prev(upper);
+	int64_t span = upper->first - prev->first;
+	int64_t pos = extended_dts - prev->first;
+	int64_t off_delta = upper->second - prev->second;
+	int64_t chosen_offset = prev->second + ((off_delta / span) * pos) + (((off_delta % span) * pos) / span);
+	if (record)
+	{
+		clock._dts_offset_history.emplace(extended_dts, chosen_offset);
+	}
+	return chosen_offset;
 }
 
 std::optional<uint64_t> LipSyncClock::PeekPTS(uint32_t id, uint32_t rtp_timestamp)
@@ -110,7 +184,7 @@ std::optional<uint64_t> LipSyncClock::PeekPTS(uint32_t id, uint32_t rtp_timestam
 		extended_rtp = clock->_extended_rtp_timestamp + rtp_delta;
 	}
 
-	int64_t sr_offset = clock->_first_rtp ? clock->_target_sr_offset : EvalSrOffset(*clock, extended_rtp);
+	int64_t sr_offset = EvaluateSrOffset(*clock, extended_rtp, /*record=*/false);
 	int64_t pts = std::max<int64_t>(0, extended_rtp + sr_offset);
 	return static_cast<uint64_t>(pts);
 }
@@ -133,7 +207,6 @@ std::optional<uint64_t> LipSyncClock::CalcPTS(uint32_t id, uint32_t rtp_timestam
 	}
 
 	int32_t delta = 0;
-	int64_t extended_dts = 0;
 	if (clock->_first_rtp)
 	{
 		// Anchor in the shared 32-bit RTP clock space relative to the SR so a
@@ -141,10 +214,6 @@ std::optional<uint64_t> LipSyncClock::CalcPTS(uint32_t id, uint32_t rtp_timestam
 		int32_t initial_diff = static_cast<int32_t>(rtp_timestamp - clock->_last_rtcp_timestamp);
 		clock->_extended_rtp_timestamp = clock->_extended_rtcp_timestamp + initial_diff;
 		clock->_last_rtp_timestamp = rtp_timestamp;
-		extended_dts = clock->_extended_rtp_timestamp - cts_offset_ticks;
-		clock->_max_extended_dts = extended_dts;
-		clock->_slew_start_dts = extended_dts;
-		clock->_slew_start_offset = clock->_target_sr_offset;
 		clock->_first_rtp = false;
 	}
 	else
@@ -160,19 +229,10 @@ std::optional<uint64_t> LipSyncClock::CalcPTS(uint32_t id, uint32_t rtp_timestam
 			logtw("RTP timestamp is not monotonic: %u -> %u", clock->_last_rtp_timestamp, rtp_timestamp);
 			delta = 0;
 		}
-
-		extended_dts = clock->_extended_rtp_timestamp - cts_offset_ticks;
-		if (extended_dts > clock->_max_extended_dts)
-		{
-			clock->_max_extended_dts = extended_dts;
-		}
 	}
 
-	// Evaluate the SR offset purely as a function of extended_dts so B-frame
-	// streams arriving in PTS order (before DTS reordering) still receive
-	// monotonic decode timestamps (non-decreasing on 1-tick steps and strictly
-	// increasing on steps >= 2 ticks).
-	int64_t sr_offset = EvalSrOffset(*clock, extended_dts);
+	int64_t extended_dts = clock->_extended_rtp_timestamp - cts_offset_ticks;
+	int64_t sr_offset = EvaluateSrOffset(*clock, extended_dts, /*record=*/true);
 	int64_t pts = std::max<int64_t>(0, clock->_extended_rtp_timestamp + sr_offset);
 
 	logtt("Calc PTS : id(%u) pts(%" PRId64 ") last_rtp_timestamp(%u) rtp_timestamp(%u) delta(%d) extended_rtp_timestamp(%" PRId64 ")",
@@ -195,65 +255,45 @@ bool LipSyncClock::UpdateSenderReportTime(uint32_t id, uint32_t ntp_msw, uint32_
 		return false;
 	}
 
+	int64_t sr_pts = 0;
+	int64_t extended_rtcp_ts = 0;
+	{
+		// Initialize clock state under clock->_lock BEFORE publishing readiness
+		// in _clock_enabled_map so readers that observe IsEnabled() == true are
+		// guaranteed to see _updated == true.
+		std::lock_guard<std::mutex> lock(clock->_lock);
+
+		if (clock->_first_sr == true)
+		{
+			clock->_extended_rtcp_timestamp = static_cast<int64_t>(rtcp_timestamp);
+			clock->_first_sr = false;
+		}
+		else
+		{
+			int32_t sr_delta = static_cast<int32_t>(rtcp_timestamp - clock->_last_rtcp_timestamp);
+			if (sr_delta < 0)
+			{
+				logtw("RTCP timestamp is not monotonic: %u -> %u", clock->_last_rtcp_timestamp, rtcp_timestamp);
+				return false;
+			}
+
+			clock->_extended_rtcp_timestamp += sr_delta;
+		}
+
+		clock->_last_rtcp_timestamp = rtcp_timestamp;
+		sr_pts = ConvertNtpToTicks(ntp_msw, ntp_lsw, clock->_clock_rate, clock->_timebase);
+		clock->_target_sr_offset = sr_pts - clock->_extended_rtcp_timestamp;
+		clock->_updated = true;
+		extended_rtcp_ts = clock->_extended_rtcp_timestamp;
+	}
+
 	{
 		std::lock_guard<std::shared_mutex> map_lock(_map_lock);
 		_clock_enabled_map[id] = true;
 	}
 
-	std::lock_guard<std::mutex> lock(clock->_lock);
-
-	if (clock->_first_sr == true)
-	{
-		clock->_extended_rtcp_timestamp = static_cast<int64_t>(rtcp_timestamp);
-		clock->_first_sr = false;
-	}
-	else
-	{
-		int32_t sr_delta = static_cast<int32_t>(rtcp_timestamp - clock->_last_rtcp_timestamp);
-		if (sr_delta < 0)
-		{
-			logtw("RTCP timestamp is not monotonic: %u -> %u", clock->_last_rtcp_timestamp, rtcp_timestamp);
-			return false;
-		}
-
-		clock->_extended_rtcp_timestamp += sr_delta;
-	}
-
-	clock->_last_rtcp_timestamp = rtcp_timestamp;
-	int64_t sr_pts = ConvertNtpToTicks(ntp_msw, ntp_lsw, clock->_clock_rate, clock->_timebase);
-	int64_t new_sr_offset = sr_pts - clock->_extended_rtcp_timestamp;
-
-	int64_t max_jitter_clamp = static_cast<int64_t>(
-		(clock->_clock_rate > 0 ? clock->_clock_rate : 90000ULL) * kMaxSrJitterClampSeconds);
-	if (clock->_updated == false || clock->_first_rtp == true)
-	{
-		clock->_slew_start_offset = new_sr_offset;
-		clock->_target_sr_offset = new_sr_offset;
-	}
-	else
-	{
-		int64_t current_offset = EvalSrOffset(*clock, clock->_max_extended_dts);
-		if (current_offset > new_sr_offset && (current_offset - new_sr_offset) > max_jitter_clamp)
-		{
-			// Large backward jump (> 5s): re-anchor immediately.
-			clock->_slew_start_dts = clock->_max_extended_dts;
-			clock->_slew_start_offset = new_sr_offset;
-			clock->_target_sr_offset = new_sr_offset;
-		}
-		else
-		{
-			// Anchor transition at _max_extended_dts so any still-arriving frames
-			// from the current GOP (extended_dts <= _max_extended_dts) keep a
-			// consistent offset while later frames ramp smoothly to new_sr_offset.
-			clock->_slew_start_dts = clock->_max_extended_dts;
-			clock->_slew_start_offset = current_offset;
-			clock->_target_sr_offset = new_sr_offset;
-		}
-	}
-	clock->_updated = true;
-
 	logtt("Update SR : id(%u) NTP(%u/%u) pts(%" PRId64 ") rtp timestamp(%u) extended timestamp (%" PRId64 ")",
-		  id, ntp_msw, ntp_lsw, sr_pts, rtcp_timestamp, clock->_extended_rtcp_timestamp);
+		  id, ntp_msw, ntp_lsw, sr_pts, rtcp_timestamp, extended_rtcp_ts);
 
 	return true;
 }
