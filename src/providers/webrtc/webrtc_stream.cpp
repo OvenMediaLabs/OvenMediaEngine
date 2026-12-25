@@ -90,7 +90,8 @@ namespace pvd
 		{
 			_nack_hold_ms = static_cast<uint32_t>(max_hold_ms);
 		}
-		if (config.GetRtcpBasedTimestamp() == false)
+		_rtcp_based_timestamp = config.GetRtcpBasedTimestamp();
+		if (_rtcp_based_timestamp == false)
 		{
 			SetRtpTimestampMethod(RtpTimestampCalculationMethod::SINGLE_DELTA);
 			_pre_sr_decided.store(true, std::memory_order_relaxed);
@@ -499,6 +500,10 @@ namespace pvd
 
 		// Clock
 		RegisterRtpClock(track->GetId(), track->GetTimeBase().GetExpr());
+		if (_rtcp_based_timestamp == false)
+		{
+			SetRtpTimestampMethod(RtpTimestampCalculationMethod::SINGLE_DELTA);
+		}
 
 		return true;
 	}

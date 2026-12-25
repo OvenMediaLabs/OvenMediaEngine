@@ -180,6 +180,7 @@ namespace pvd
 		{
 			ov::ScopedLock lock(_source_stream_timestamp_mutex);
 			_rtp_timestamp_method = method;
+			_rtp_timestamp_method_fixed = (method != RtpTimestampCalculationMethod::UNDER_DECISION);
 		}
 		RtpTimestampCalculationMethod GetRtpTimestampMethod() const
 		{
@@ -237,6 +238,7 @@ namespace pvd
 		std::shared_ptr<ov::Url> _final_url = nullptr;
 
 		RtpTimestampCalculationMethod _rtp_timestamp_method OV_GUARDED_BY(_source_stream_timestamp_mutex) = RtpTimestampCalculationMethod::UNDER_DECISION;
+		bool _rtp_timestamp_method_fixed OV_GUARDED_BY(_source_stream_timestamp_mutex) = false;
 		int64_t _rtcp_sr_wait_timeout_ms OV_GUARDED_BY(_source_stream_timestamp_mutex) = 3000;
 
 		LipSyncClock 						_rtp_lip_sync_clock;

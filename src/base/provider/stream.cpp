@@ -528,24 +528,33 @@ namespace pvd
 		_wraparound_count_map[1].clear();
 
 		_rtp_lip_sync_clock.Reset();
-		_rtp_timestamp_method = RtpTimestampCalculationMethod::UNDER_DECISION;
-		_first_rtp_received_time.Stop();
+		if (_rtp_timestamp_method_fixed == false)
+		{
+			_rtp_timestamp_method = RtpTimestampCalculationMethod::UNDER_DECISION;
+			_first_rtp_received_time.Stop();
+		}
 	}
 
 	void Stream::RegisterRtpClock(uint32_t track_id, double clock_rate)
 	{
 		ov::ScopedLock lock(_source_stream_timestamp_mutex);
 		_rtp_lip_sync_clock.RegisterRtpClock(track_id, clock_rate);
-		_rtp_timestamp_method = RtpTimestampCalculationMethod::UNDER_DECISION;
-		_first_rtp_received_time.Stop();
+		if (_rtp_timestamp_method_fixed == false)
+		{
+			_rtp_timestamp_method = RtpTimestampCalculationMethod::UNDER_DECISION;
+			_first_rtp_received_time.Stop();
+		}
 	}
 
 	void Stream::ClearRtpClocks()
 	{
 		ov::ScopedLock lock(_source_stream_timestamp_mutex);
 		_rtp_lip_sync_clock.Clear();
-		_rtp_timestamp_method = RtpTimestampCalculationMethod::UNDER_DECISION;
-		_first_rtp_received_time.Stop();
+		if (_rtp_timestamp_method_fixed == false)
+		{
+			_rtp_timestamp_method = RtpTimestampCalculationMethod::UNDER_DECISION;
+			_first_rtp_received_time.Stop();
+		}
 	}
 
 	void Stream::UpdateSenderReportTimestamp(uint32_t track_id, uint32_t msw, uint32_t lsw, uint32_t timestamp)

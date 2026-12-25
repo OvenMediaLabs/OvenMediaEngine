@@ -134,6 +134,7 @@ namespace pvd
 		// provider config at construction, since the stream is not attached to
 		// its application yet when the channels are created.
 		uint32_t _nack_hold_ms = RtpNackGenerator::HOLD_MS_DEFAULT;
+		bool _rtcp_based_timestamp = false;
 
 		ov::String _session_key;
 

@@ -708,3 +708,103 @@ TEST(WebRTCStreamRtcpSrStartup, ReordersCtsBFramesBeforeSrSlewWithoutDroppingFra
 
 	stream->Stop();
 }
+
+
+TEST(WebRTCStreamRtcpSrStartup, DisabledRtcpBasedTimestampEmitsStartupFramesImmediatelyInDeltaMode)
+{
+	auto local_cert = std::make_shared<Certificate>();
+	ASSERT_EQ(local_cert->Generate(), nullptr);
+	auto peer_cert = std::make_shared<Certificate>();
+	ASSERT_EQ(peer_cert->Generate(), nullptr);
+
+	auto offer_sdp = BuildTestSdp(SessionDescription::SdpType::Offer,
+								  peer_cert->GetFingerprint("sha-256"),
+								  MediaDescription::Direction::SendOnly,
+								  /*with_ssrc=*/true);
+	auto answer_sdp = BuildTestSdp(SessionDescription::SdpType::Answer,
+								   local_cert->GetFingerprint("sha-256"),
+								   MediaDescription::Direction::RecvOnly,
+								   /*with_ssrc=*/false);
+
+	auto router = std::make_shared<RecordingMediaRouterApp>();
+	auto app = std::make_shared<TestWebRTCApp>();
+	app->SetMediaRouterApplication(router);
+
+	struct NoRtcpSrWebrtcConfig : public cfg::vhost::app::pvd::WebrtcProvider
+	{
+		NoRtcpSrWebrtcConfig()
+		{
+			_rtcp_based_timestamp = false;
+			_fir_interval = 0;
+		}
+	};
+	NoRtcpSrWebrtcConfig default_config;
+	ASSERT_FALSE(default_config.GetRtcpBasedTimestamp());
+
+	auto stream = pvd::WebRTCStream::Create(StreamSourceType::WebRTC, "whip_rtcp_disabled", nullptr,
+											answer_sdp, offer_sdp, local_cert, nullptr, 1, nullptr, default_config);
+	ASSERT_NE(stream, nullptr);
+	stream->SetApplication(app);
+
+	auto make_opus = [](uint16_t seq, uint32_t ts) {
+		auto p = std::make_shared<RtpPacket>();
+		p->SetPayloadType(111);
+		p->SetSequenceNumber(seq);
+		p->SetTimestamp(ts);
+		p->SetSsrc(222222);
+		p->SetMarker(true);
+		const uint8_t opus[] = {0x78, 0x11, 0x22, 0x33};
+		p->SetPayload(opus, sizeof(opus));
+		return p;
+	};
+	auto make_h264_idr = [](uint16_t seq, uint32_t ts) {
+		const uint8_t stap_a[] = {
+			0x78,
+			0x00, 0x09, 0x67, 0x42, 0xE0, 0x1F, 0xDA, 0x05, 0x82, 0x59, 0x00,
+			0x00, 0x04, 0x68, 0xCE, 0x3C, 0x80,
+			0x00, 0x05, 0x65, 0x88, 0x84, 0x21, 0xA0};
+		auto p = std::make_shared<RtpPacket>();
+		p->SetPayloadType(108);
+		p->SetSequenceNumber(seq);
+		p->SetTimestamp(ts);
+		p->SetSsrc(111111);
+		p->SetMarker(true);
+		p->SetPayload(stap_a, sizeof(stap_a));
+		return p;
+	};
+
+	// Startup frames before any RTCP SR must be emitted immediately (not buffered or dropped).
+	stream->OnRtpFrameReceived({make_h264_idr(1, 100000)});
+	stream->OnRtpFrameReceived({make_opus(1, 50000)});
+
+	auto startup_packets = router->Snapshot();
+	ASSERT_EQ(startup_packets.size(), 2u);
+	EXPECT_EQ(startup_packets[0]->GetMediaType(), cmn::MediaType::Video);
+	EXPECT_EQ(startup_packets[0]->GetPts(), 0);
+	EXPECT_EQ(startup_packets[1]->GetMediaType(), cmn::MediaType::Audio);
+	EXPECT_EQ(startup_packets[1]->GetPts(), 0);
+
+	// Subsequent RTCP SRs with a +40ms audio offset must NOT switch the stream out of SINGLE_DELTA.
+	constexpr uint32_t kNtpSec = 3991334000u;
+	constexpr uint32_t kLsw40Ms = static_cast<uint32_t>((40ULL << 32) / 1000ULL);
+	auto sr_video = std::make_shared<SenderReport>();
+	sr_video->SetSenderSsrc(111111);
+	sr_video->SetMsw(kNtpSec);
+	sr_video->SetLsw(0u);
+	sr_video->SetTimestamp(100000u);
+	stream->OnRtcpReceived(sr_video);
+
+	auto sr_audio = std::make_shared<SenderReport>();
+	sr_audio->SetSenderSsrc(222222);
+	sr_audio->SetMsw(kNtpSec);
+	sr_audio->SetLsw(kLsw40Ms);
+	sr_audio->SetTimestamp(50000u);
+	stream->OnRtcpReceived(sr_audio);
+
+	stream->OnRtpFrameReceived({make_opus(2, 50960)});
+	auto all_packets = router->Snapshot();
+	ASSERT_EQ(all_packets.size(), 3u);
+	EXPECT_EQ(all_packets[2]->GetPts(), 960);
+
+	stream->Stop();
+}
