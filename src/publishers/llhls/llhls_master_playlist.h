@@ -135,6 +135,7 @@ private:
 		uint32_t _width = 0;
 		uint32_t _height = 0;
 		double _framerate = 0.0;
+		mutable std::atomic<double> _max_framerate{0.0};
 		ov::String _codecs;
 
 		std::shared_ptr<const MediaInfo> _media_info; // Required

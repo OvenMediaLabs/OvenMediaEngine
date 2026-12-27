@@ -637,13 +637,25 @@ ov::String HlsMediaPlaylist::GetResolutionString() const
 
 double HlsMediaPlaylist::GetFramerate() const
 {
-	std::shared_lock<std::shared_mutex> lock(_tracks_mutex);
-	if (_first_video_track == nullptr)
+	double live_fps = 0.0;
 	{
-		return 0.0;
+		std::shared_lock<std::shared_mutex> lock(_tracks_mutex);
+		if (_first_video_track == nullptr)
+		{
+			return 0.0;
+		}
+		live_fps = std::max(_first_video_track->GetFrameRate(), _first_video_track->GetMaxFrameRate());
 	}
 
-	return _first_video_track->GetFrameRate();
+	double prev_max = _max_video_framerate.load(std::memory_order_relaxed);
+	double high_water = std::max(prev_max, live_fps);
+	while (high_water > prev_max &&
+		   !_max_video_framerate.compare_exchange_weak(
+			   prev_max, high_water, std::memory_order_relaxed, std::memory_order_relaxed))
+	{
+		high_water = std::max(prev_max, high_water);
+	}
+	return high_water;
 }
 
 void HlsMediaPlaylist::RebuildCodecsParameter()

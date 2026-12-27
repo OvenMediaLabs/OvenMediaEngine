@@ -111,6 +111,7 @@ private:
 	mutable std::shared_mutex _tracks_mutex;
 
 	std::atomic<bool> _excluded { false };
+	mutable std::atomic<double> _max_video_framerate{0.0};
 
 	// Segment number : Segment
 	std::map<uint64_t, std::shared_ptr<base::modules::Segment>> _segments;

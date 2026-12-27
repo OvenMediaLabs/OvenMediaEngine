@@ -704,6 +704,14 @@ TEST(LLHlsMasterPlaylistBandwidth, RefreshesStaleMeasuredFramerateAndFinalizedDv
 	auto settled_out = master.ToString("", false, true, true);
 	EXPECT_NE(settled_out.IndexOf("FRAME-RATE=60.000"), -1) << settled_out.CStr();
 
+	// Subsequent bypass FPS dip (60 -> 30 fps) while 60-fps segments remain must NOT downgrade FRAME-RATE below 60.000
+	video->GetStats()->SetFrameRateByMeasured(30.0);
+	EXPECT_FALSE(master.UpdateTrackSegmentBitrates(1, 2000000, 2000000));
+	auto after_dip_cached = master.ToString("", false, true, true);
+	auto after_dip_live = master.ToString("", false, false, true);
+	EXPECT_NE(after_dip_cached.IndexOf("FRAME-RATE=60.000"), -1) << after_dip_cached.CStr();
+	EXPECT_NE(after_dip_live.IndexOf("FRAME-RATE=60.000"), -1) << after_dip_live.CStr();
+
 	// 2. Finalized chunklist (SetEndList) with an active dump (_old_segments populated):
 	// During live streaming (_end_list == false), _old_segments are excluded from HTTP window metrics.
 	// Once SetEndList() promotes HTTP chunklists to VOD, MakeChunklist lists _old_segments + _segments,

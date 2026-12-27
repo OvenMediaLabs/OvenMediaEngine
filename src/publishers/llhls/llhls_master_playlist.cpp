@@ -346,8 +346,18 @@ LLHlsMasterPlaylist::ResolvedStreamMetrics LLHlsMasterPlaylist::ResolveStreamMet
 		out.avg_bps = ClampAddUint32(v_avg, max_a_avg);
 		out.peak_bps = std::max(ClampAddUint32(v_peak, max_a_peak), out.avg_bps);
 
-		const double live_framerate = (video_track != nullptr) ? video_track->GetFrameRate() : 0.0;
-		out.framerate = (live_framerate > 0.0) ? live_framerate : stream_info._framerate;
+		const double live_framerate = (video_track != nullptr)
+										  ? std::max(video_track->GetFrameRate(), video_track->GetMaxFrameRate())
+										  : 0.0;
+		double prev_max = stream_info._max_framerate.load(std::memory_order_relaxed);
+		double high_water = std::max(prev_max, std::max(stream_info._framerate, live_framerate));
+		while (high_water > prev_max &&
+			   !stream_info._max_framerate.compare_exchange_weak(
+				   prev_max, high_water, std::memory_order_relaxed, std::memory_order_relaxed))
+		{
+			high_water = std::max(prev_max, high_water);
+		}
+		out.framerate = high_water;
 		if (out.framerate <= 0.0)
 		{
 			out.unmeasured_fields++;
@@ -419,11 +429,10 @@ bool LLHlsMasterPlaylist::HasStaleVideoFramerate() const
 		}
 
 		const auto &video_track = stream_info->_media_info->_track;
-		double curr_fps = video_track->GetFrameRate();
-		if (curr_fps <= 0.0)
-		{
-			curr_fps = stream_info->_framerate;
-		}
+		const double live_fps = std::max(video_track->GetFrameRate(), video_track->GetMaxFrameRate());
+		const double curr_fps = std::max(
+			stream_info->_max_framerate.load(std::memory_order_relaxed),
+			std::max(stream_info->_framerate, live_fps));
 
 		double pub_fps = 0.0;
 		auto it = _published_video_framerates.find(video_track->GetId());
@@ -432,8 +441,7 @@ bool LLHlsMasterPlaylist::HasStaleVideoFramerate() const
 			pub_fps = it->second;
 		}
 
-		if (curr_fps > 0.0 &&
-			(pub_fps <= 0.0 || curr_fps > pub_fps + 0.05 || (pub_fps - curr_fps) > pub_fps * 0.10))
+		if (curr_fps > 0.0 && (pub_fps <= 0.0 || curr_fps > pub_fps + 0.05))
 		{
 			return true;
 		}
@@ -468,7 +476,8 @@ bool LLHlsMasterPlaylist::AddStreamInfo(const ov::String &video_group_id, int vi
 		auto resolution = video_track->GetResolution();
 		new_stream_info->_width = resolution.width;
 		new_stream_info->_height = resolution.height;
-		new_stream_info->_framerate = video_track->GetFrameRate();
+		new_stream_info->_framerate = std::max(video_track->GetFrameRate(), video_track->GetMaxFrameRate());
+		new_stream_info->_max_framerate.store(new_stream_info->_framerate, std::memory_order_relaxed);
 		new_stream_info->_codecs = GetTrackCodecs(video_track);
 
 		if (audio_group_id.IsEmpty() == false)
