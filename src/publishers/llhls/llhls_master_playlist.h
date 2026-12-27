@@ -155,16 +155,19 @@ private:
 	// Codecs set via SetTrackCodecs, falling back to the track's current parameter
 	ov::String GetTrackCodecs(const std::shared_ptr<const MediaTrack> &track) const;
 
-	std::map<int32_t, TrackWindowBitrates> GetTrackSegmentBitratesSnapshot() const;
+	std::map<int32_t, TrackWindowBitrates> GetTrackSegmentBitratesSnapshot(uint64_t *out_version = nullptr) const;
 	static ResolvedStreamMetrics ResolveStreamMetrics(const StreamInfo &stream_info, const std::map<int32_t, TrackWindowBitrates> &seg_bitrates, bool rewind);
 	uint32_t CountCurrentUnmeasuredFields() const;
 	void RefreshDefaultPlaylistCache() const;
 
-	// Track ID : codecs / segment bitrates / referenced track IDs. Leaf lock, never nested with other locks.
+	// Track ID : codecs / segment bitrates / referenced track IDs.
+	// Lock ordering: _cache_guard (when also needed) is acquired before _track_meta_guard.
 	std::map<int32_t, ov::String> _track_codecs;
 	std::set<int32_t> _referenced_track_ids;
 	std::map<int32_t, TrackWindowBitrates> _track_segment_bitrates;
+	uint64_t _metrics_version = 0;
 	mutable std::map<int32_t, TrackWindowBitrates> _published_track_bitrates;
+	mutable uint64_t _published_metrics_version = 0;
 	mutable uint64_t _published_cache_generation = 0;
 	mutable std::shared_mutex _track_meta_guard;
 
@@ -179,8 +182,6 @@ private:
 	mutable ov::String _cached_default_playlist;
 	mutable std::shared_ptr<ov::Data> _cached_default_playlist_gzip = nullptr;
 	mutable uint32_t _cached_unmeasured_count = 0;
-	mutable uint64_t _applied_cache_generation = 0;
-	mutable std::atomic<uint64_t> _cache_generation{0};
 	mutable std::shared_mutex _cache_guard;
 
 	bmff::CencProperty _cenc_property;

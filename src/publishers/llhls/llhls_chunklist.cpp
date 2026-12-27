@@ -322,31 +322,35 @@ bool LLHlsChunklist::AppendPartialSegmentInfo(uint32_t segment_sequence, const S
 
 bool LLHlsChunklist::RemoveSegmentInfo(uint32_t segment_sequence)
 {
-	std::unique_lock<std::shared_mutex> lock(_segments_guard);
-
-	logtt("RemoveSegmentInfo[Track : %s/%s]: %u", _track->GetPublicName().CStr(), _track->GetVariantName().CStr(), segment_sequence);
-
-	if (_segments.empty())
 	{
-		return false;
+		std::unique_lock<std::shared_mutex> lock(_segments_guard);
+
+		logtt("RemoveSegmentInfo[Track : %s/%s]: %u", _track->GetPublicName().CStr(), _track->GetVariantName().CStr(), segment_sequence);
+
+		if (_segments.empty())
+		{
+			return false;
+		}
+
+		auto old_segment = _segments.begin()->second;
+		if (old_segment->GetSequence() != segment_sequence)
+		{
+			logtc("The sequence number of the segment to be deleted is not the first segment. segment(%u) first(%" PRId64 ")", segment_sequence, old_segment->GetSequence());
+			return false;
+		}
+
+		if (old_segment->IsDiscontinuity() == true)
+		{
+			// Its EXT-X-DISCONTINUITY tag leaves the playlist with it
+			_removed_discontinuity_count++;
+		}
+
+		SaveOldSegmentInfo(old_segment);
+
+		_segments.erase(segment_sequence);
 	}
 
-	auto old_segment = _segments.begin()->second;
-	if (old_segment->GetSequence() != segment_sequence)
-	{
-		logtc("The sequence number of the segment to be deleted is not the first segment. segment(%u) first(%" PRId64 ")", segment_sequence, old_segment->GetSequence());
-		return false;
-	}
-
-	if (old_segment->IsDiscontinuity() == true)
-	{
-		// Its EXT-X-DISCONTINUITY tag leaves the playlist with it
-		_removed_discontinuity_count++;
-	}
-
-	SaveOldSegmentInfo(old_segment);
-
-	_segments.erase(segment_sequence);
+	UpdateCacheForDefaultChunklist();
 
 	return true;
 }
@@ -355,17 +359,12 @@ void LLHlsChunklist::UpdateCacheForDefaultChunklist()
 {
 	// no query string, no skip, no legacy, all segments
 	ov::String chunklist = MakeChunklist("", false, false, true);
-	{
-		// lock 
-		std::lock_guard<std::shared_mutex> lock(_cached_default_chunklist_guard);
-		_cached_default_chunklist = chunklist;
-	}
+	auto gzip_data = chunklist.IsEmpty() ? nullptr : ov::Zip::CompressGzip(chunklist.ToData(false));
 
-	{
-		// lock 
-		std::lock_guard<std::shared_mutex> lock(_cached_default_chunklist_gzip_guard);
-		_cached_default_chunklist_gzip = ov::Zip::CompressGzip(chunklist.ToData(false));
-	}
+	std::lock_guard<std::shared_mutex> plain_lock(_cached_default_chunklist_guard);
+	std::lock_guard<std::shared_mutex> gzip_lock(_cached_default_chunklist_gzip_guard);
+	_cached_default_chunklist = std::move(chunklist);
+	_cached_default_chunklist_gzip = std::move(gzip_data);
 }
 
 bool LLHlsChunklist::SaveOldSegmentInfo(std::shared_ptr<SegmentInfo> &segment_info)
@@ -874,16 +873,14 @@ ov::String LLHlsChunklist::MakeChunklist(const ov::String &query_string, bool sk
 
 ov::String LLHlsChunklist::ToString(const ov::String &query_string, bool skip, bool legacy, bool rewind, bool vod, uint32_t vod_start_segment_number) const
 {
-	if (_segments.size() == 0)
-	{
-		return "";
-	}
-
-	if (query_string.IsEmpty() && skip == false && legacy == false && rewind == true && vod == false && vod_start_segment_number == 0 && !_cached_default_chunklist.IsEmpty())
+	if (query_string.IsEmpty() && skip == false && legacy == false && rewind == true && vod == false && vod_start_segment_number == 0)
 	{
 		// return cached chunklist for default chunklist
 		std::shared_lock<std::shared_mutex> lock(_cached_default_chunklist_guard);
-		return _cached_default_chunklist;
+		if (_cached_default_chunklist.IsEmpty() == false)
+		{
+			return _cached_default_chunklist;
+		}
 	}
 
 	return MakeChunklist(query_string, skip, legacy, rewind, vod, vod_start_segment_number);
@@ -891,10 +888,13 @@ ov::String LLHlsChunklist::ToString(const ov::String &query_string, bool skip, b
 
 std::shared_ptr<const ov::Data> LLHlsChunklist::ToGzipData(const ov::String &query_string, bool skip, bool legacy, bool rewind) const
 {
-	if (query_string.IsEmpty() && skip == false && legacy == false && _cached_default_chunklist_gzip != nullptr && rewind == true)
+	if (query_string.IsEmpty() && skip == false && legacy == false && rewind == true)
 	{
 		std::shared_lock<std::shared_mutex> lock(_cached_default_chunklist_gzip_guard);
-		return _cached_default_chunklist_gzip;
+		if (_cached_default_chunklist_gzip != nullptr)
+		{
+			return _cached_default_chunklist_gzip;
+		}
 	}
 
 	return ov::Zip::CompressGzip(ToString(query_string, skip, legacy, rewind).ToData(false));

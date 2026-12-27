@@ -158,6 +158,7 @@ void LLHlsMasterPlaylist::SetTrackCodecs(int32_t track_id, const ov::String &cod
 {
 	std::lock_guard<std::shared_mutex> lock(_track_meta_guard);
 	_track_codecs[track_id] = codecs;
+	++_metrics_version;
 }
 
 ov::String LLHlsMasterPlaylist::GetTrackCodecs(const std::shared_ptr<const MediaTrack> &track) const
@@ -204,6 +205,7 @@ void LLHlsMasterPlaylist::SetTrackSegmentBitrates(int32_t track_id, const TrackW
 	{
 		_track_segment_bitrates[track_id] = normalized;
 	}
+	++_metrics_version;
 }
 
 bool LLHlsMasterPlaylist::UpdateTrackSegmentBitrates(int32_t track_id, uint32_t peak_bps, uint32_t avg_bps)
@@ -231,6 +233,7 @@ bool LLHlsMasterPlaylist::UpdateTrackSegmentBitrates(int32_t track_id, const Tra
 		{
 			_track_segment_bitrates[track_id] = normalized;
 		}
+		++_metrics_version;
 
 		if (_published_cache_generation > 0)
 		{
@@ -271,9 +274,13 @@ bool LLHlsMasterPlaylist::UpdateTrackSegmentBitrates(int32_t track_id, const Tra
 	return should_refresh;
 }
 
-std::map<int32_t, LLHlsMasterPlaylist::TrackWindowBitrates> LLHlsMasterPlaylist::GetTrackSegmentBitratesSnapshot() const
+std::map<int32_t, LLHlsMasterPlaylist::TrackWindowBitrates> LLHlsMasterPlaylist::GetTrackSegmentBitratesSnapshot(uint64_t *out_version) const
 {
 	std::shared_lock<std::shared_mutex> lock(_track_meta_guard);
+	if (out_version != nullptr)
+	{
+		*out_version = _metrics_version;
+	}
 	return _track_segment_bitrates;
 }
 
@@ -563,33 +570,37 @@ std::shared_ptr<LLHlsMasterPlaylist::MediaGroup> LLHlsMasterPlaylist::GetMediaGr
 
 void LLHlsMasterPlaylist::RefreshDefaultPlaylistCache() const
 {
-	uint64_t generation = ++_cache_generation;
-	auto seg_bitrates = GetTrackSegmentBitratesSnapshot();
-	uint32_t unmeasured_count = 0;
-	ov::String playlist = MakePlaylist("", _default_legacy, _default_rewind, true, &seg_bitrates, &unmeasured_count);
-	auto gzip_data = ov::Zip::CompressGzip(playlist.ToData(false));
-
-	bool applied = false;
+	while (true)
 	{
-		std::lock_guard<std::shared_mutex> lock(_cache_guard);
-		if (generation >= _applied_cache_generation)
-		{
-			_cached_default_playlist = playlist;
-			_cached_default_playlist_gzip = gzip_data;
-			_cached_unmeasured_count = unmeasured_count;
-			_applied_cache_generation = generation;
-			applied = true;
-		}
-	}
+		uint64_t snapshot_version = 0;
+		auto seg_bitrates = GetTrackSegmentBitratesSnapshot(&snapshot_version);
+		uint32_t unmeasured_count = 0;
+		ov::String playlist = MakePlaylist("", _default_legacy, _default_rewind, true, &seg_bitrates, &unmeasured_count);
+		auto gzip_data = ov::Zip::CompressGzip(playlist.ToData(false));
 
-	if (applied)
-	{
-		std::lock_guard<std::shared_mutex> lock(_track_meta_guard);
-		if (generation >= _published_cache_generation)
+		std::lock_guard<std::shared_mutex> cache_lock(_cache_guard);
+		std::lock_guard<std::shared_mutex> meta_lock(_track_meta_guard);
+
+		if (snapshot_version != _metrics_version)
 		{
-			_published_track_bitrates = std::move(seg_bitrates);
-			_published_cache_generation = generation;
+			// Metrics mutated while building/compressing this snapshot; rebuild with the latest version.
+			continue;
 		}
+
+		if (_published_cache_generation > 0 &&
+			snapshot_version == _published_metrics_version &&
+			unmeasured_count > _cached_unmeasured_count)
+		{
+			break;
+		}
+
+		_cached_default_playlist = std::move(playlist);
+		_cached_default_playlist_gzip = std::move(gzip_data);
+		_cached_unmeasured_count = unmeasured_count;
+		_published_track_bitrates = std::move(seg_bitrates);
+		_published_metrics_version = snapshot_version;
+		_published_cache_generation++;
+		break;
 	}
 }
 

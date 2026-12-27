@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 #include <unistd.h>
 
 #include <base/info/dump.h>
@@ -408,4 +409,77 @@ TEST(LLHlsMasterPlaylistBandwidth, DumpRecordingUpdatesMasterBandwidthWithoutHtt
 	std::error_code ec;
 	std::filesystem::remove_all(dump_dir_1, ec);
 	std::filesystem::remove_all(dump_dir_2, ec);
+}
+
+TEST(LLHlsMasterPlaylistBandwidth, RemoveSegmentInfoUpdatesCachedChunklistsBeforeMasterBandwidthDrops)
+{
+	auto video = MakeBypassTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, "v0", 1000000, 30.0);
+	LLHlsChunklist chunklist("chunklist_0_video.m3u8", video, 2, 6, 1.0, "init.m4s", true);
+
+	chunklist.CreateSegmentInfo(LLHlsChunklist::SegmentInfo(0, "seg_0.m4s"));
+	chunklist.AppendPartialSegmentInfo(0, LLHlsChunklist::SegmentInfo(0, 0, 6.0, 3000000, "p0.m4s", "p1.m4s", true, true));
+
+	chunklist.CreateSegmentInfo(LLHlsChunklist::SegmentInfo(1, "seg_1.m4s"));
+	chunklist.AppendPartialSegmentInfo(1, LLHlsChunklist::SegmentInfo(0, 6000, 6.0, 750000, "p1.m4s", "p2.m4s", true, true));
+
+	auto plain_before = chunklist.ToString("", false, false, true);
+	auto gzip_before = chunklist.ToGzipData("", false, false, true);
+	EXPECT_NE(plain_before.IndexOf("seg_0.m4s"), -1) << plain_before.CStr();
+	ASSERT_NE(gzip_before, nullptr);
+
+	// Removing segment 0 must immediately refresh both default plain and gzip chunklist caches
+	// even before the next partial segment is appended.
+	ASSERT_TRUE(chunklist.RemoveSegmentInfo(0));
+	auto plain_after = chunklist.ToString("", false, false, true);
+	auto gzip_after = chunklist.ToGzipData("", false, false, true);
+	EXPECT_EQ(plain_after.IndexOf("seg_0.m4s"), -1) << plain_after.CStr();
+	EXPECT_NE(plain_after.IndexOf("seg_1.m4s"), -1) << plain_after.CStr();
+	ASSERT_NE(gzip_after, nullptr);
+	EXPECT_NE(gzip_after.get(), gzip_before.get());
+}
+
+TEST(LLHlsMasterPlaylistBandwidth, ConcurrentLazyHttpRefreshAndSegmentUpdateNeverPublishesBelowPeak)
+{
+	for (int iter = 0; iter < 32; ++iter)
+	{
+		// Video framerate starts unmeasured (0.0) so cached_unmeasured > 0 allows a lazy HTTP refresh
+		auto video = MakeBypassTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, "v0", 0, 0.0);
+		auto v_group = std::make_shared<MediaTrackGroup>("v0");
+		v_group->AddTrack(video);
+
+		LLHlsMasterPlaylist master;
+		master.SetDefaultOptions(false, true);
+		master.SetChunkPath("/app/stream/");
+		master.SetTrackCodecs(1, "avc1.640028");
+		ASSERT_TRUE(master.AddMediaCandidateGroup(v_group, [](const auto &) { return "chunklist_0_video.m3u8"; }));
+		ASSERT_TRUE(master.AddStreamInfo("v0", 0, "", ""));
+
+		// Initial published baseline = 1,000,000 bps (with unmeasured framerate -> cached_unmeasured == 1)
+		master.SetTrackSegmentBitrates(1, 1000000, 1000000);
+		master.UpdateCacheForDefaultPlaylist();
+
+		// Drop to 950,000 bps (5% <= 10% -> no cache refresh yet; published baseline remains 1,000,000)
+		EXPECT_FALSE(master.UpdateTrackSegmentBitrates(1, 950000, 950000));
+
+		// Framerate becomes measured, arming lazy HTTP refresh on ToString()
+		video->GetStats()->SetFrameRateByMeasured(60.0);
+
+		std::thread http_reader([&]() {
+			auto s = master.ToString("", false, true, true);
+			EXPECT_FALSE(s.IsEmpty());
+		});
+		std::thread media_updater([&]() {
+			master.UpdateTrackSegmentBitrates(1, 990000, 990000);
+		});
+
+		http_reader.join();
+		media_updater.join();
+
+		// Once framerate is measured, either HTTP refreshed AFTER 990,000 (publishing 990,000),
+		// HTTP refreshed BEFORE 990,000 (publishing 950,000 so 990,000 > 950,000 triggered a refresh to 990,000),
+		// or HTTP rejected its stale 950,000 snapshot and rebuilt 990,000. It must NEVER settle at 950,000!
+		auto final_out = master.ToString("", false, true, true);
+		EXPECT_EQ(final_out.IndexOf("BANDWIDTH=950000"), -1) << "Iteration " << iter << ":\n" << final_out.CStr();
+		EXPECT_NE(final_out.IndexOf("BANDWIDTH=990000,AVERAGE-BANDWIDTH=990000"), -1) << "Iteration " << iter << ":\n" << final_out.CStr();
+	}
 }
