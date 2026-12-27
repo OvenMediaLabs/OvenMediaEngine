@@ -7,12 +7,100 @@
 //
 //==============================================================================
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
 #include "bmff_packager.h"
 #include "bmff_private.h"
 #include <base/modules/data_format/id3v2/id3v2.h>
 #include <base/modules/data_format/id3v2/frames/id3v2_frames.h>
 namespace bmff
 {
+	namespace
+	{
+		// ISO/IEC 14496-12 §8.8.3.1 sample_flags:
+		// sample_depends_on = 2 (does not depend on others), sample_is_non_sync_sample = 0
+		constexpr uint32_t kSyncSampleFlags = 0x02000000U;
+		// sample_depends_on = 1 (depends on others), sample_is_non_sync_sample = 1
+		constexpr uint32_t kNonSyncSampleFlags = 0x01010000U;
+
+		uint32_t ClampToUint32(int64_t value)
+		{
+			if (value <= 0)
+			{
+				return 0U;
+			}
+
+			constexpr int64_t kMaxUint32 = static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+			return static_cast<uint32_t>(std::min<int64_t>(value, kMaxUint32));
+		}
+
+		uint32_t ComputeDefaultSampleDuration(const std::shared_ptr<const MediaTrack> &track, const std::shared_ptr<const Samples> &samples)
+		{
+			if (samples != nullptr)
+			{
+				for (const auto &sample : samples->GetList())
+				{
+					if (sample._media_packet != nullptr && sample._media_packet->GetDuration() > 0)
+					{
+						return ClampToUint32(sample._media_packet->GetDuration());
+					}
+				}
+			}
+
+			if (track == nullptr)
+			{
+				return 0U;
+			}
+
+			const double timescale = track->GetTimeBase().GetTimescale();
+			if (timescale <= 0.0 || std::isfinite(timescale) == false)
+			{
+				return 0U;
+			}
+
+			if (track->GetMediaType() == cmn::MediaType::Audio)
+			{
+				const int32_t sample_rate = track->GetSampleRate();
+				if (sample_rate > 0)
+				{
+					const int samples_per_frame = track->GetAudioSamplesPerFrame();
+					const double frame_samples = (samples_per_frame > 0) ? static_cast<double>(samples_per_frame) : 1024.0;
+					const double ticks = (frame_samples * timescale) / static_cast<double>(sample_rate);
+					if (std::isfinite(ticks) && ticks > 0.0)
+					{
+						return ClampToUint32(std::llround(ticks));
+					}
+				}
+			}
+			else if (track->GetMediaType() == cmn::MediaType::Video)
+			{
+				const double framerate = track->GetFrameRate();
+				if (framerate > 0.0 && std::isfinite(framerate))
+				{
+					const double ticks = timescale / framerate;
+					if (std::isfinite(ticks) && ticks > 0.0)
+					{
+						return ClampToUint32(std::llround(ticks));
+					}
+				}
+			}
+
+			return 0U;
+		}
+
+		uint32_t ComputeDefaultSampleFlags(const std::shared_ptr<const MediaTrack> &track)
+		{
+			if (track != nullptr && track->GetMediaType() == cmn::MediaType::Audio)
+			{
+				return kSyncSampleFlags;
+			}
+
+			return 0U;
+		}
+	}  // namespace
+
 	Packager::Packager(const std::shared_ptr<const MediaTrack> &media_track, const std::shared_ptr<const MediaTrack> &data_track, const CencProperty &cenc_property)
 		: _sample_buffer(media_track, cenc_property),
 		_media_track(media_track), _data_track(data_track), 
@@ -1550,7 +1638,7 @@ namespace bmff
 		// bit(3) sample_padding_value;
 		// bit(1) sample_is_non_sync_sample;
 		// unsigned int(16) sample_degradation_priority;
-		stream.WriteBE32(0);
+		stream.WriteBE32(ComputeDefaultSampleFlags(GetMediaTrack()));
 
 		return WriteFullBox(container_stream, "trex", *stream.GetData(), 0, 0);
 	}
@@ -1798,13 +1886,13 @@ namespace bmff
 		stream.WriteBE32(1);
 
 		// unsigned int(32) default_sample_duration;
-		stream.WriteBE32(33);
+		stream.WriteBE32(ComputeDefaultSampleDuration(GetMediaTrack(), samples));
 
 		// unsigned int(32) default_sample_size;
 		stream.WriteBE32(0);
 
 		// unsigned int(32) default_sample_flags;
-		stream.WriteBE32(0);
+		stream.WriteBE32(ComputeDefaultSampleFlags(GetMediaTrack()));
 
 		// tf_flags
 		// 0x000001 base-data-offset-present:
@@ -1987,15 +2075,20 @@ namespace bmff
 
 		// The [sample_padding_value] is defined as for the padding bits table. The sample_degradation_priority is defined as for the degradation priority table.
 
-		flags = 0;
-
-		if (sample->GetMediaType() == cmn::MediaType::Video && sample->GetFlag() == MediaPacketFlag::Key)
+		if (sample == nullptr)
 		{
-			flags = 0x02000000; // sample_depends_on = 2
+			flags = 0;
+			return false;
+		}
+
+		if (sample->GetMediaType() == cmn::MediaType::Audio ||
+			(sample->GetMediaType() == cmn::MediaType::Video && sample->GetFlag() == MediaPacketFlag::Key))
+		{
+			flags = kSyncSampleFlags; // sample_depends_on = 2, sample_is_non_sync_sample = 0
 		}
 		else
 		{
-			flags = 0x01010000; // sample_depends_on = 1, sample_is_non_sync_sample = 1
+			flags = kNonSyncSampleFlags; // sample_depends_on = 1, sample_is_non_sync_sample = 1
 		}
 
 		return true;
