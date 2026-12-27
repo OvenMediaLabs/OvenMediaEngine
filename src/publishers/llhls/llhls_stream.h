@@ -189,11 +189,20 @@ private:
 	// Get Playlist with the track id
 	std::shared_ptr<LLHlsChunklist> GetChunklistWriter(const int32_t &track_id) const;
 
-	std::shared_ptr<LLHlsMasterPlaylist> CreateMasterPlaylist(const std::shared_ptr<const info::Playlist> &playlist, bool include_unlisted_codecs = false) const;
+	std::shared_ptr<LLHlsMasterPlaylist> CreateMasterPlaylist(
+		const std::shared_ptr<const info::Playlist> &playlist,
+		bool include_unlisted_codecs = false,
+		const std::shared_ptr<mdl::Dump> &dump_item = nullptr,
+		std::map<int32_t, LLHlsMasterPlaylist::TrackBitrateMetrics> *out_dump_metrics = nullptr) const;
 
 	// Uncached master playlist for dumped output; its CODECS attribute covers
-	// unlisted versions too because the dump keeps segments of every version
-	std::tuple<RequestResult, std::shared_ptr<const ov::Data>> GetMasterPlaylistForDump(const ov::String &file_name) const;
+	// unlisted versions too because the dump keeps segments of every version,
+	// and its BANDWIDTH covers all recorded segments of dump_item.
+	std::tuple<RequestResult, std::shared_ptr<const ov::Data>> GetMasterPlaylistForDump(
+		const ov::String &file_name,
+		const std::shared_ptr<mdl::Dump> &dump_item = nullptr,
+		std::set<int32_t> *out_referenced_tracks = nullptr,
+		std::map<int32_t, LLHlsMasterPlaylist::TrackBitrateMetrics> *out_dump_metrics = nullptr) const;
 
 	// Codecs the CODECS attribute advertises for a track, answered by the track's
 	// chunklist from its own listing (or registration history for dumped output)
@@ -279,7 +288,16 @@ private:
 
 	std::map<ov::String, std::shared_ptr<LLHlsMasterPlaylist>> _master_playlists;
 	std::mutex _master_playlists_lock;
-	void RefreshMasterPlaylistsTrackBitrates(int32_t track_id, const std::shared_ptr<LLHlsChunklist> &chunklist, bool update_dumps = true);
+	void RefreshMasterPlaylistsTrackBitrates(int32_t track_id, const std::shared_ptr<LLHlsChunklist> &chunklist);
+
+	struct DumpBitrateState
+	{
+		std::set<int32_t> referenced_tracks;
+		std::map<int32_t, LLHlsMasterPlaylist::TrackBitrateMetrics> published_bitrates;
+	};
+	mutable std::mutex _dump_bitrates_lock;
+	mutable std::map<ov::String, DumpBitrateState> _dump_bitrate_states;
+	bool ShouldRefreshDumpMasterPlaylist(const std::shared_ptr<mdl::Dump> &item, int32_t track_id, const std::shared_ptr<LLHlsChunklist> &chunklist) const;
 
 	bool _playlist_ready = false;
 	mutable std::shared_mutex _playlist_ready_lock;

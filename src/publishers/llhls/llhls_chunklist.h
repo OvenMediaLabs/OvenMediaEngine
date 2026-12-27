@@ -446,6 +446,56 @@ public:
 		return rewind ? windows.rewind : windows.live;
 	}
 
+	// Peak and average bitrates (bps) across all recorded segments in a VOD/dump
+	// chunklist (_old_segments + _segments) starting at vod_start_segment_number.
+	std::pair<uint32_t, uint32_t> GetVodSegmentBitrates(uint32_t vod_start_segment_number) const
+	{
+		std::shared_lock<std::shared_mutex> lock(_segments_guard);
+
+		auto clamp_bps = [](double bps) -> uint32_t {
+			if (!std::isfinite(bps) || bps <= 0.0)
+			{
+				return 0U;
+			}
+			if (bps >= static_cast<double>(std::numeric_limits<uint32_t>::max()))
+			{
+				return std::numeric_limits<uint32_t>::max();
+			}
+			return static_cast<uint32_t>(std::llround(bps));
+		};
+
+		uint32_t peak_bps = 0;
+		uint64_t total_bytes = 0;
+		double total_duration = 0.0;
+
+		auto accumulate = [&](const std::map<int64_t, std::shared_ptr<SegmentInfo>> &seg_map) {
+			for (auto it = seg_map.lower_bound(static_cast<int64_t>(vod_start_segment_number)); it != seg_map.end(); ++it)
+			{
+				const auto &segment = it->second;
+				if (segment == nullptr || segment->IsCompleted() == false || segment->GetSize() == 0 || segment->GetDuration() <= 0.0)
+				{
+					continue;
+				}
+
+				uint32_t seg_bps = clamp_bps((static_cast<double>(segment->GetSize()) * 8.0) / segment->GetDuration());
+				peak_bps = std::max(peak_bps, seg_bps);
+				total_bytes += segment->GetSize();
+				total_duration += segment->GetDuration();
+			}
+		};
+
+		accumulate(_old_segments);
+		accumulate(_segments);
+
+		if (total_bytes == 0 || total_duration <= 0.0)
+		{
+			return {0U, 0U};
+		}
+
+		uint32_t avg_bps = clamp_bps((static_cast<double>(total_bytes) * 8.0) / total_duration);
+		return {std::max(peak_bps, avg_bps), avg_bps};
+	}
+
 	void SetEndList();
 
 	void SetWallclockOffset(int64_t offset_ms);

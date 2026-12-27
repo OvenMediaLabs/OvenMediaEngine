@@ -7,12 +7,23 @@
 //==============================================================================
 #include <gtest/gtest.h>
 
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+
+#include <base/info/dump.h>
+#include <base/info/host.h>
 #include <base/info/media_track.h>
 #include <base/info/media_track_group.h>
 #include <base/info/track_stats.h>
+#include <config/config.h>
+#include <modules/bitstream/aac/audio_specific_config.h>
 
+#include "llhls_application.h"
 #include "llhls_chunklist.h"
 #include "llhls_master_playlist.h"
+#include "llhls_stream.h"
 
 namespace
 {
@@ -208,4 +219,193 @@ TEST(LLHlsMasterPlaylistBandwidth, SkipsUnreferencedTracksAndRefreshesOnCumulati
 	EXPECT_FALSE(master.UpdateTrackSegmentBitrates(1, 900000, 900000));
 	EXPECT_TRUE(master.UpdateTrackSegmentBitrates(1, 850000, 850000));
 	EXPECT_NE(master.ToString("", false, true, true).IndexOf("BANDWIDTH=850000,AVERAGE-BANDWIDTH=850000"), -1);
+}
+
+TEST(LLHlsMasterPlaylistBandwidth, VodRecordingWindowIncludesScrolledOutOldSegmentsFilteredByFirstSegment)
+{
+	auto video = MakeBypassTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, "v0", 2000000, 30.0);
+	LLHlsChunklist chunklist("chunklist_0_video.m3u8", video, 2, 6, 1.0, "init.m4s", true);
+	chunklist.SaveOldSegmentInfo(true);
+
+	// Segment 0: 3,000,000 B over 6.0s -> 4,000,000 bps
+	chunklist.CreateSegmentInfo(LLHlsChunklist::SegmentInfo(0, "seg_0.m4s"));
+	chunklist.AppendPartialSegmentInfo(0, LLHlsChunklist::SegmentInfo(0, 0, 6.0, 3000000, "p0.m4s", "p1.m4s", true, true));
+
+	// Segments 1..3: 750,000 B over 6.0s -> 1,000,000 bps each
+	for (uint32_t seq = 1; seq <= 3; ++seq)
+	{
+		chunklist.CreateSegmentInfo(LLHlsChunklist::SegmentInfo(seq, ov::String::FormatString("seg_%u.m4s", seq)));
+		chunklist.AppendPartialSegmentInfo(seq, LLHlsChunklist::SegmentInfo(0, seq * 6000, 6.0, 750000, "p.m4s", "p_next.m4s", true, true));
+	}
+
+	// Scroll segments 0 and 1 out of _segments into _old_segments
+	ASSERT_TRUE(chunklist.RemoveSegmentInfo(0));
+	ASSERT_TRUE(chunklist.RemoveSegmentInfo(1));
+
+	// Live and DVR windows only inspect active _segments (2..3 -> 1,000,000 bps)
+	auto windows = chunklist.GetWindowSegmentBitrates();
+	EXPECT_EQ(windows.rewind.first, 1000000U);
+	EXPECT_EQ(windows.live.first, 1000000U);
+
+	// Recording started at segment 0 retains segment 0's 4,000,000 bps peak and 1,750,000 bps 4-segment average
+	auto dump_from_0 = chunklist.GetVodSegmentBitrates(0);
+	EXPECT_EQ(dump_from_0.first, 4000000U);
+	EXPECT_EQ(dump_from_0.second, 1750000U);
+
+	// Recording started at segment 1 excludes segment 0 and reports 1,000,000 bps across segments 1..3
+	auto dump_from_1 = chunklist.GetVodSegmentBitrates(1);
+	EXPECT_EQ(dump_from_1.first, 1000000U);
+	EXPECT_EQ(dump_from_1.second, 1000000U);
+}
+
+TEST(LLHlsMasterPlaylistBandwidth, DumpRecordingUpdatesMasterBandwidthWithoutHttpClientsAndPreservesOldPeak)
+{
+	char xml_path[] = "/tmp/ome_llhls_dump_bw_cfg_XXXXXX";
+	const int fd = ::mkstemp(xml_path);
+	ASSERT_GE(fd, 0);
+	::close(fd);
+
+	{
+		std::ofstream out(xml_path);
+		out << "<VirtualHost>"
+			<< "<Name>default</Name>"
+			<< "<Host><Names><Name>*</Name></Names></Host>"
+			<< "<Applications><Application>"
+			<< "<Name>app</Name><Type>live</Type>"
+			<< "<Publishers><LLHLS>"
+			<< "<OriginMode>true</OriginMode>"
+			<< "<SegmentDuration>1</SegmentDuration>"
+			<< "<SegmentCount>2</SegmentCount>"
+			<< "<ChunkDuration>0.2</ChunkDuration>"
+			<< "</LLHLS></Publishers>"
+			<< "</Application></Applications>"
+			<< "</VirtualHost>";
+	}
+
+	cfg::vhost::VirtualHost vhost_config;
+	cfg::DataSource data_source(cfg::DataType::Xml, xml_path, cfg::ItemName("VirtualHost"));
+	vhost_config.FromDataSource("VirtualHost", cfg::ItemName("VirtualHost"), data_source);
+	::remove(xml_path);
+	ASSERT_FALSE(vhost_config.GetApplicationList().empty());
+
+	class DumpTestAppInfo : public info::Application
+	{
+	public:
+		DumpTestAppInfo(const info::Host &h, const cfg::vhost::app::Application &a)
+			: info::Application(h, 1, info::VHostAppName("default", "app"), a, false)
+		{
+		}
+	};
+
+	auto host_info = std::make_shared<info::Host>("test-server", "test-server-id", vhost_config);
+	auto app_info = std::make_shared<DumpTestAppInfo>(*host_info, vhost_config.GetApplicationList()[0]);
+	auto app = std::make_shared<LLHlsApplication>(nullptr, *app_info);
+
+	auto track = std::make_shared<MediaTrack>();
+	track->SetId(1);
+	track->SetMediaType(cmn::MediaType::Audio);
+	track->SetCodecId(cmn::MediaCodecId::Aac);
+	track->SetTimeBase(1, 48000);
+	track->SetSampleRate(48000);
+	track->SetChannelLayout(cmn::AudioChannel::Layout::LayoutStereo);
+	track->SetAudioSamplesPerFrame(1024);
+	const uint8_t asc_bytes[] = {0x11, 0x90};
+	auto asc = std::make_shared<AudioSpecificConfig>();
+	ASSERT_TRUE(asc->Parse(std::make_shared<ov::Data>(asc_bytes, sizeof(asc_bytes))));
+	track->SetDecoderConfigurationRecord(asc);
+
+	info::Stream stream_info(*app_info, StreamSourceType::Ovt);
+	stream_info.SetName("stream");
+	stream_info.AddTrack(track);
+	stream_info.LinkInputStream(std::make_shared<info::Stream>(*app_info, StreamSourceType::Ovt));
+
+	auto stream = LLHlsStream::Create(app, stream_info, true, 0);
+	ASSERT_TRUE(stream->EnterStart());
+
+	char dump_dir_1_tpl[] = "/tmp/ome_llhls_dump1_XXXXXX";
+	char dump_dir_2_tpl[] = "/tmp/ome_llhls_dump2_XXXXXX";
+	ASSERT_NE(::mkdtemp(dump_dir_1_tpl), nullptr);
+	ASSERT_NE(::mkdtemp(dump_dir_2_tpl), nullptr);
+	const std::filesystem::path dump_dir_1(dump_dir_1_tpl);
+	const std::filesystem::path dump_dir_2(dump_dir_2_tpl);
+
+	// Start dump1 before any HTTP master playlist is ever requested (_master_playlists stays empty!)
+	auto dump1 = std::make_shared<info::Dump>();
+	dump1->SetId("dump1");
+	dump1->SetStreamName("stream");
+	dump1->SetOutputPath(dump_dir_1.string().c_str());
+	dump1->AddPlaylist("llhls.m3u8");
+	auto [ok1, err1] = stream->StartDump(dump1);
+	ASSERT_TRUE(ok1) << err1.CStr();
+
+	int64_t frame_idx = 0;
+	auto send_frames = [&](int count, size_t payload_bytes) {
+		std::vector<uint8_t> payload(payload_bytes, 0x5A);
+		for (int i = 0; i < count; ++i)
+		{
+			int64_t dts = frame_idx * 1024;
+			stream->SendAudioFrame(std::make_shared<MediaPacket>(
+				cmn::MediaType::Audio, 1,
+				std::make_shared<ov::Data>(payload.data(), payload.size()),
+				dts, dts, 1024, MediaPacketFlag::Key,
+				cmn::BitstreamFormat::AAC_RAW, cmn::PacketType::RAW));
+			frame_idx++;
+		}
+	};
+
+	// ~1.3s of large frames (~500 KB/s = ~4 Mbps) so segment 0 completes with a high peak,
+	// without calling stream->GetMasterPlaylist() once.
+	send_frames(62, 10000);
+
+	auto read_file_text = [](const std::filesystem::path &p) {
+		std::ifstream in(p);
+		return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	};
+	auto parse_bandwidth = [](const std::string &m3u8) -> uint32_t {
+		auto pos = m3u8.find("BANDWIDTH=");
+		if (pos == std::string::npos)
+		{
+			return 0;
+		}
+		return static_cast<uint32_t>(std::stoul(m3u8.substr(pos + 10)));
+	};
+
+	std::string dump1_initial_m3u8 = read_file_text(dump_dir_1 / "llhls.m3u8");
+	uint32_t dump1_peak_early = parse_bandwidth(dump1_initial_m3u8);
+	// Must have refreshed above the 1,000,000 unmeasured fallback even with no HTTP clients!
+	EXPECT_GT(dump1_peak_early, 3000000U) << dump1_initial_m3u8;
+
+	// Feed 7 seconds of low-bitrate frames (~64 B/frame -> ~25 kbps) so segment 0 scrolls out
+	// of _segments (SegmentCount=2 + kSegmentRetentionCount=3) into _old_segments.
+	send_frames(340, 64);
+
+	// Start dump2 after the early high-bitrate segment has already scrolled out
+	auto dump2 = std::make_shared<info::Dump>();
+	dump2->SetId("dump2");
+	dump2->SetStreamName("stream");
+	dump2->SetOutputPath(dump_dir_2.string().c_str());
+	dump2->AddPlaylist("llhls.m3u8");
+	auto [ok2, err2] = stream->StartDump(dump2);
+	ASSERT_TRUE(ok2) << err2.CStr();
+
+	send_frames(60, 64);
+
+	std::string dump1_later_m3u8 = read_file_text(dump_dir_1 / "llhls.m3u8");
+	std::string dump2_m3u8 = read_file_text(dump_dir_2 / "llhls.m3u8");
+	uint32_t dump1_peak_later = parse_bandwidth(dump1_later_m3u8);
+	uint32_t dump2_peak = parse_bandwidth(dump2_m3u8);
+
+	// dump1 still lists segment 0 in _old_segments, so its BANDWIDTH retains the >=3 Mbps peak;
+	// dump2 started after segment 0 and only records the low-bitrate segments (<500 kbps).
+	EXPECT_GE(dump1_peak_later, dump1_peak_early) << dump1_later_m3u8;
+	EXPECT_GT(dump2_peak, 0U) << dump2_m3u8;
+	EXPECT_LT(dump2_peak, 500000U) << dump2_m3u8;
+
+	auto stop_all = std::make_shared<info::Dump>();
+	stream->StopDump(stop_all);
+	stream->EnterStop(pub::Stream::StopCause::StreamDeleted);
+
+	std::error_code ec;
+	std::filesystem::remove_all(dump_dir_1, ec);
+	std::filesystem::remove_all(dump_dir_2, ec);
 }

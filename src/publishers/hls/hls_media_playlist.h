@@ -15,6 +15,7 @@
 #include <modules/containers/mpegts/mpegts_packager.h>
 
 #include <atomic>
+#include <set>
 #include <shared_mutex>
 
 class HlsMediaPlaylist
@@ -74,8 +75,20 @@ public:
 	std::size_t GetSegmentCount() const;
 
 private:
+	struct SegmentBandwidthEntry
+	{
+		uint64_t bytes = 0;
+		int64_t duration_us = 0;
+		uint32_t bps = 0;
+	};
+
 	// Recompute the cached CODECS union. Caller must hold _segments_mutex exclusively.
 	void RebuildCodecsParameter();
+	// Maintain precomputed rewind/live bandwidth caches on segment add/remove.
+	// Caller must hold _segments_mutex exclusively.
+	void RecordSegmentBandwidthOnCreate(const std::shared_ptr<base::modules::Segment> &segment);
+	void RemoveSegmentBandwidthOnDelete(uint64_t segment_number);
+	void RebuildBandwidthCache();
 
 	HlsMediaPlaylistConfig _config;
 	ov::String _variant_name;
@@ -100,6 +113,15 @@ private:
 	int64_t _removed_discontinuity_count = 0;	// discontinuities that have scrolled out entirely
 	// Cached CODECS union of the retained segments, rebuilt on add/remove, guarded by _segments_mutex
 	ov::String _codecs_parameter;
+	// Lightweight per-segment size/duration metadata captured at OnSegmentCreated before
+	// DVR disk offload, guarded by _segments_mutex.
+	std::map<uint64_t, SegmentBandwidthEntry> _segment_bandwidths;
+	std::multiset<uint32_t> _all_segment_bps;
+	uint64_t _all_segment_bytes = 0;
+	int64_t _all_segment_duration_us = 0;
+	// Packed (uint64_t(peak_bps) << 32) | avg_bps for O(1) lock-free master playlist reads.
+	std::atomic<uint64_t> _cached_rewind_bandwidth{0};
+	std::atomic<uint64_t> _cached_live_bandwidth{0};
 	int64_t _wallclock_offset_ms = INT64_MIN;
 
 	bool _end_list = false;

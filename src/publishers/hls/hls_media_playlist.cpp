@@ -118,6 +118,8 @@ bool HlsMediaPlaylist::OnSegmentCreated(const std::shared_ptr<base::modules::Seg
 		RebuildCodecsParameter();
 	}
 
+	RecordSegmentBandwidthOnCreate(segment);
+
 	return true;
 }
 
@@ -140,8 +142,10 @@ bool HlsMediaPlaylist::OnSegmentDeleted(const std::shared_ptr<base::modules::Seg
 		_removed_discontinuity_count++;
 	}
 
+	uint64_t removed_number = it->first;
 	uint32_t removed_version = it->second->GetTrackVersion();
 	_segments.erase(it);
+	RemoveSegmentBandwidthOnDelete(removed_number);
 
 	// The codecs union can shrink only after the playlist spans more than one version.
 	// Segments leave oldest-first and versions are monotonic, so the union changes only
@@ -264,63 +268,127 @@ namespace
 		}
 		return static_cast<uint32_t>(std::llround(bps));
 	}
+
+	uint64_t PackBandwidthMetrics(uint32_t peak_bps, uint32_t avg_bps)
+	{
+		return (static_cast<uint64_t>(peak_bps) << 32) | static_cast<uint64_t>(avg_bps);
+	}
+
+	std::pair<uint32_t, uint32_t> UnpackBandwidthMetrics(uint64_t packed)
+	{
+		return {static_cast<uint32_t>(packed >> 32), static_cast<uint32_t>(packed & 0xFFFFFFFFULL)};
+	}
 }  // namespace
+
+void HlsMediaPlaylist::RecordSegmentBandwidthOnCreate(const std::shared_ptr<base::modules::Segment> &segment)
+{
+	if (segment == nullptr)
+	{
+		return;
+	}
+
+	const uint64_t seg_number = static_cast<uint64_t>(segment->GetNumber());
+	auto existing = _segment_bandwidths.find(seg_number);
+	if (existing != _segment_bandwidths.end())
+	{
+		_all_segment_bytes -= existing->second.bytes;
+		_all_segment_duration_us -= existing->second.duration_us;
+		auto bps_it = _all_segment_bps.find(existing->second.bps);
+		if (bps_it != _all_segment_bps.end())
+		{
+			_all_segment_bps.erase(bps_it);
+		}
+		_segment_bandwidths.erase(existing);
+	}
+
+	const uint64_t seg_bytes = segment->GetDataLength();
+	const int64_t seg_duration_us = std::llround(segment->GetDurationMs() * 1000.0);
+	if (seg_bytes > 0 && seg_duration_us > 0)
+	{
+		const uint32_t seg_bps = ClampBandwidthBps((static_cast<double>(seg_bytes) * 8000000.0) / static_cast<double>(seg_duration_us));
+		_segment_bandwidths.emplace(seg_number, SegmentBandwidthEntry{seg_bytes, seg_duration_us, seg_bps});
+		_all_segment_bytes += seg_bytes;
+		_all_segment_duration_us += seg_duration_us;
+		_all_segment_bps.insert(seg_bps);
+	}
+
+	RebuildBandwidthCache();
+}
+
+void HlsMediaPlaylist::RemoveSegmentBandwidthOnDelete(uint64_t segment_number)
+{
+	auto existing = _segment_bandwidths.find(segment_number);
+	if (existing != _segment_bandwidths.end())
+	{
+		_all_segment_bytes -= existing->second.bytes;
+		_all_segment_duration_us -= existing->second.duration_us;
+		auto bps_it = _all_segment_bps.find(existing->second.bps);
+		if (bps_it != _all_segment_bps.end())
+		{
+			_all_segment_bps.erase(bps_it);
+		}
+		_segment_bandwidths.erase(existing);
+	}
+
+	RebuildBandwidthCache();
+}
+
+void HlsMediaPlaylist::RebuildBandwidthCache()
+{
+	uint64_t rewind_packed = 0;
+	if (_all_segment_bytes > 0 && _all_segment_duration_us > 0 && _all_segment_bps.empty() == false)
+	{
+		uint32_t rewind_avg = ClampBandwidthBps((static_cast<double>(_all_segment_bytes) * 8000000.0) / static_cast<double>(_all_segment_duration_us));
+		uint32_t rewind_peak = std::max(*_all_segment_bps.rbegin(), rewind_avg);
+		rewind_packed = PackBandwidthMetrics(rewind_peak, rewind_avg);
+	}
+	_cached_rewind_bandwidth.store(rewind_packed, std::memory_order_release);
+
+	uint64_t live_packed = 0;
+	if (_segments.empty() == false && _segment_bandwidths.empty() == false)
+	{
+		uint64_t min_live_number = _segments.begin()->first;
+		if (_config.segment_count > 0)
+		{
+			size_t segment_size = _segments.size();
+			size_t shift_count = (segment_size > _config.segment_count) ? _config.segment_count : (segment_size - 1);
+			uint64_t last_segment_number = _segments.rbegin()->first;
+			if (last_segment_number >= shift_count)
+			{
+				uint64_t candidate = last_segment_number - shift_count;
+				if (candidate > min_live_number)
+				{
+					min_live_number = candidate;
+				}
+			}
+		}
+
+		uint32_t live_peak = 0;
+		uint64_t live_bytes = 0;
+		int64_t live_duration_us = 0;
+		for (auto it = _segment_bandwidths.lower_bound(min_live_number); it != _segment_bandwidths.end(); ++it)
+		{
+			live_peak = std::max(live_peak, it->second.bps);
+			live_bytes += it->second.bytes;
+			live_duration_us += it->second.duration_us;
+		}
+
+		if (live_bytes > 0 && live_duration_us > 0)
+		{
+			uint32_t live_avg = ClampBandwidthBps((static_cast<double>(live_bytes) * 8000000.0) / static_cast<double>(live_duration_us));
+			live_packed = PackBandwidthMetrics(std::max(live_peak, live_avg), live_avg);
+		}
+	}
+	_cached_live_bandwidth.store(live_packed, std::memory_order_release);
+}
 
 std::pair<uint32_t, uint32_t> HlsMediaPlaylist::GetBandwidthMetrics(bool rewind) const
 {
-	uint32_t peak_segment_bps = 0;
-	uint64_t total_bytes = 0;
-	double total_duration_ms = 0.0;
-
+	uint64_t packed = (rewind ? _cached_rewind_bandwidth : _cached_live_bandwidth).load(std::memory_order_acquire);
+	auto cached = UnpackBandwidthMetrics(packed);
+	if (cached.first > 0)
 	{
-		std::shared_lock<std::shared_mutex> seg_lock(_segments_mutex);
-		if (_segments.empty() == false)
-		{
-			auto first_it = _segments.begin();
-			if (rewind == false && _config.segment_count > 0)
-			{
-				size_t segment_size = _segments.size();
-				size_t shift_count = (segment_size > _config.segment_count) ? _config.segment_count : (segment_size - 1);
-				uint64_t last_segment_number = _segments.rbegin()->second->GetNumber();
-
-				auto found_it = _segments.find(last_segment_number - shift_count);
-				if (found_it != _segments.end())
-				{
-					first_it = found_it;
-				}
-				else if (segment_size > _config.segment_count)
-				{
-					first_it = std::prev(_segments.end(), static_cast<std::ptrdiff_t>(_config.segment_count));
-				}
-			}
-
-			for (auto it = first_it; it != _segments.end(); ++it)
-			{
-				const auto &segment = it->second;
-				if (segment == nullptr)
-				{
-					continue;
-				}
-
-				const uint64_t seg_bytes = segment->GetDataLength();
-				const double seg_duration_ms = segment->GetDurationMs();
-				if (seg_bytes == 0 || seg_duration_ms <= 0.0)
-				{
-					continue;
-				}
-
-				uint32_t seg_bps = ClampBandwidthBps((static_cast<double>(seg_bytes) * 8000.0) / seg_duration_ms);
-				peak_segment_bps = std::max(peak_segment_bps, seg_bps);
-				total_bytes += seg_bytes;
-				total_duration_ms += seg_duration_ms;
-			}
-		}
-	}
-
-	if (total_bytes > 0 && total_duration_ms > 0.0)
-	{
-		uint32_t avg_bps = ClampBandwidthBps((static_cast<double>(total_bytes) * 8000.0) / total_duration_ms);
-		return {std::max(peak_segment_bps, avg_bps), avg_bps};
+		return cached;
 	}
 
 	uint64_t avg_sum = 0;

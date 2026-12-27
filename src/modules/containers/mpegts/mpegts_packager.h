@@ -9,7 +9,6 @@
 #pragma once
 
 #include <atomic>
-#include <sys/stat.h>
 
 #include <base/info/media_track.h>
 #include <base/mediarouter/media_buffer.h>
@@ -168,15 +167,6 @@ namespace mpegts
 			_file_path = file_path;
 
 			_is_data_in_file = true;
-
-			if (_data_length.load(std::memory_order_acquire) == 0 && file_path.IsEmpty() == false)
-			{
-				struct stat st {};
-				if (::stat(file_path.CStr(), &st) == 0 && st.st_size > 0)
-				{
-					_data_length.store(static_cast<uint64_t>(st.st_size), std::memory_order_release);
-				}
-			}
 		}
 
 		void ResetData()

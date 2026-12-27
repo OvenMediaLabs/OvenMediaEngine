@@ -123,23 +123,39 @@ TEST(HlsMasterPlaylistBandwidth, UsesPositiveFallbackWithoutZeroAverageBeforeMea
 TEST(HlsMasterPlaylistBandwidth, OffloadedDvrSegmentPreservesByteLengthWithoutLoadingMissingFile)
 {
 	HlsMediaPlaylist::HlsMediaPlaylistConfig media_cfg;
+	media_cfg.segment_count = 1;
 	auto media = std::make_shared<HlsMediaPlaylist>("v0", "medialist_0.m3u8", media_cfg);
 	media->SetWallclockOffset(0);
 	media->AddMediaTrackInfo(MakeConfiguredTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, 2000000, 1500000));
 
-	// 1,500,000 B over 4.0s = 3,000,000 bps, then offloaded as SaveSegmentToFile does
-	auto dvr_seg = MakeSizedSegment(1, 4000.0, 1500000);
+	// Segment 1: 2,000,000 B over 4.0s = 4,000,000 bps, recorded at creation then offloaded to DVR disk
+	auto dvr_seg = MakeSizedSegment(1, 4000.0, 2000000);
+	media->OnSegmentCreated(dvr_seg);
 	dvr_seg->ResetData();
 	dvr_seg->SetFilePath("/nonexistent/dvr_test/seg_1.ts");
 	EXPECT_FALSE(dvr_seg->IsDataInMemory());
 	EXPECT_TRUE(dvr_seg->IsDataInFile());
-	EXPECT_EQ(dvr_seg->GetDataLength(), 1500000U);
+	EXPECT_EQ(dvr_seg->GetDataLength(), 2000000U);
 
-	media->OnSegmentCreated(dvr_seg);
+	// Segments 2 and 3: 1,000,000 B over 4.0s = 2,000,000 bps each
+	auto seg_2 = MakeSizedSegment(2, 4000.0, 1000000);
+	auto seg_3 = MakeSizedSegment(3, 4000.0, 1000000);
+	media->OnSegmentCreated(seg_2);
+	media->OnSegmentCreated(seg_3);
 
 	HlsMasterPlaylist master("playlist.m3u8", {});
 	master.AddMediaPlaylist(media);
 
-	auto out = master.ToString(true);
-	EXPECT_NE(out.IndexOf("BANDWIDTH=3000000,AVERAGE-BANDWIDTH=3000000"), -1) << out.CStr();
+	// Rewind master (segs 1..3): O(1) cached peak = 4,000,000 bps, avg = 4,000,000 B * 8 / 12s = 2,666,667 bps
+	auto rewind_out = master.ToString(true);
+	EXPECT_NE(rewind_out.IndexOf("BANDWIDTH=4000000,AVERAGE-BANDWIDTH=2666667"), -1) << rewind_out.CStr();
+
+	// Non-rewind live master (segment_count=1 -> segs 2..3): peak = 2,000,000 bps, avg = 2,000,000 bps
+	auto live_out = master.ToString(false);
+	EXPECT_NE(live_out.IndexOf("BANDWIDTH=2000000,AVERAGE-BANDWIDTH=2000000"), -1) << live_out.CStr();
+
+	// Once offloaded DVR seg 1 expires, rewind master drops cleanly to 2,000,000 bps
+	ASSERT_TRUE(media->OnSegmentDeleted(dvr_seg));
+	auto after_delete = master.ToString(true);
+	EXPECT_NE(after_delete.IndexOf("BANDWIDTH=2000000,AVERAGE-BANDWIDTH=2000000"), -1) << after_delete.CStr();
 }
