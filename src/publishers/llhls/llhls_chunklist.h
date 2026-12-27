@@ -498,6 +498,16 @@ public:
 
 	void SetEndList();
 
+	void MarkBitrateRefreshPending()
+	{
+		_bitrate_refresh_pending.store(true, std::memory_order_release);
+	}
+
+	bool ConsumeBitrateRefreshPending()
+	{
+		return _bitrate_refresh_pending.exchange(false, std::memory_order_acq_rel);
+	}
+
 	void SetWallclockOffset(int64_t offset_ms);
 	int64_t GetWallclockOffset() const;
 
@@ -574,6 +584,8 @@ private:
 
 	std::shared_ptr<ov::Data> _cached_default_chunklist_gzip;
 	mutable std::shared_mutex _cached_default_chunklist_gzip_guard;
+
+	std::atomic<bool> _bitrate_refresh_pending{false};
 
 	// CENC key material per content version, so each segment's EXT-X-KEY matches the
 	// key its version was packaged with. A single entry when there is no key rotation.

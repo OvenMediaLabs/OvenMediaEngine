@@ -290,14 +290,24 @@ private:
 	std::mutex _master_playlists_lock;
 	void RefreshMasterPlaylistsTrackBitrates(int32_t track_id, const std::shared_ptr<LLHlsChunklist> &chunklist);
 
+	struct DumpRecordedTrackStats
+	{
+		uint32_t peak_segment_bps = 0;
+		uint64_t total_bytes = 0;
+		int64_t total_duration_us = 0;
+		std::set<int64_t> recorded_segments;
+	};
+
 	struct DumpBitrateState
 	{
 		std::set<int32_t> referenced_tracks;
+		std::map<int32_t, DumpRecordedTrackStats> recorded_tracks;
 		std::map<int32_t, LLHlsMasterPlaylist::TrackBitrateMetrics> published_bitrates;
 	};
 	mutable std::mutex _dump_bitrates_lock;
 	mutable std::map<ov::String, DumpBitrateState> _dump_bitrate_states;
-	bool ShouldRefreshDumpMasterPlaylist(const std::shared_ptr<mdl::Dump> &item, int32_t track_id, const std::shared_ptr<LLHlsChunklist> &chunklist) const;
+	LLHlsMasterPlaylist::TrackBitrateMetrics GetDumpRecordedTrackBitrates(const ov::String &dump_id, int32_t track_id) const;
+	bool ShouldRefreshDumpMasterPlaylist(const std::shared_ptr<mdl::Dump> &item, int32_t track_id) const;
 
 	bool _playlist_ready = false;
 	mutable std::shared_mutex _playlist_ready_lock;

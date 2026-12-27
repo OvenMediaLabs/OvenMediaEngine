@@ -7,12 +7,22 @@
 //==============================================================================
 #include <gtest/gtest.h>
 
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+
+#include <base/info/host.h>
 #include <base/info/media_track.h>
 #include <base/info/track_stats.h>
+#include <config/config.h>
+#include <modules/bitstream/aac/audio_specific_config.h>
 #include <modules/containers/mpegts/mpegts_packager.h>
 
+#include "hls_application.h"
 #include "hls_master_playlist.h"
 #include "hls_media_playlist.h"
+#include "hls_stream.h"
 
 namespace
 {
@@ -188,4 +198,145 @@ TEST(HlsMasterPlaylistBandwidth, RecordedMasterUsesPerDumpMetricsAfterPeakSegmen
 	dump_overrides["v0"] = {4000000U, 1750000U};
 	auto dump_out = master.ToString(false, &dump_overrides);
 	EXPECT_NE(dump_out.IndexOf("BANDWIDTH=4000000,AVERAGE-BANDWIDTH=1750000"), -1) << dump_out.CStr();
+}
+
+TEST(HlsMasterPlaylistBandwidth, HlsStreamStopFinalizesRecordedMasterWithAllDumpedSegments)
+{
+	char dump_dir_tpl[] = "/tmp/ome_hls_dump_bw_XXXXXX";
+	ASSERT_NE(::mkdtemp(dump_dir_tpl), nullptr);
+	const std::filesystem::path dump_dir(dump_dir_tpl);
+
+	char xml_path[] = "/tmp/ome_hls_dump_cfg_XXXXXX";
+	const int fd = ::mkstemp(xml_path);
+	ASSERT_GE(fd, 0);
+	::close(fd);
+
+	{
+		std::ofstream out(xml_path);
+		out << "<VirtualHost>"
+			<< "<Name>default</Name>"
+			<< "<Host><Names><Name>*</Name></Names></Host>"
+			<< "<Applications><Application>"
+			<< "<Name>app</Name><Type>live</Type>"
+			<< "<Publishers><HLS>"
+			<< "<SegmentDuration>1</SegmentDuration>"
+			<< "<SegmentCount>2</SegmentCount>"
+			<< "<Dumps><Dump>"
+			<< "<Id>hls_dump1</Id>"
+			<< "<Enable>true</Enable>"
+			<< "<TargetStreamName>stream</TargetStreamName>"
+			<< "<Playlists><Playlist>playlist.m3u8</Playlist></Playlists>"
+			<< "<OutputPath>" << dump_dir.string() << "</OutputPath>"
+			<< "</Dump></Dumps>"
+			<< "</HLS></Publishers>"
+			<< "</Application></Applications>"
+			<< "</VirtualHost>";
+	}
+
+	cfg::vhost::VirtualHost vhost_config;
+	cfg::DataSource data_source(cfg::DataType::Xml, xml_path, cfg::ItemName("VirtualHost"));
+	vhost_config.FromDataSource("VirtualHost", cfg::ItemName("VirtualHost"), data_source);
+	::remove(xml_path);
+	ASSERT_FALSE(vhost_config.GetApplicationList().empty());
+
+	class HlsDumpTestAppInfo : public info::Application
+	{
+	public:
+		HlsDumpTestAppInfo(const info::Host &h, const cfg::vhost::app::Application &a)
+			: info::Application(h, 1, info::VHostAppName("default", "app"), a, false)
+		{
+		}
+	};
+
+	auto host_info = std::make_shared<info::Host>("test-server", "test-server-id", vhost_config);
+	auto app_info = std::make_shared<HlsDumpTestAppInfo>(*host_info, vhost_config.GetApplicationList()[0]);
+	auto app = std::make_shared<HlsApplication>(nullptr, *app_info);
+
+	auto track = std::make_shared<MediaTrack>();
+	track->SetId(1);
+	track->SetMediaType(cmn::MediaType::Audio);
+	track->SetCodecId(cmn::MediaCodecId::Aac);
+	track->SetTimeBase(1, 48000);
+	track->SetSampleRate(48000);
+	track->SetChannelLayout(cmn::AudioChannel::Layout::LayoutStereo);
+	track->SetAudioSamplesPerFrame(1024);
+	const uint8_t asc_bytes[] = {0x11, 0x90};
+	auto asc = std::make_shared<AudioSpecificConfig>();
+	ASSERT_TRUE(asc->Parse(std::make_shared<ov::Data>(asc_bytes, sizeof(asc_bytes))));
+	track->SetDecoderConfigurationRecord(asc);
+
+	info::Stream stream_info(*app_info, StreamSourceType::Ovt);
+	stream_info.SetName("stream");
+	stream_info.AddTrack(track);
+	stream_info.LinkInputStream(std::make_shared<info::Stream>(*app_info, StreamSourceType::Ovt));
+
+	auto stream = HlsStream::Create(app, stream_info, 0);
+	ASSERT_TRUE(stream->EnterStart());
+
+	// Build a valid ADTS AAC frame helper (7-byte ADTS header + raw payload)
+	auto make_adts = [](size_t payload_bytes) {
+		size_t frame_len = 7 + payload_bytes;
+		std::vector<uint8_t> buf(frame_len, 0x55);
+		buf[0] = 0xFF;
+		buf[1] = 0xF1;  // MPEG-4, Layer 0, no CRC
+		buf[2] = 0x50;  // AAC-LC (profile 1), 48 kHz (freq idx 3), channel_cfg high bit 0
+		buf[3] = static_cast<uint8_t>(0x80 | ((frame_len >> 11) & 0x03));  // stereo (2), frame_len[12:11]
+		buf[4] = static_cast<uint8_t>((frame_len >> 3) & 0xFF);
+		buf[5] = static_cast<uint8_t>(((frame_len & 0x07) << 5) | 0x1F);
+		buf[6] = 0xFC;
+		return std::make_shared<ov::Data>(buf.data(), buf.size());
+	};
+
+	int64_t frame_idx = 0;
+	auto send_adts_frames = [&](int count, size_t payload_bytes) {
+		auto data = make_adts(payload_bytes);
+		for (int i = 0; i < count; ++i)
+		{
+			int64_t dts = frame_idx * 1024;
+			stream->SendAudioFrame(std::make_shared<MediaPacket>(
+				cmn::MediaType::Audio, 1, data, dts, dts, 1024,
+				MediaPacketFlag::Key, cmn::BitstreamFormat::AAC_ADTS, cmn::PacketType::RAW));
+			frame_idx++;
+		}
+	};
+
+	// Segment 0 at ~2.5 Mbps (~6000 B ADTS frames), followed by 6 segments at ~40 kbps (~64 B)
+	// so segment 0 scrolls completely out of the live window (SegmentCount=2 + retention=2).
+	send_adts_frames(55, 6000);
+	send_adts_frames(320, 64);
+
+	auto [live_res, live_master_data] = stream->GetMasterPlaylistData("playlist", false);
+	ASSERT_EQ(live_res, HlsStream::RequestResult::Success);
+	std::string live_m3u8(live_master_data->GetDataAs<char>(), live_master_data->GetLength());
+
+	// Stop the stream so StopDumps() -> StopDump() writes the final recorded master playlist
+	stream->EnterStop(pub::Stream::StopCause::StreamDeleted);
+
+	// Locate the finalized playlist.m3u8 inside dump_dir (ConfigureOutputPath may create subdirs)
+	std::filesystem::path dumped_master_path;
+	for (const auto &entry : std::filesystem::recursive_directory_iterator(dump_dir))
+	{
+		if (entry.is_regular_file() && entry.path().filename() == "playlist.m3u8")
+		{
+			dumped_master_path = entry.path();
+			break;
+		}
+	}
+	ASSERT_FALSE(dumped_master_path.empty());
+
+	std::ifstream in(dumped_master_path);
+	std::string dumped_m3u8((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+	auto parse_bw = [](const std::string &s) -> uint32_t {
+		auto p = s.find("BANDWIDTH=");
+		return (p == std::string::npos) ? 0U : static_cast<uint32_t>(std::stoul(s.substr(p + 10)));
+	};
+
+	uint32_t live_peak = parse_bw(live_m3u8);
+	uint32_t dumped_peak = parse_bw(dumped_m3u8);
+	EXPECT_LT(live_peak, 500000U) << live_m3u8;
+	EXPECT_GT(dumped_peak, 2000000U) << dumped_m3u8;
+
+	std::error_code ec;
+	std::filesystem::remove_all(dump_dir, ec);
 }

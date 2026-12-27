@@ -192,6 +192,10 @@ bool HlsStream::Stop()
 {
 	logtt("TsStream(%s) has been stopped", GetName().CStr());
 
+	// Finalize active dumps before clearing master/media playlists so StopDump()
+	// can still serialize each dump's final master playlist.
+	StopDumps();
+
 	{
 		std::lock_guard<std::shared_mutex> lock(_ts_packetizers_guard);
 		_ts_packetizers.clear();
@@ -216,10 +220,7 @@ bool HlsStream::Stop()
 	{
 		std::lock_guard<std::shared_mutex> lock(_master_playlists_guard);
 		_master_playlists.clear();
-
 	}
-
-	StopDumps();
 
 	return Stream::Stop();
 }
@@ -1332,7 +1333,7 @@ void HlsStream::InitializeAllDumps()
 
 void HlsStream::DumpMasterPlaylistOfAllItems()
 {
-	std::shared_lock<std::shared_mutex> lock(_dumps_lock);
+	std::lock_guard<std::shared_mutex> lock(_dumps_lock);
 	for (auto &it : _dumps)
 	{
 		auto dump = it.second;
@@ -1418,7 +1419,7 @@ bool HlsStream::DumpMasterPlaylist(const std::shared_ptr<mdl::Dump> &dump)
 
 void HlsStream::DumpSegmentOfAllItems(const ov::String &packager_id, const uint32_t &segment_number)
 {
-	std::shared_lock<std::shared_mutex> lock(_dumps_lock);
+	std::lock_guard<std::shared_mutex> lock(_dumps_lock);
 	for (auto &it : _dumps)
 	{
 		auto dump = it.second;
@@ -1433,31 +1434,28 @@ void HlsStream::DumpSegmentOfAllItems(const ov::String &packager_id, const uint3
 			continue;
 		}
 
-		if (_ready_to_play)
+		bool should_refresh = false;
 		{
-			bool should_refresh = false;
+			std::lock_guard<std::mutex> bw_lock(_dump_bandwidth_lock);
+			auto dump_it = _dump_variant_bandwidths.find(dump->GetId());
+			if (dump_it != _dump_variant_bandwidths.end())
 			{
-				std::lock_guard<std::mutex> bw_lock(_dump_bandwidth_lock);
-				auto dump_it = _dump_variant_bandwidths.find(dump->GetId());
-				if (dump_it != _dump_variant_bandwidths.end())
+				auto var_it = dump_it->second.find(packager_id);
+				if (var_it != dump_it->second.end() && var_it->second.total_bytes > 0 && var_it->second.total_duration_us > 0)
 				{
-					auto var_it = dump_it->second.find(packager_id);
-					if (var_it != dump_it->second.end() && var_it->second.total_bytes > 0 && var_it->second.total_duration_us > 0)
-					{
-						double raw_avg = (static_cast<double>(var_it->second.total_bytes) * 8000000.0) / static_cast<double>(var_it->second.total_duration_us);
-						uint32_t avg_bps = (std::isfinite(raw_avg) && raw_avg > 0.0)
-											   ? static_cast<uint32_t>(std::min<double>(std::llround(raw_avg), static_cast<double>(std::numeric_limits<uint32_t>::max())))
-											   : 0U;
-						uint32_t peak_bps = std::max(var_it->second.peak_segment_bps, avg_bps);
-						should_refresh = (std::make_pair(peak_bps, avg_bps) != var_it->second.last_published);
-					}
+					double raw_avg = (static_cast<double>(var_it->second.total_bytes) * 8000000.0) / static_cast<double>(var_it->second.total_duration_us);
+					uint32_t avg_bps = (std::isfinite(raw_avg) && raw_avg > 0.0)
+										   ? static_cast<uint32_t>(std::min<double>(std::llround(raw_avg), static_cast<double>(std::numeric_limits<uint32_t>::max())))
+										   : 0U;
+					uint32_t peak_bps = std::max(var_it->second.peak_segment_bps, avg_bps);
+					should_refresh = (std::make_pair(peak_bps, avg_bps) != var_it->second.last_published);
 				}
 			}
+		}
 
-			if (should_refresh)
-			{
-				DumpMasterPlaylist(dump);
-			}
+		if (should_refresh)
+		{
+			DumpMasterPlaylist(dump);
 		}
 	}
 }

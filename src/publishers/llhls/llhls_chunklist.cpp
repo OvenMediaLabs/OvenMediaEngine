@@ -540,6 +540,11 @@ ov::String LLHlsChunklist::MakeChunklist(const ov::String &query_string, bool sk
 		}
 	}
 
+	if (last_segment == nullptr || last_segment->GetPartialSegmentsCount() == 0)
+	{
+		return "";
+	}
+
 	if (rewind == true)
 	{
 		first_segment = _segments.begin()->second;

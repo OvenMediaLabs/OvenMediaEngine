@@ -844,16 +844,13 @@ std::shared_ptr<LLHlsMasterPlaylist> LLHlsStream::CreateMasterPlaylist(
 
 		if (dump_item != nullptr)
 		{
-			if (dump_item->HasExtraData(ref_track_id))
+			auto recorded = GetDumpRecordedTrackBitrates(dump_item->GetId(), ref_track_id);
+			if (recorded.peak_bps > 0)
 			{
-				auto [vod_peak, vod_avg] = chunklist->GetVodSegmentBitrates(dump_item->GetFirstSegmentNumber(ref_track_id));
-				if (vod_peak > 0)
+				master_playlist->SetTrackSegmentBitrates(ref_track_id, recorded.peak_bps, recorded.avg_bps);
+				if (out_dump_metrics != nullptr)
 				{
-					master_playlist->SetTrackSegmentBitrates(ref_track_id, vod_peak, vod_avg);
-					if (out_dump_metrics != nullptr)
-					{
-						(*out_dump_metrics)[ref_track_id] = {vod_peak, vod_avg};
-					}
+					(*out_dump_metrics)[ref_track_id] = recorded;
 				}
 			}
 		}
@@ -910,12 +907,39 @@ void LLHlsStream::RefreshMasterPlaylistsTrackBitrates(int32_t track_id, const st
 	}
 }
 
+LLHlsMasterPlaylist::TrackBitrateMetrics LLHlsStream::GetDumpRecordedTrackBitrates(const ov::String &dump_id, int32_t track_id) const
+{
+	std::lock_guard<std::mutex> br_lock(_dump_bitrates_lock);
+	auto state_it = _dump_bitrate_states.find(dump_id);
+	if (state_it == _dump_bitrate_states.end())
+	{
+		return {0U, 0U};
+	}
+
+	auto rec_it = state_it->second.recorded_tracks.find(track_id);
+	if (rec_it == state_it->second.recorded_tracks.end() ||
+		rec_it->second.total_bytes == 0 ||
+		rec_it->second.total_duration_us <= 0)
+	{
+		return {0U, 0U};
+	}
+
+	double raw_avg = (static_cast<double>(rec_it->second.total_bytes) * 8000000.0) / static_cast<double>(rec_it->second.total_duration_us);
+	if (!std::isfinite(raw_avg) || raw_avg <= 0.0)
+	{
+		return {0U, 0U};
+	}
+
+	uint32_t avg_bps = static_cast<uint32_t>(std::min<double>(std::llround(raw_avg), static_cast<double>(std::numeric_limits<uint32_t>::max())));
+	uint32_t peak_bps = std::max(rec_it->second.peak_segment_bps, avg_bps);
+	return {peak_bps, avg_bps};
+}
+
 bool LLHlsStream::ShouldRefreshDumpMasterPlaylist(
 	const std::shared_ptr<mdl::Dump> &item,
-	int32_t track_id,
-	const std::shared_ptr<LLHlsChunklist> &chunklist) const
+	int32_t track_id) const
 {
-	if (item == nullptr || item->IsEnabled() == false || chunklist == nullptr || item->HasExtraData(track_id) == false)
+	if (item == nullptr || item->IsEnabled() == false)
 	{
 		return false;
 	}
@@ -946,19 +970,19 @@ bool LLHlsStream::ShouldRefreshDumpMasterPlaylist(
 		}
 	}
 
-	auto [vod_peak, vod_avg] = chunklist->GetVodSegmentBitrates(item->GetFirstSegmentNumber(track_id));
-	if (vod_peak == 0)
+	auto recorded = GetDumpRecordedTrackBitrates(item->GetId(), track_id);
+	if (recorded.peak_bps == 0)
 	{
 		return false;
 	}
 
-	return (vod_peak != published.peak_bps) || (vod_avg != published.avg_bps);
+	return (recorded.peak_bps != published.peak_bps) || (recorded.avg_bps != published.avg_bps);
 }
 
 void LLHlsStream::DumpMasterPlaylistsOfAllItems()
 {
 	// lock
-	std::shared_lock<std::shared_mutex> lock(_dumps_lock);
+	std::lock_guard<std::shared_mutex> lock(_dumps_lock);
 	for (auto &it : _dumps)
 	{
 		auto dump = it.second;
@@ -1021,7 +1045,7 @@ bool LLHlsStream::DumpMasterPlaylist(const std::shared_ptr<mdl::Dump> &item)
 
 void LLHlsStream::DumpInitSegmentOfAllItems(const int32_t &track_id)
 {
-	std::shared_lock<std::shared_mutex> lock(_dumps_lock);
+	std::lock_guard<std::shared_mutex> lock(_dumps_lock);
 	for (auto &it : _dumps)
 	{
 		auto dump = it.second;
@@ -1087,8 +1111,7 @@ bool LLHlsStream::DumpInitSegment(const std::shared_ptr<mdl::Dump> &item, const 
 
 void LLHlsStream::DumpSegmentOfAllItems(const int32_t &track_id, const uint32_t &segment_number)
 {
-	auto chunklist = GetChunklistWriter(track_id);
-	std::shared_lock<std::shared_mutex> lock(_dumps_lock);
+	std::lock_guard<std::shared_mutex> lock(_dumps_lock);
 	for (auto &it : _dumps)
 	{
 		auto dump = it.second;
@@ -1103,7 +1126,7 @@ void LLHlsStream::DumpSegmentOfAllItems(const int32_t &track_id, const uint32_t 
 			continue;
 		}
 
-		if (ShouldRefreshDumpMasterPlaylist(dump, track_id, chunklist))
+		if (ShouldRefreshDumpMasterPlaylist(dump, track_id))
 		{
 			DumpMasterPlaylist(dump);
 		}
@@ -1165,6 +1188,24 @@ bool LLHlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &item, const int3
 	}
 
 	chunklist->SaveOldSegmentInfo(true);
+
+	const uint64_t seg_bytes = (segment_data != nullptr) ? segment_data->GetLength() : segment->GetDataLength();
+	const int64_t seg_duration_us = std::llround(segment->GetDurationMs() * 1000.0);
+	if (seg_bytes > 0 && seg_duration_us > 0)
+	{
+		double raw_bps = (static_cast<double>(seg_bytes) * 8000000.0) / static_cast<double>(seg_duration_us);
+		uint32_t seg_bps = (std::isfinite(raw_bps) && raw_bps > 0.0)
+							   ? static_cast<uint32_t>(std::min<double>(std::llround(raw_bps), static_cast<double>(std::numeric_limits<uint32_t>::max())))
+							   : 0U;
+		std::lock_guard<std::mutex> br_lock(_dump_bitrates_lock);
+		auto &rec = _dump_bitrate_states[item->GetId()].recorded_tracks[track_id];
+		if (rec.recorded_segments.insert(segment_number).second)
+		{
+			rec.peak_segment_bps = std::max(rec.peak_segment_bps, seg_bps);
+			rec.total_bytes += seg_bytes;
+			rec.total_duration_us += seg_duration_us;
+		}
+	}
 
 	return true;
 }
@@ -2866,13 +2907,14 @@ void LLHlsStream::OnMediaChunkUpdated(const int32_t &track_id, const uint32_t &s
 	auto codecs_union_before = (chunk_number == 0) ? playlist->GetListedCodecsUnion() : ov::String();
 
 	playlist->AppendPartialSegmentInfo(segment_number, partial_info);
+	const bool bitrate_refresh_pending = playlist->ConsumeBitrateRefreshPending();
 
 	if (chunk_number == 0 && playlist->GetListedCodecsUnion() != codecs_union_before)
 	{
 		std::unique_lock<std::mutex> guard(_master_playlists_lock);
 		_master_playlists.clear();
 	}
-	else if (last_chunk == true)
+	else if (last_chunk == true || bitrate_refresh_pending == true)
 	{
 		RefreshMasterPlaylistsTrackBitrates(track_id, playlist);
 	}
@@ -2977,10 +3019,9 @@ void LLHlsStream::OnMediaSegmentDeleted(const int32_t &track_id, const uint32_t 
 	}
 	else
 	{
-		// RemoveSegmentInfo() has already atomically invalidated and rebuilt both
-		// plain and gzip chunklist caches without segment_number before returning,
-		// so lowering master BANDWIDTH here can never advertise below a served segment.
-		RefreshMasterPlaylistsTrackBitrates(track_id, playlist);
+		// Defer lowering master BANDWIDTH until OnMediaChunkUpdated() or
+		// OnMediaSegmentCompleted() updates the chunklist and its caches.
+		playlist->MarkBitrateRefreshPending();
 	}
 
 	logtt("Media segment deleted : track_id = %d, segment_number = %d", track_id, segment_number);
@@ -3027,6 +3068,7 @@ void LLHlsStream::OnMediaSegmentCompleted(const int32_t &track_id, const uint32_
 	// A subtitle chunklist gets no map here; a configuration change of the VTT
 	// reference track is not supported yet
 	playlist->CompleteSegmentInfo(segment_number, GetNextPartialSegmentName(track_id, segment_number, 0, true), next_partial_map_uri, next_partial_track_version, markers);
+	playlist->ConsumeBitrateRefreshPending();
 	RefreshMasterPlaylistsTrackBitrates(track_id, playlist);
 
 	// The subtitle segments mirror the reference's: a completion without a last
@@ -3174,7 +3216,7 @@ std::tuple<bool, ov::String> LLHlsStream::StartDump(const std::shared_ptr<info::
 
 std::tuple<bool, ov::String> LLHlsStream::StopDump(const std::shared_ptr<info::Dump> &dump_info)
 {
-	std::shared_lock<std::shared_mutex> lock(_dumps_lock);
+	std::unique_lock<std::shared_mutex> lock(_dumps_lock);
 
 	if (dump_info->GetId().IsEmpty() == false)
 	{

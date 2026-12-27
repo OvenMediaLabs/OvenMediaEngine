@@ -427,8 +427,21 @@ TEST(LLHlsMasterPlaylistBandwidth, DumpRecordingUpdatesMasterBandwidthWithoutHtt
 	EXPECT_LT(dump2_avg_third, dump2_avg_second) << dump2_m3u8;
 	EXPECT_LT(dump2_avg_second - dump2_avg_third, dump2_avg_second / 10) << dump2_m3u8;
 
+	// Stop dump2 individually, then feed another ~4 Mbps segment (completed in chunklist and
+	// saved to dump1, never saved to dump2); dump2's finalized master must stay <500 kbps.
+	auto stop_dump2 = std::make_shared<info::Dump>();
+	stop_dump2->SetId("dump2");
+	auto [stop2_ok, stop2_err] = stream->StopDump(stop_dump2);
+	ASSERT_TRUE(stop2_ok) << stop2_err.CStr();
+
+	send_frames(62, 10000);
+
 	auto stop_all = std::make_shared<info::Dump>();
 	stream->StopDump(stop_all);
+
+	std::string dump2_final_m3u8 = read_file_text(dump_dir_2 / "llhls.m3u8");
+	EXPECT_LT(parse_bandwidth(dump2_final_m3u8), 500000U) << dump2_final_m3u8;
+
 	stream->EnterStop(pub::Stream::StopCause::StreamDeleted);
 
 	std::error_code ec;
