@@ -358,15 +358,21 @@ public:
 	std::shared_ptr<SegmentInfo> GetSegmentInfo(uint32_t segment_sequence) const;
 	bool GetLastSequenceNumber(int64_t &msn, int64_t &psn) const;
 
-	// Peak and average bitrates (bps) across completed segments in the active window
-	std::pair<uint32_t, uint32_t> GetSegmentBitrates() const
+	struct WindowBitrates
+	{
+		std::pair<uint32_t, uint32_t> live{0U, 0U};
+		std::pair<uint32_t, uint32_t> rewind{0U, 0U};
+	};
+
+	// Peak and average bitrates (bps) across completed segments in both the non-rewind
+	// live window and the full retained rewind/DVR window.
+	WindowBitrates GetWindowSegmentBitrates() const
 	{
 		std::shared_lock<std::shared_mutex> lock(_segments_guard);
-		uint32_t peak_bps = 0;
-		uint64_t total_bytes = 0;
-		double total_duration = 0.0;
-		uint32_t max_window = (_max_segment_count > 0) ? _max_segment_count : static_cast<uint32_t>(_segments.size());
-		uint32_t counted = 0;
+		if (_segments.empty())
+		{
+			return {};
+		}
 
 		auto clamp_bps = [](double bps) -> uint32_t {
 			if (!std::isfinite(bps) || bps <= 0.0)
@@ -380,28 +386,64 @@ public:
 			return static_cast<uint32_t>(std::llround(bps));
 		};
 
-		for (auto it = _segments.rbegin(); it != _segments.rend() && counted < max_window; ++it)
+		int64_t live_min_seq = _segments.begin()->first;
+		int64_t last_completed = _last_completed_segment_sequence.load();
+		if (_max_segment_count > 0 && last_completed >= 0)
 		{
-			const auto &segment = it->second;
+			int64_t target_seq = last_completed - static_cast<int64_t>(_max_segment_count);
+			if (target_seq > live_min_seq)
+			{
+				live_min_seq = target_seq;
+			}
+		}
+
+		uint32_t rewind_peak = 0;
+		uint64_t rewind_bytes = 0;
+		double rewind_duration = 0.0;
+
+		uint32_t live_peak = 0;
+		uint64_t live_bytes = 0;
+		double live_duration = 0.0;
+
+		for (const auto &[seq, segment] : _segments)
+		{
 			if (segment == nullptr || segment->IsCompleted() == false || segment->GetSize() == 0 || segment->GetDuration() <= 0.0)
 			{
 				continue;
 			}
 
 			uint32_t seg_bps = clamp_bps((static_cast<double>(segment->GetSize()) * 8.0) / segment->GetDuration());
-			peak_bps = std::max(peak_bps, seg_bps);
-			total_bytes += segment->GetSize();
-			total_duration += segment->GetDuration();
-			counted++;
+
+			rewind_peak = std::max(rewind_peak, seg_bps);
+			rewind_bytes += segment->GetSize();
+			rewind_duration += segment->GetDuration();
+
+			if (seq >= live_min_seq)
+			{
+				live_peak = std::max(live_peak, seg_bps);
+				live_bytes += segment->GetSize();
+				live_duration += segment->GetDuration();
+			}
 		}
 
-		if (total_bytes == 0 || total_duration <= 0.0)
+		WindowBitrates out;
+		if (rewind_bytes > 0 && rewind_duration > 0.0)
 		{
-			return {0U, 0U};
+			uint32_t avg = clamp_bps((static_cast<double>(rewind_bytes) * 8.0) / rewind_duration);
+			out.rewind = {std::max(rewind_peak, avg), avg};
 		}
+		if (live_bytes > 0 && live_duration > 0.0)
+		{
+			uint32_t avg = clamp_bps((static_cast<double>(live_bytes) * 8.0) / live_duration);
+			out.live = {std::max(live_peak, avg), avg};
+		}
+		return out;
+	}
 
-		uint32_t avg_bps = clamp_bps((static_cast<double>(total_bytes) * 8.0) / total_duration);
-		return {std::max(peak_bps, avg_bps), avg_bps};
+	std::pair<uint32_t, uint32_t> GetSegmentBitrates(bool rewind = true) const
+	{
+		auto windows = GetWindowSegmentBitrates();
+		return rewind ? windows.rewind : windows.live;
 	}
 
 	void SetEndList();

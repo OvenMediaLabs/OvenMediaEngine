@@ -297,15 +297,22 @@ std::pair<uint32_t, uint32_t> HlsMediaPlaylist::GetBandwidthMetrics(bool rewind)
 			for (auto it = first_it; it != _segments.end(); ++it)
 			{
 				const auto &segment = it->second;
-				if (segment == nullptr || segment->GetDataLength() == 0 || segment->GetDurationMs() <= 0.0)
+				if (segment == nullptr)
 				{
 					continue;
 				}
 
-				uint32_t seg_bps = ClampBandwidthBps((static_cast<double>(segment->GetDataLength()) * 8000.0) / segment->GetDurationMs());
+				const uint64_t seg_bytes = segment->GetDataLength();
+				const double seg_duration_ms = segment->GetDurationMs();
+				if (seg_bytes == 0 || seg_duration_ms <= 0.0)
+				{
+					continue;
+				}
+
+				uint32_t seg_bps = ClampBandwidthBps((static_cast<double>(seg_bytes) * 8000.0) / seg_duration_ms);
 				peak_segment_bps = std::max(peak_segment_bps, seg_bps);
-				total_bytes += segment->GetDataLength();
-				total_duration_ms += segment->GetDurationMs();
+				total_bytes += seg_bytes;
+				total_duration_ms += seg_duration_ms;
 			}
 		}
 	}

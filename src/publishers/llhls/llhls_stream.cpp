@@ -758,24 +758,6 @@ std::shared_ptr<LLHlsMasterPlaylist> LLHlsStream::CreateMasterPlaylist(const std
 		master_playlist->AddMediaCandidateGroup(track_group, [=](const std::shared_ptr<const MediaTrack> &track) -> ov::String {
 			return GetChunklistName(track->GetId());
 		});
-
-		for (const auto &group_track : track_group->GetTracks())
-		{
-			if (group_track == nullptr)
-			{
-				continue;
-			}
-
-			auto chunklist = GetChunklistWriter(group_track->GetId());
-			if (chunklist != nullptr)
-			{
-				auto [peak_bps, avg_bps] = chunklist->GetSegmentBitrates();
-				if (peak_bps > 0)
-				{
-					master_playlist->SetTrackSegmentBitrates(group_track->GetId(), peak_bps, avg_bps);
-				}
-			}
-		}
 	}
 
 	// Add stream
@@ -848,43 +830,66 @@ std::shared_ptr<LLHlsMasterPlaylist> LLHlsStream::CreateMasterPlaylist(const std
 		master_playlist->AddStreamInfo(video_variant_name, video_index_hint, audio_variant_name, vtt_variant_name);
 	}
 
+	for (int32_t ref_track_id : master_playlist->GetReferencedTrackIds())
+	{
+		auto chunklist = GetChunklistWriter(ref_track_id);
+		if (chunklist != nullptr)
+		{
+			auto windows = chunklist->GetWindowSegmentBitrates();
+			if (windows.live.first > 0 || windows.rewind.first > 0)
+			{
+				LLHlsMasterPlaylist::TrackWindowBitrates metrics;
+				metrics.live = {windows.live.first, windows.live.second};
+				metrics.rewind = {windows.rewind.first, windows.rewind.second};
+				master_playlist->SetTrackSegmentBitrates(ref_track_id, metrics);
+			}
+		}
+	}
+
 	master_playlist->UpdateCacheForDefaultPlaylist();
 
 	return master_playlist;
 }
 
-void LLHlsStream::RefreshMasterPlaylistsTrackBitrates(int32_t track_id, const std::shared_ptr<LLHlsChunklist> &chunklist)
+void LLHlsStream::RefreshMasterPlaylistsTrackBitrates(int32_t track_id, const std::shared_ptr<LLHlsChunklist> &chunklist, bool update_dumps)
 {
 	if (chunklist == nullptr)
 	{
 		return;
 	}
 
-	auto [peak_bps, avg_bps] = chunklist->GetSegmentBitrates();
-
 	std::vector<std::shared_ptr<LLHlsMasterPlaylist>> master_playlists;
 	{
 		std::lock_guard<std::mutex> guard(_master_playlists_lock);
-		master_playlists.reserve(_master_playlists.size());
 		for (const auto &[name, mp] : _master_playlists)
 		{
-			if (mp != nullptr)
+			if (mp != nullptr && mp->HasTrack(track_id))
 			{
 				master_playlists.push_back(mp);
 			}
 		}
 	}
 
+	if (master_playlists.empty())
+	{
+		return;
+	}
+
+	auto windows = chunklist->GetWindowSegmentBitrates();
+	LLHlsMasterPlaylist::TrackWindowBitrates metrics;
+	metrics.live = {windows.live.first, windows.live.second};
+	metrics.rewind = {windows.rewind.first, windows.rewind.second};
+
 	bool updated = false;
 	for (const auto &mp : master_playlists)
 	{
-		if (mp->UpdateTrackSegmentBitrates(track_id, peak_bps, avg_bps))
+		if (mp->UpdateTrackSegmentBitrates(track_id, metrics))
 		{
 			updated = true;
 		}
 	}
 
-	if (updated)
+	if (update_dumps && updated)
 	{
 		DumpMasterPlaylistsOfAllItems();
 	}
@@ -2878,7 +2883,9 @@ void LLHlsStream::OnMediaSegmentDeleted(const int32_t &track_id, const uint32_t 
 	}
 	else
 	{
-		RefreshMasterPlaylistsTrackBitrates(track_id, playlist);
+		// FMP4Storage::CreateNextSegment invokes OnMediaSegmentDeleted while holding
+		// _segments_lock; never acquire _dumps_lock on this callback path.
+		RefreshMasterPlaylistsTrackBitrates(track_id, playlist, false);
 	}
 
 	logtt("Media segment deleted : track_id = %d, segment_number = %d", track_id, segment_number);

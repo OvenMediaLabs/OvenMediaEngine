@@ -119,3 +119,27 @@ TEST(HlsMasterPlaylistBandwidth, UsesPositiveFallbackWithoutZeroAverageBeforeMea
 	EXPECT_NE(out.IndexOf("#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="), -1) << out.CStr();
 	EXPECT_EQ(out.IndexOf("AVERAGE-BANDWIDTH=0"), -1) << out.CStr();
 }
+
+TEST(HlsMasterPlaylistBandwidth, OffloadedDvrSegmentPreservesByteLengthWithoutLoadingMissingFile)
+{
+	HlsMediaPlaylist::HlsMediaPlaylistConfig media_cfg;
+	auto media = std::make_shared<HlsMediaPlaylist>("v0", "medialist_0.m3u8", media_cfg);
+	media->SetWallclockOffset(0);
+	media->AddMediaTrackInfo(MakeConfiguredTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, 2000000, 1500000));
+
+	// 1,500,000 B over 4.0s = 3,000,000 bps, then offloaded as SaveSegmentToFile does
+	auto dvr_seg = MakeSizedSegment(1, 4000.0, 1500000);
+	dvr_seg->ResetData();
+	dvr_seg->SetFilePath("/nonexistent/dvr_test/seg_1.ts");
+	EXPECT_FALSE(dvr_seg->IsDataInMemory());
+	EXPECT_TRUE(dvr_seg->IsDataInFile());
+	EXPECT_EQ(dvr_seg->GetDataLength(), 1500000U);
+
+	media->OnSegmentCreated(dvr_seg);
+
+	HlsMasterPlaylist master("playlist.m3u8", {});
+	master.AddMediaPlaylist(media);
+
+	auto out = master.ToString(true);
+	EXPECT_NE(out.IndexOf("BANDWIDTH=3000000,AVERAGE-BANDWIDTH=3000000"), -1) << out.CStr();
+}

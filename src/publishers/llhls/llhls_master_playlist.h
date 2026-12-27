@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <map>
+#include <set>
 #include <shared_mutex>
 #include <vector>
 
@@ -59,6 +60,17 @@ public:
 		uint32_t avg_bps = 0;
 	};
 
+	struct TrackWindowBitrates
+	{
+		TrackBitrateMetrics live;
+		TrackBitrateMetrics rewind;
+
+		const TrackBitrateMetrics &ForRewind(bool use_rewind) const
+		{
+			return use_rewind ? rewind : live;
+		}
+	};
+
 	void SetDefaultOptions(bool legacy, bool rewind);
 
 	void SetChunkPath(const ov::String &chunk_path);
@@ -73,11 +85,19 @@ public:
 	// more than the track's current parameter. Set before AddStreamInfo.
 	void SetTrackCodecs(int32_t track_id, const ov::String &codecs);
 
+	// True when at least one variant (EXT-X-STREAM-INF) in this master playlist
+	// derives its BANDWIDTH from track_id.
+	bool HasTrack(int32_t track_id) const;
+	std::vector<int32_t> GetReferencedTrackIds() const;
+
 	// Seed or update measured CMAF segment peak/average bitrates for a track.
-	// UpdateTrackSegmentBitrates regenerates the cached default playlist only when
-	// peak BANDWIDTH increases, transitions from unmeasured, or shifts by >10%.
+	// UpdateTrackSegmentBitrates skips unreferenced tracks and regenerates the
+	// cached default playlist only when peak BANDWIDTH rises above the published
+	// cache, transitions from unmeasured, or drifts >10% from the published cache.
 	void SetTrackSegmentBitrates(int32_t track_id, uint32_t peak_bps, uint32_t avg_bps);
+	void SetTrackSegmentBitrates(int32_t track_id, const TrackWindowBitrates &bitrates);
 	bool UpdateTrackSegmentBitrates(int32_t track_id, uint32_t peak_bps, uint32_t avg_bps);
+	bool UpdateTrackSegmentBitrates(int32_t track_id, const TrackWindowBitrates &bitrates);
 
 	void UpdateCacheForDefaultPlaylist();
 
@@ -135,14 +155,17 @@ private:
 	// Codecs set via SetTrackCodecs, falling back to the track's current parameter
 	ov::String GetTrackCodecs(const std::shared_ptr<const MediaTrack> &track) const;
 
-	std::map<int32_t, TrackBitrateMetrics> GetTrackSegmentBitratesSnapshot() const;
-	static ResolvedStreamMetrics ResolveStreamMetrics(const StreamInfo &stream_info, const std::map<int32_t, TrackBitrateMetrics> &seg_bitrates);
+	std::map<int32_t, TrackWindowBitrates> GetTrackSegmentBitratesSnapshot() const;
+	static ResolvedStreamMetrics ResolveStreamMetrics(const StreamInfo &stream_info, const std::map<int32_t, TrackWindowBitrates> &seg_bitrates, bool rewind);
 	uint32_t CountCurrentUnmeasuredFields() const;
 	void RefreshDefaultPlaylistCache() const;
 
-	// Track ID : codecs / segment bitrates. Leaf lock, never nested with other locks.
+	// Track ID : codecs / segment bitrates / referenced track IDs. Leaf lock, never nested with other locks.
 	std::map<int32_t, ov::String> _track_codecs;
-	std::map<int32_t, TrackBitrateMetrics> _track_segment_bitrates;
+	std::set<int32_t> _referenced_track_ids;
+	std::map<int32_t, TrackWindowBitrates> _track_segment_bitrates;
+	mutable std::map<int32_t, TrackWindowBitrates> _published_track_bitrates;
+	mutable uint64_t _published_cache_generation = 0;
 	mutable std::shared_mutex _track_meta_guard;
 
 	// Group ID : MediaInfo
@@ -165,6 +188,12 @@ private:
 	bool _default_legacy = false;
 	bool _default_rewind = true;
 
-	ov::String MakePlaylist(const ov::String &chunk_query_string, bool legacy, bool rewind, bool include_path = true, uint32_t *out_unmeasured_count = nullptr) const;
+	ov::String MakePlaylist(
+		const ov::String &chunk_query_string,
+		bool legacy,
+		bool rewind,
+		bool include_path = true,
+		const std::map<int32_t, TrackWindowBitrates> *seg_bitrates_override = nullptr,
+		uint32_t *out_unmeasured_count = nullptr) const;
 	ov::String MakeSessionKey() const;
 };

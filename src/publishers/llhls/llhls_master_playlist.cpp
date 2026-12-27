@@ -26,6 +26,21 @@ namespace
 		uint64_t sum = static_cast<uint64_t>(a) + static_cast<uint64_t>(b);
 		return static_cast<uint32_t>(std::min<uint64_t>(sum, std::numeric_limits<uint32_t>::max()));
 	}
+
+	LLHlsMasterPlaylist::TrackBitrateMetrics NormalizeBitrateMetrics(LLHlsMasterPlaylist::TrackBitrateMetrics metrics)
+	{
+		if (metrics.peak_bps == 0 && metrics.avg_bps == 0)
+		{
+			return {0U, 0U};
+		}
+		uint32_t avg = (metrics.avg_bps > 0) ? metrics.avg_bps : metrics.peak_bps;
+		return {std::max(metrics.peak_bps, avg), avg};
+	}
+
+	LLHlsMasterPlaylist::TrackWindowBitrates NormalizeWindowBitrates(const LLHlsMasterPlaylist::TrackWindowBitrates &bitrates)
+	{
+		return {NormalizeBitrateMetrics(bitrates.live), NormalizeBitrateMetrics(bitrates.rewind)};
+	}
 }  // namespace
 
 void LLHlsMasterPlaylist::SetDefaultOptions(bool legacy, bool rewind)
@@ -159,50 +174,88 @@ ov::String LLHlsMasterPlaylist::GetTrackCodecs(const std::shared_ptr<const Media
 	return track->GetCodecsParameter();
 }
 
+bool LLHlsMasterPlaylist::HasTrack(int32_t track_id) const
+{
+	std::shared_lock<std::shared_mutex> lock(_track_meta_guard);
+	return _referenced_track_ids.find(track_id) != _referenced_track_ids.end();
+}
+
+std::vector<int32_t> LLHlsMasterPlaylist::GetReferencedTrackIds() const
+{
+	std::shared_lock<std::shared_mutex> lock(_track_meta_guard);
+	return std::vector<int32_t>(_referenced_track_ids.begin(), _referenced_track_ids.end());
+}
+
 void LLHlsMasterPlaylist::SetTrackSegmentBitrates(int32_t track_id, uint32_t peak_bps, uint32_t avg_bps)
 {
+	TrackBitrateMetrics m{peak_bps, avg_bps};
+	SetTrackSegmentBitrates(track_id, TrackWindowBitrates{m, m});
+}
+
+void LLHlsMasterPlaylist::SetTrackSegmentBitrates(int32_t track_id, const TrackWindowBitrates &bitrates)
+{
+	auto normalized = NormalizeWindowBitrates(bitrates);
 	std::lock_guard<std::shared_mutex> lock(_track_meta_guard);
-	uint32_t resolved_avg = (avg_bps > 0) ? avg_bps : peak_bps;
-	_track_segment_bitrates[track_id] = {std::max(peak_bps, resolved_avg), resolved_avg};
+	if (normalized.live.peak_bps == 0 && normalized.rewind.peak_bps == 0)
+	{
+		_track_segment_bitrates.erase(track_id);
+	}
+	else
+	{
+		_track_segment_bitrates[track_id] = normalized;
+	}
 }
 
 bool LLHlsMasterPlaylist::UpdateTrackSegmentBitrates(int32_t track_id, uint32_t peak_bps, uint32_t avg_bps)
 {
+	TrackBitrateMetrics m{peak_bps, avg_bps};
+	return UpdateTrackSegmentBitrates(track_id, TrackWindowBitrates{m, m});
+}
+
+bool LLHlsMasterPlaylist::UpdateTrackSegmentBitrates(int32_t track_id, const TrackWindowBitrates &bitrates)
+{
 	bool should_refresh = false;
 	{
 		std::lock_guard<std::shared_mutex> lock(_track_meta_guard);
-		uint32_t resolved_avg = (avg_bps > 0) ? avg_bps : peak_bps;
-		uint32_t resolved_peak = std::max(peak_bps, resolved_avg);
-
-		auto it = _track_segment_bitrates.find(track_id);
-		if (it == _track_segment_bitrates.end())
+		if (_referenced_track_ids.find(track_id) == _referenced_track_ids.end())
 		{
-			if (resolved_peak > 0)
-			{
-				_track_segment_bitrates[track_id] = {resolved_peak, resolved_avg};
-				should_refresh = true;
-			}
+			return false;
+		}
+
+		auto normalized = NormalizeWindowBitrates(bitrates);
+		if (normalized.live.peak_bps == 0 && normalized.rewind.peak_bps == 0)
+		{
+			_track_segment_bitrates.erase(track_id);
 		}
 		else
 		{
-			const auto prev = it->second;
-			if (resolved_peak == 0)
+			_track_segment_bitrates[track_id] = normalized;
+		}
+
+		if (_published_cache_generation > 0)
+		{
+			const auto &curr = normalized.ForRewind(_default_rewind);
+			TrackBitrateMetrics published{0U, 0U};
+			auto pub_it = _published_track_bitrates.find(track_id);
+			if (pub_it != _published_track_bitrates.end())
 			{
-				if (prev.peak_bps > 0)
-				{
-					_track_segment_bitrates.erase(it);
-					should_refresh = true;
-				}
+				published = pub_it->second.ForRewind(_default_rewind);
+			}
+
+			if (curr.peak_bps == 0)
+			{
+				should_refresh = (published.peak_bps > 0);
+			}
+			else if (published.peak_bps == 0 || curr.peak_bps > published.peak_bps)
+			{
+				should_refresh = true;
 			}
 			else
 			{
-				it->second = {resolved_peak, resolved_avg};
-				uint64_t avg_diff = (resolved_avg >= prev.avg_bps) ? (resolved_avg - prev.avg_bps) : (prev.avg_bps - resolved_avg);
-				uint64_t peak_diff = (resolved_peak >= prev.peak_bps) ? (resolved_peak - prev.peak_bps) : (prev.peak_bps - resolved_peak);
-				if (prev.peak_bps == 0 ||
-					resolved_peak > prev.peak_bps ||
-					(prev.avg_bps > 0 && avg_diff * 10 > static_cast<uint64_t>(prev.avg_bps)) ||
-					(prev.peak_bps > 0 && peak_diff * 10 > static_cast<uint64_t>(prev.peak_bps)))
+				uint64_t peak_diff = (curr.peak_bps >= published.peak_bps) ? (curr.peak_bps - published.peak_bps) : (published.peak_bps - curr.peak_bps);
+				uint64_t avg_diff = (curr.avg_bps >= published.avg_bps) ? (curr.avg_bps - published.avg_bps) : (published.avg_bps - curr.avg_bps);
+				if ((published.peak_bps > 0 && peak_diff * 10 > static_cast<uint64_t>(published.peak_bps)) ||
+					(published.avg_bps > 0 && avg_diff * 10 > static_cast<uint64_t>(published.avg_bps)))
 				{
 					should_refresh = true;
 				}
@@ -218,7 +271,7 @@ bool LLHlsMasterPlaylist::UpdateTrackSegmentBitrates(int32_t track_id, uint32_t 
 	return should_refresh;
 }
 
-std::map<int32_t, LLHlsMasterPlaylist::TrackBitrateMetrics> LLHlsMasterPlaylist::GetTrackSegmentBitratesSnapshot() const
+std::map<int32_t, LLHlsMasterPlaylist::TrackWindowBitrates> LLHlsMasterPlaylist::GetTrackSegmentBitratesSnapshot() const
 {
 	std::shared_lock<std::shared_mutex> lock(_track_meta_guard);
 	return _track_segment_bitrates;
@@ -226,19 +279,24 @@ std::map<int32_t, LLHlsMasterPlaylist::TrackBitrateMetrics> LLHlsMasterPlaylist:
 
 LLHlsMasterPlaylist::ResolvedStreamMetrics LLHlsMasterPlaylist::ResolveStreamMetrics(
 	const StreamInfo &stream_info,
-	const std::map<int32_t, TrackBitrateMetrics> &seg_bitrates)
+	const std::map<int32_t, TrackWindowBitrates> &seg_bitrates,
+	bool rewind)
 {
-	auto resolve_track = [&seg_bitrates](const std::shared_ptr<const MediaTrack> &track) -> std::tuple<uint32_t, uint32_t, bool> {
+	auto resolve_track = [&seg_bitrates, rewind](const std::shared_ptr<const MediaTrack> &track) -> std::tuple<uint32_t, uint32_t, bool> {
 		if (track == nullptr)
 		{
 			return {0U, 0U, true};
 		}
 
 		auto seg_it = seg_bitrates.find(track->GetId());
-		if (seg_it != seg_bitrates.end() && seg_it->second.peak_bps > 0)
+		if (seg_it != seg_bitrates.end())
 		{
-			uint32_t avg = (seg_it->second.avg_bps > 0) ? seg_it->second.avg_bps : seg_it->second.peak_bps;
-			return {std::max(seg_it->second.peak_bps, avg), avg, true};
+			const auto &win = seg_it->second.ForRewind(rewind);
+			if (win.peak_bps > 0)
+			{
+				uint32_t avg = (win.avg_bps > 0) ? win.avg_bps : win.peak_bps;
+				return {std::max(win.peak_bps, avg), avg, true};
+			}
 		}
 
 		uint32_t br = static_cast<uint32_t>(std::max<int32_t>(0, track->GetBitrate()));
@@ -330,7 +388,7 @@ uint32_t LLHlsMasterPlaylist::CountCurrentUnmeasuredFields() const
 	{
 		if (stream_info != nullptr)
 		{
-			unmeasured += ResolveStreamMetrics(*stream_info, seg_bitrates).unmeasured_fields;
+			unmeasured += ResolveStreamMetrics(*stream_info, seg_bitrates, _default_rewind).unmeasured_fields;
 		}
 	}
 	return unmeasured;
@@ -469,6 +527,21 @@ bool LLHlsMasterPlaylist::AddStreamInfo(const ov::String &video_group_id, int vi
 		return false;
 	}
 
+	{
+		std::lock_guard<std::shared_mutex> meta_lock(_track_meta_guard);
+		if (new_stream_info->_media_info != nullptr && new_stream_info->_media_info->_track != nullptr)
+		{
+			_referenced_track_ids.insert(static_cast<int32_t>(new_stream_info->_media_info->_track->GetId()));
+		}
+		for (const auto &audio_track : new_stream_info->_audio_tracks)
+		{
+			if (audio_track != nullptr)
+			{
+				_referenced_track_ids.insert(static_cast<int32_t>(audio_track->GetId()));
+			}
+		}
+	}
+
 	std::lock_guard<std::shared_mutex> lock(_stream_infos_guard);
 	_stream_infos.emplace_back(new_stream_info);
 
@@ -491,17 +564,32 @@ std::shared_ptr<LLHlsMasterPlaylist::MediaGroup> LLHlsMasterPlaylist::GetMediaGr
 void LLHlsMasterPlaylist::RefreshDefaultPlaylistCache() const
 {
 	uint64_t generation = ++_cache_generation;
+	auto seg_bitrates = GetTrackSegmentBitratesSnapshot();
 	uint32_t unmeasured_count = 0;
-	ov::String playlist = MakePlaylist("", _default_legacy, _default_rewind, true, &unmeasured_count);
+	ov::String playlist = MakePlaylist("", _default_legacy, _default_rewind, true, &seg_bitrates, &unmeasured_count);
 	auto gzip_data = ov::Zip::CompressGzip(playlist.ToData(false));
 
-	std::lock_guard<std::shared_mutex> lock(_cache_guard);
-	if (generation >= _applied_cache_generation)
+	bool applied = false;
 	{
-		_cached_default_playlist = playlist;
-		_cached_default_playlist_gzip = gzip_data;
-		_cached_unmeasured_count = unmeasured_count;
-		_applied_cache_generation = generation;
+		std::lock_guard<std::shared_mutex> lock(_cache_guard);
+		if (generation >= _applied_cache_generation)
+		{
+			_cached_default_playlist = playlist;
+			_cached_default_playlist_gzip = gzip_data;
+			_cached_unmeasured_count = unmeasured_count;
+			_applied_cache_generation = generation;
+			applied = true;
+		}
+	}
+
+	if (applied)
+	{
+		std::lock_guard<std::shared_mutex> lock(_track_meta_guard);
+		if (generation >= _published_cache_generation)
+		{
+			_published_track_bitrates = std::move(seg_bitrates);
+			_published_cache_generation = generation;
+		}
 	}
 }
 
@@ -515,7 +603,13 @@ ov::String LLHlsMasterPlaylist::MakeSessionKey() const
 	return pub::llhls::MakeCencKeyTag(_cenc_property, pub::llhls::PlaylistType::Master);
 }
 
-ov::String LLHlsMasterPlaylist::MakePlaylist(const ov::String &chunk_query_string, bool legacy, bool rewind, bool include_path, uint32_t *out_unmeasured_count) const
+ov::String LLHlsMasterPlaylist::MakePlaylist(
+	const ov::String &chunk_query_string,
+	bool legacy,
+	bool rewind,
+	bool include_path,
+	const std::map<int32_t, TrackWindowBitrates> *seg_bitrates_override,
+	uint32_t *out_unmeasured_count) const
 {
 	ov::String playlist(10240);
 
@@ -632,14 +726,17 @@ ov::String LLHlsMasterPlaylist::MakePlaylist(const ov::String &chunk_query_strin
 
 	playlist.AppendFormat("\n");
 
-	auto seg_bitrates = GetTrackSegmentBitratesSnapshot();
+	std::map<int32_t, TrackWindowBitrates> local_seg_bitrates;
+	const auto &seg_bitrates = (seg_bitrates_override != nullptr)
+								   ? *seg_bitrates_override
+								   : (local_seg_bitrates = GetTrackSegmentBitratesSnapshot());
 	uint32_t total_unmeasured = 0;
 
 	// Write EXT-X-STREAM-INF from _stream_infos
 	std::shared_lock<std::shared_mutex> stream_infos_lock(_stream_infos_guard);
 	for (const auto &stream_info : _stream_infos)
 	{
-		auto metrics = ResolveStreamMetrics(*stream_info, seg_bitrates);
+		auto metrics = ResolveStreamMetrics(*stream_info, seg_bitrates, rewind);
 		total_unmeasured += metrics.unmeasured_fields;
 
 		playlist.AppendFormat("#EXT-X-STREAM-INF:");

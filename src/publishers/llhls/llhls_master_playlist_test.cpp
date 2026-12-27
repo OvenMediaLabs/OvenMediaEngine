@@ -130,3 +130,82 @@ TEST(LLHlsMasterPlaylistBandwidth, TracksCompletedSegmentPeakAndMultilingualAudi
 	// Peak = 3,000,000 + 256,000 = 3,256,000; Avg = 2,500,000 + 256,000 = 2,756,000
 	EXPECT_NE(updated.IndexOf("BANDWIDTH=3256000,AVERAGE-BANDWIDTH=2756000"), -1) << updated.CStr();
 }
+
+TEST(LLHlsMasterPlaylistBandwidth, DvrRewindAndLiveWindowsReportMatchingWindowBitrates)
+{
+	auto video = MakeBypassTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, "v0", 2000000, 30.0);
+	auto v_group = std::make_shared<MediaTrackGroup>("v0");
+	v_group->AddTrack(video);
+
+	// max_segment_count = 2 -> live (rewind=false) lists last_completed - 2 .. last_completed (newest 3),
+	// while rewind=true lists all retained segments from _segments.begin().
+	LLHlsChunklist chunklist("chunklist_0_video.m3u8", video, 2, 6, 1.0, "init.m4s", true);
+
+	// Segment 0: 3,000,000 B over 6.0s -> 4,000,000 bps
+	chunklist.CreateSegmentInfo(LLHlsChunklist::SegmentInfo(0, "seg_0.m4s"));
+	chunklist.AppendPartialSegmentInfo(0, LLHlsChunklist::SegmentInfo(0, 0, 6.0, 3000000, "p0.m4s", "p1.m4s", true, true));
+
+	// Segments 1..3: 750,000 B over 6.0s -> 1,000,000 bps each
+	for (uint32_t seq = 1; seq <= 3; ++seq)
+	{
+		chunklist.CreateSegmentInfo(LLHlsChunklist::SegmentInfo(seq, ov::String::FormatString("seg_%u.m4s", seq)));
+		chunklist.AppendPartialSegmentInfo(seq, LLHlsChunklist::SegmentInfo(0, seq * 6000, 6.0, 750000, "p.m4s", "p_next.m4s", true, true));
+	}
+
+	auto windows = chunklist.GetWindowSegmentBitrates();
+	// Rewind window (segs 0..3): peak = 4,000,000 bps, avg = (3,000,000 + 2,250,000) * 8 / 24s = 1,750,000 bps
+	EXPECT_EQ(windows.rewind.first, 4000000U);
+	EXPECT_EQ(windows.rewind.second, 1750000U);
+	// Live window (segs 1..3): peak = 1,000,000 bps, avg = 1,000,000 bps
+	EXPECT_EQ(windows.live.first, 1000000U);
+	EXPECT_EQ(windows.live.second, 1000000U);
+
+	LLHlsMasterPlaylist master;
+	master.SetDefaultOptions(false, true);
+	master.SetChunkPath("/app/stream/");
+	master.SetTrackCodecs(1, "avc1.640028");
+	ASSERT_TRUE(master.AddMediaCandidateGroup(v_group, [](const auto &) { return "chunklist_0_video.m3u8"; }));
+	ASSERT_TRUE(master.AddStreamInfo("v0", 0, "", ""));
+
+	LLHlsMasterPlaylist::TrackWindowBitrates metrics;
+	metrics.live = {windows.live.first, windows.live.second};
+	metrics.rewind = {windows.rewind.first, windows.rewind.second};
+	master.SetTrackSegmentBitrates(1, metrics);
+	master.UpdateCacheForDefaultPlaylist();
+
+	auto rewind_out = master.ToString("", false, true, true);
+	EXPECT_NE(rewind_out.IndexOf("BANDWIDTH=4000000,AVERAGE-BANDWIDTH=1750000"), -1) << rewind_out.CStr();
+
+	auto live_out = master.ToString("", false, false, true);
+	EXPECT_NE(live_out.IndexOf("BANDWIDTH=1000000,AVERAGE-BANDWIDTH=1000000"), -1) << live_out.CStr();
+}
+
+TEST(LLHlsMasterPlaylistBandwidth, SkipsUnreferencedTracksAndRefreshesOnCumulativeGradualDrift)
+{
+	auto video = MakeBypassTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, "v0", 1000000, 30.0);
+	auto v_group = std::make_shared<MediaTrackGroup>("v0");
+	v_group->AddTrack(video);
+
+	LLHlsMasterPlaylist master;
+	master.SetDefaultOptions(false, true);
+	master.SetChunkPath("/app/stream/");
+	master.SetTrackCodecs(1, "avc1.640028");
+	ASSERT_TRUE(master.AddMediaCandidateGroup(v_group, [](const auto &) { return "chunklist_0_video.m3u8"; }));
+	ASSERT_TRUE(master.AddStreamInfo("v0", 0, "", ""));
+	master.SetTrackSegmentBitrates(1, 1000000, 1000000);
+	master.UpdateCacheForDefaultPlaylist();
+
+	EXPECT_TRUE(master.HasTrack(1));
+	EXPECT_FALSE(master.HasTrack(999));
+
+	// Updates for tracks not referenced by this master playlist are ignored without rebuilding cache
+	EXPECT_FALSE(master.UpdateTrackSegmentBitrates(999, 8000000, 8000000));
+	EXPECT_NE(master.ToString("", false, true, true).IndexOf("BANDWIDTH=1000000,AVERAGE-BANDWIDTH=1000000"), -1);
+
+	// Gradual 5% reductions compare against the published cache (1,000,000), not the preceding step:
+	// 950,000 (5% <= 10%) -> false; 900,000 (10% <= 10%) -> false; 850,000 (15% > 10%) -> true
+	EXPECT_FALSE(master.UpdateTrackSegmentBitrates(1, 950000, 950000));
+	EXPECT_FALSE(master.UpdateTrackSegmentBitrates(1, 900000, 900000));
+	EXPECT_TRUE(master.UpdateTrackSegmentBitrates(1, 850000, 850000));
+	EXPECT_NE(master.ToString("", false, true, true).IndexOf("BANDWIDTH=850000,AVERAGE-BANDWIDTH=850000"), -1);
+}
