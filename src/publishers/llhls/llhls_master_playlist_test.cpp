@@ -521,3 +521,157 @@ TEST(LLHlsMasterPlaylistBandwidth, ConcurrentLazyHttpRefreshAndSegmentUpdateNeve
 		EXPECT_NE(final_out.IndexOf("BANDWIDTH=990000,AVERAGE-BANDWIDTH=990000"), -1) << "Iteration " << iter << ":\n" << final_out.CStr();
 	}
 }
+
+TEST(LLHlsMasterPlaylistBandwidth, QualifyingWindowIgnoresShortDiscontinuityAndFailedStartDumpRollsBackMetrics)
+{
+	// 1. LLHlsChunklist with TARGETDURATION=6 (qualifying window: 3.0s..9.0s):
+	// seg 0 = 6.0s @ 1.0 Mbps (750,000 B), seg 1 = short 0.2s discontinuity cut (100,000 B -> 4.0 Mbps individual rate),
+	// seg 2 = 6.0s @ 1.0 Mbps (750,000 B). Qualifying contiguous windows [0..1] and [1..2] are 6.2s @ 850,000 B = 1,096,774 bps.
+	auto video = MakeBypassTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, "v0", 1000000, 30.0);
+	LLHlsChunklist chunklist("chunklist_0_video.m3u8", video, 4, 6, 1.0, "init.m4s", true);
+
+	chunklist.CreateSegmentInfo(LLHlsChunklist::SegmentInfo(0, "seg_0.m4s"));
+	chunklist.AppendPartialSegmentInfo(0, LLHlsChunklist::SegmentInfo(0, 0, 6.0, 750000, "p0.m4s", "p1.m4s", true, true));
+
+	chunklist.CreateSegmentInfo(LLHlsChunklist::SegmentInfo(1, "seg_1.m4s"));
+	chunklist.AppendPartialSegmentInfo(1, LLHlsChunklist::SegmentInfo(0, 6000, 0.2, 100000, "p1.m4s", "p2.m4s", true, true));
+
+	chunklist.CreateSegmentInfo(LLHlsChunklist::SegmentInfo(2, "seg_2.m4s"));
+	chunklist.AppendPartialSegmentInfo(2, LLHlsChunklist::SegmentInfo(0, 6200, 6.0, 750000, "p2.m4s", "p3.m4s", true, true));
+
+	auto [qual_peak, qual_avg] = chunklist.GetSegmentBitrates();
+	EXPECT_EQ(qual_peak, 1096774U);
+	EXPECT_EQ(qual_avg, 1049180U);
+
+	// 2. LLHlsStream::StartDump() rollback when startup fails after backfilling a high-bitrate segment:
+	// retrying the same dump ID after that segment scrolls out must NOT inherit the abandoned 4 Mbps peak.
+	char xml_path[] = "/tmp/ome_llhls_dump_rb_cfg_XXXXXX";
+	const int fd = ::mkstemp(xml_path);
+	ASSERT_GE(fd, 0);
+	::close(fd);
+	{
+		std::ofstream out(xml_path);
+		out << "<VirtualHost><Name>default</Name><Host><Names><Name>*</Name></Names></Host>"
+			<< "<Applications><Application><Name>app</Name><Type>live</Type>"
+			<< "<Publishers><LLHLS><OriginMode>true</OriginMode>"
+			<< "<SegmentDuration>1</SegmentDuration><SegmentCount>2</SegmentCount><ChunkDuration>0.2</ChunkDuration>"
+			<< "</LLHLS></Publishers></Application></Applications></VirtualHost>";
+	}
+
+	cfg::vhost::VirtualHost vhost_config;
+	cfg::DataSource data_source(cfg::DataType::Xml, xml_path, cfg::ItemName("VirtualHost"));
+	vhost_config.FromDataSource("VirtualHost", cfg::ItemName("VirtualHost"), data_source);
+	::remove(xml_path);
+	ASSERT_FALSE(vhost_config.GetApplicationList().empty());
+
+	class RollbackAppInfo : public info::Application
+	{
+	public:
+		RollbackAppInfo(const info::Host &h, const cfg::vhost::app::Application &a)
+			: info::Application(h, 1, info::VHostAppName("default", "app"), a, false)
+		{
+		}
+	};
+
+	auto host_info = std::make_shared<info::Host>("test-server", "test-server-id", vhost_config);
+	auto app_info = std::make_shared<RollbackAppInfo>(*host_info, vhost_config.GetApplicationList()[0]);
+	auto app = std::make_shared<LLHlsApplication>(nullptr, *app_info);
+
+	auto make_aac_track = [](uint32_t id, const char *variant_name) {
+		auto track = std::make_shared<MediaTrack>();
+		track->SetId(id);
+		track->SetPublicName(variant_name);
+		track->SetVariantName(variant_name);
+		track->SetMediaType(cmn::MediaType::Audio);
+		track->SetCodecId(cmn::MediaCodecId::Aac);
+		track->SetTimeBase(1, 48000);
+		track->SetSampleRate(48000);
+		track->SetChannelLayout(cmn::AudioChannel::Layout::LayoutStereo);
+		track->SetAudioSamplesPerFrame(1024);
+		const uint8_t asc_bytes[] = {0x11, 0x90};
+		auto asc = std::make_shared<AudioSpecificConfig>();
+		EXPECT_TRUE(asc->Parse(std::make_shared<ov::Data>(asc_bytes, sizeof(asc_bytes))));
+		track->SetDecoderConfigurationRecord(asc);
+		return track;
+	};
+
+	info::Stream stream_info(*app_info, StreamSourceType::Ovt);
+	stream_info.SetName("stream");
+	stream_info.AddTrack(make_aac_track(1, "a0"));
+	stream_info.AddTrack(make_aac_track(2, "a1"));
+	stream_info.LinkInputStream(std::make_shared<info::Stream>(*app_info, StreamSourceType::Ovt));
+
+	auto stream = LLHlsStream::Create(app, stream_info, true, 0);
+	ASSERT_TRUE(stream->EnterStart());
+
+	int64_t frame_idx_1 = 0;
+	int64_t frame_idx_2 = 0;
+	auto send_track_frames = [&](int32_t track_id, int64_t &frame_idx, int count, size_t payload_bytes) {
+		std::vector<uint8_t> payload(payload_bytes, 0x5A);
+		for (int i = 0; i < count; ++i)
+		{
+			int64_t dts = frame_idx * 1024;
+			stream->SendAudioFrame(std::make_shared<MediaPacket>(
+				cmn::MediaType::Audio, track_id,
+				std::make_shared<ov::Data>(payload.data(), payload.size()),
+				dts, dts, 1024, MediaPacketFlag::Key,
+				cmn::BitstreamFormat::AAC_RAW, cmn::PacketType::RAW));
+			frame_idx++;
+		}
+	};
+
+	// Track 1 completes segments 0 and 1 at ~4 Mbps (in-progress seg 2), while Track 2 completes
+	// segment 0 at ~25 kbps (in-progress seg 1 -> min_segment_number = 1, Track 1 last_completed = 1),
+	// so StartDump() actually executes DumpSegment(track 1, seg 1) (~4 Mbps) during backfill!
+	send_track_frames(1, frame_idx_1, 115, 10000);
+	send_track_frames(2, frame_idx_2, 62, 64);
+	auto [ready_res, ready_data] = stream->GetMasterPlaylist("llhls.m3u8", "", false, false, true, true);
+	ASSERT_EQ(ready_res, LLHlsStream::RequestResult::Success);
+
+	char bad_dir_tpl[] = "/tmp/ome_llhls_dump_bad_XXXXXX";
+	char retry_dir_tpl[] = "/tmp/ome_llhls_dump_retry_XXXXXX";
+	ASSERT_NE(::mkdtemp(bad_dir_tpl), nullptr);
+	ASSERT_NE(::mkdtemp(retry_dir_tpl), nullptr);
+	const std::filesystem::path bad_dir(bad_dir_tpl);
+	const std::filesystem::path retry_dir(retry_dir_tpl);
+
+	// First StartDump("same_id") backfills Track 1 segment 1 (~4 Mbps), then fails on nonexistent master playlist
+	auto bad_dump = std::make_shared<info::Dump>();
+	bad_dump->SetId("same_id");
+	bad_dump->SetStreamName("stream");
+	bad_dump->SetOutputPath(bad_dir.string().c_str());
+	bad_dump->AddPlaylist("nonexistent_master.m3u8");
+	auto [bad_ok, bad_err] = stream->StartDump(bad_dump);
+	EXPECT_FALSE(bad_ok);
+
+	// Scroll Track 1's ~4 Mbps segments completely out with ~25 kbps segments
+	send_track_frames(1, frame_idx_1, 340, 64);
+	send_track_frames(2, frame_idx_2, 340, 64);
+
+	// Retry StartDump with the exact same ID ("same_id") and valid playlist "llhls.m3u8",
+	// then complete one ~25 kbps segment so recorded metrics are written to llhls.m3u8.
+	auto retry_dump = std::make_shared<info::Dump>();
+	retry_dump->SetId("same_id");
+	retry_dump->SetStreamName("stream");
+	retry_dump->SetOutputPath(retry_dir.string().c_str());
+	retry_dump->AddPlaylist("llhls.m3u8");
+	auto [retry_ok, retry_err] = stream->StartDump(retry_dump);
+	ASSERT_TRUE(retry_ok) << retry_err.CStr();
+
+	send_track_frames(1, frame_idx_1, 55, 64);
+	send_track_frames(2, frame_idx_2, 55, 64);
+
+	std::ifstream in(retry_dir / "llhls.m3u8");
+	std::string retry_m3u8((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	auto pos = retry_m3u8.find("BANDWIDTH=");
+	ASSERT_NE(pos, std::string::npos) << retry_m3u8;
+	uint32_t retry_peak = static_cast<uint32_t>(std::stoul(retry_m3u8.substr(pos + 10)));
+	EXPECT_GT(retry_peak, 0U) << retry_m3u8;
+	EXPECT_LT(retry_peak, 500000U) << retry_m3u8;
+
+	stream->EnterStop(pub::Stream::StopCause::StreamDeleted);
+
+	std::error_code ec;
+	std::filesystem::remove_all(bad_dir, ec);
+	std::filesystem::remove_all(retry_dir, ec);
+}

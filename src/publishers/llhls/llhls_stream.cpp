@@ -412,6 +412,26 @@ bool LLHlsStream::Stop()
 {
 	logtt("LLHlsStream(%s) has been stopped", GetName().CStr());
 
+	// Finalize active dumps before clearing chunklists and master playlists so each
+	// dump writes its final master playlist with recorded-segment metrics.
+	{
+		std::unique_lock<std::shared_mutex> dump_lock(_dumps_lock);
+		for (auto &it : _dumps)
+		{
+			auto dump = it.second;
+			if (dump != nullptr && dump->IsEnabled())
+			{
+				DumpMasterPlaylist(dump);
+				dump->SetEnabled(false);
+				dump->CompleteDump();
+			}
+		}
+		{
+			std::lock_guard<std::mutex> br_lock(_dump_bitrates_lock);
+			_dump_bitrate_states.clear();
+		}
+	}
+
 	{
 		std::scoped_lock lock{_packager_map_lock, _storage_map_lock, _chunklist_map_lock, _master_playlists_lock, _dumps_lock};
 
@@ -430,12 +450,15 @@ bool LLHlsStream::Stop()
 
 		_chunklist_map.clear();
 
-		// complete all dumps
+		// complete any dump added concurrently between locks
 		for (auto &it : _dumps)
 		{
 			auto dump = it.second;
-			dump->SetEnabled(false);
-			dump->CompleteDump();
+			if (dump != nullptr && dump->IsEnabled())
+			{
+				dump->SetEnabled(false);
+				dump->CompleteDump();
+			}
 		}
 	}
 
@@ -907,6 +930,117 @@ void LLHlsStream::RefreshMasterPlaylistsTrackBitrates(int32_t track_id, const st
 	}
 }
 
+namespace
+{
+	uint32_t ClampRecordedDumpBps(uint64_t bytes, int64_t duration_us)
+	{
+		if (bytes == 0 || duration_us <= 0)
+		{
+			return 0U;
+		}
+		const double bps = (static_cast<double>(bytes) * 8000000.0) / static_cast<double>(duration_us);
+		if (!std::isfinite(bps) || bps <= 0.0)
+		{
+			return 0U;
+		}
+		if (bps >= static_cast<double>(std::numeric_limits<uint32_t>::max()))
+		{
+			return std::numeric_limits<uint32_t>::max();
+		}
+		return static_cast<uint32_t>(std::llround(bps));
+	}
+
+	template <typename SegmentMap>
+	void RecordOrderedTrackDumpSegment(
+		SegmentMap &segments,
+		int64_t segment_number,
+		uint64_t seg_bytes,
+		int64_t seg_duration_us,
+		int64_t &state_target_duration_us,
+		int64_t target_duration_us,
+		uint64_t &total_bytes,
+		int64_t &total_duration_us,
+		uint32_t &qualifying_peak_bps,
+		uint32_t &oversized_peak_bps)
+	{
+		const bool target_changed = (target_duration_us > 0 && state_target_duration_us != 0 && state_target_duration_us != target_duration_us);
+		if (target_duration_us > 0)
+		{
+			state_target_duration_us = target_duration_us;
+		}
+
+		auto [inserted_it, inserted] = segments.emplace(segment_number, typename SegmentMap::mapped_type{seg_bytes, seg_duration_us});
+		if (!inserted)
+		{
+			return;
+		}
+
+		total_bytes += seg_bytes;
+		total_duration_us += seg_duration_us;
+
+		const int64_t min_window_us = (state_target_duration_us > 0) ? (state_target_duration_us / 2) : 0;
+		const int64_t max_window_us = (state_target_duration_us > 0) ? (state_target_duration_us + min_window_us) : std::numeric_limits<int64_t>::max();
+
+		if (!target_changed && inserted_it == std::prev(segments.end()))
+		{
+			uint64_t window_bytes = 0;
+			int64_t window_duration_us = 0;
+			for (auto cur = inserted_it;; --cur)
+			{
+				window_bytes += cur->second.bytes;
+				window_duration_us += cur->second.duration_us;
+
+				if (cur == inserted_it && window_duration_us > max_window_us)
+				{
+					oversized_peak_bps = std::max(oversized_peak_bps, ClampRecordedDumpBps(window_bytes, window_duration_us));
+					break;
+				}
+				if (window_duration_us > max_window_us)
+				{
+					break;
+				}
+				if (window_duration_us >= min_window_us)
+				{
+					qualifying_peak_bps = std::max(qualifying_peak_bps, ClampRecordedDumpBps(window_bytes, window_duration_us));
+				}
+
+				if (cur == segments.begin())
+				{
+					break;
+				}
+			}
+			return;
+		}
+
+		qualifying_peak_bps = 0;
+		oversized_peak_bps = 0;
+		for (auto start_it = segments.begin(); start_it != segments.end(); ++start_it)
+		{
+			uint64_t window_bytes = 0;
+			int64_t window_duration_us = 0;
+			for (auto end_it = start_it; end_it != segments.end(); ++end_it)
+			{
+				window_bytes += end_it->second.bytes;
+				window_duration_us += end_it->second.duration_us;
+
+				if (end_it == start_it && window_duration_us > max_window_us)
+				{
+					oversized_peak_bps = std::max(oversized_peak_bps, ClampRecordedDumpBps(window_bytes, window_duration_us));
+					break;
+				}
+				if (window_duration_us > max_window_us)
+				{
+					break;
+				}
+				if (window_duration_us >= min_window_us)
+				{
+					qualifying_peak_bps = std::max(qualifying_peak_bps, ClampRecordedDumpBps(window_bytes, window_duration_us));
+				}
+			}
+		}
+	}
+}  // namespace
+
 LLHlsMasterPlaylist::TrackBitrateMetrics LLHlsStream::GetDumpRecordedTrackBitrates(const ov::String &dump_id, int32_t track_id) const
 {
 	std::lock_guard<std::mutex> br_lock(_dump_bitrates_lock);
@@ -924,15 +1058,16 @@ LLHlsMasterPlaylist::TrackBitrateMetrics LLHlsStream::GetDumpRecordedTrackBitrat
 		return {0U, 0U};
 	}
 
-	double raw_avg = (static_cast<double>(rec_it->second.total_bytes) * 8000000.0) / static_cast<double>(rec_it->second.total_duration_us);
-	if (!std::isfinite(raw_avg) || raw_avg <= 0.0)
+	const uint32_t avg_bps = ClampRecordedDumpBps(rec_it->second.total_bytes, rec_it->second.total_duration_us);
+	if (avg_bps == 0)
 	{
 		return {0U, 0U};
 	}
 
-	uint32_t avg_bps = static_cast<uint32_t>(std::min<double>(std::llround(raw_avg), static_cast<double>(std::numeric_limits<uint32_t>::max())));
-	uint32_t peak_bps = std::max(rec_it->second.peak_segment_bps, avg_bps);
-	return {peak_bps, avg_bps};
+	const uint32_t window_peak_bps = (rec_it->second.qualifying_peak_bps > 0)
+										 ? rec_it->second.qualifying_peak_bps
+										 : rec_it->second.oversized_peak_bps;
+	return {std::max(window_peak_bps, avg_bps), avg_bps};
 }
 
 bool LLHlsStream::ShouldRefreshDumpMasterPlaylist(
@@ -1189,21 +1324,27 @@ bool LLHlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &item, const int3
 
 	chunklist->SaveOldSegmentInfo(true);
 
-	const uint64_t seg_bytes = (segment_data != nullptr) ? segment_data->GetLength() : segment->GetDataLength();
-	const int64_t seg_duration_us = std::llround(segment->GetDurationMs() * 1000.0);
-	if (seg_bytes > 0 && seg_duration_us > 0)
+	auto track = GetTrack(track_id);
+	if (track != nullptr && track->GetMediaType() != cmn::MediaType::Subtitle)
 	{
-		double raw_bps = (static_cast<double>(seg_bytes) * 8000000.0) / static_cast<double>(seg_duration_us);
-		uint32_t seg_bps = (std::isfinite(raw_bps) && raw_bps > 0.0)
-							   ? static_cast<uint32_t>(std::min<double>(std::llround(raw_bps), static_cast<double>(std::numeric_limits<uint32_t>::max())))
-							   : 0U;
-		std::lock_guard<std::mutex> br_lock(_dump_bitrates_lock);
-		auto &rec = _dump_bitrate_states[item->GetId()].recorded_tracks[track_id];
-		if (rec.recorded_segments.insert(segment_number).second)
+		const uint64_t seg_bytes = (segment_data != nullptr) ? segment_data->GetLength() : segment->GetDataLength();
+		const int64_t seg_duration_us = std::llround(segment->GetDurationMs() * 1000.0);
+		const int64_t target_duration_us = static_cast<int64_t>(chunklist->GetTargetDuration()) * 1000000LL;
+		if (seg_bytes > 0 && seg_duration_us > 0)
 		{
-			rec.peak_segment_bps = std::max(rec.peak_segment_bps, seg_bps);
-			rec.total_bytes += seg_bytes;
-			rec.total_duration_us += seg_duration_us;
+			std::lock_guard<std::mutex> br_lock(_dump_bitrates_lock);
+			auto &rec = _dump_bitrate_states[item->GetId()].recorded_tracks[track_id];
+			RecordOrderedTrackDumpSegment(
+				rec.segments,
+				segment_number,
+				seg_bytes,
+				seg_duration_us,
+				rec.target_duration_us,
+				target_duration_us,
+				rec.total_bytes,
+				rec.total_duration_us,
+				rec.qualifying_peak_bps,
+				rec.oversized_peak_bps);
 		}
 	}
 
@@ -3149,6 +3290,12 @@ std::tuple<bool, ov::String> LLHlsStream::StartDump(const std::shared_ptr<info::
 	auto dump_info = std::make_shared<mdl::Dump>(info);
 	dump_info->SetEnabled(true);
 
+	auto clear_dump_bitrate_state = [&]() {
+		std::lock_guard<std::mutex> br_lock(_dump_bitrates_lock);
+		_dump_bitrate_states.erase(dump_info->GetId());
+	};
+	clear_dump_bitrate_state();
+
 	if (IsReadyToPlay() == false)
 	{
 		// If the playlist is not ready, add it to the queue and wait for the playlist to be ready.
@@ -3173,6 +3320,8 @@ std::tuple<bool, ov::String> LLHlsStream::StartDump(const std::shared_ptr<info::
 		auto track_id = it.first;
 		if (DumpInitSegment(dump_info, track_id) == false)
 		{
+			clear_dump_bitrate_state();
+			StopToSaveOldSegmentsInfo();
 			return {false, "Could not dump init segment"};
 		}
 
@@ -3195,6 +3344,8 @@ std::tuple<bool, ov::String> LLHlsStream::StartDump(const std::shared_ptr<info::
 		{
 			if (DumpSegment(dump_info, track_id, segment_number) == false)
 			{
+				clear_dump_bitrate_state();
+				StopToSaveOldSegmentsInfo();
 				return {false, "Could not dump segment"};
 			}
 
@@ -3205,6 +3356,7 @@ std::tuple<bool, ov::String> LLHlsStream::StartDump(const std::shared_ptr<info::
 	// Dump Master Playlist
 	if (DumpMasterPlaylist(dump_info) == false)
 	{
+		clear_dump_bitrate_state();
 		StopToSaveOldSegmentsInfo();
 		return {false, "Could not dump master playlist"};
 	}

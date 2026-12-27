@@ -254,10 +254,21 @@ bool HlsMediaPlaylist::HasSubtitle() const
 	return _subtitle_track != nullptr;
 }
 
+bool HlsMediaPlaylist::IsSubtitleOnly() const
+{
+	std::shared_lock<std::shared_mutex> lock(_tracks_mutex);
+	return _subtitle_track != nullptr && _first_video_track == nullptr && _first_audio_track == nullptr;
+}
+
 namespace
 {
-	uint32_t ClampBandwidthBps(double bps)
+	uint32_t ClampBandwidthBps(uint64_t bytes, int64_t duration_us)
 	{
+		if (bytes == 0 || duration_us <= 0)
+		{
+			return 0U;
+		}
+		const double bps = (static_cast<double>(bytes) * 8000000.0) / static_cast<double>(duration_us);
 		if (!std::isfinite(bps) || bps <= 0.0)
 		{
 			return 0U;
@@ -278,11 +289,65 @@ namespace
 	{
 		return {static_cast<uint32_t>(packed >> 32), static_cast<uint32_t>(packed & 0xFFFFFFFFULL)};
 	}
+
+	template <typename Iter>
+	uint64_t ComputeQualifyingWindowPackedMetrics(Iter begin, Iter end, int64_t target_duration_us)
+	{
+		if (begin == end)
+		{
+			return 0;
+		}
+
+		const int64_t min_window_us = (target_duration_us > 0) ? (target_duration_us / 2) : 0;
+		const int64_t max_window_us = (target_duration_us > 0) ? (target_duration_us + min_window_us) : std::numeric_limits<int64_t>::max();
+
+		uint64_t total_bytes = 0;
+		int64_t total_duration_us = 0;
+		uint32_t qualifying_peak_bps = 0;
+		uint32_t oversized_peak_bps = 0;
+
+		for (auto start_it = begin; start_it != end; ++start_it)
+		{
+			total_bytes += start_it->second.bytes;
+			total_duration_us += start_it->second.duration_us;
+
+			uint64_t window_bytes = 0;
+			int64_t window_duration_us = 0;
+			for (auto end_it = start_it; end_it != end; ++end_it)
+			{
+				window_bytes += end_it->second.bytes;
+				window_duration_us += end_it->second.duration_us;
+
+				if (end_it == start_it && window_duration_us > max_window_us)
+				{
+					oversized_peak_bps = std::max(oversized_peak_bps, ClampBandwidthBps(window_bytes, window_duration_us));
+					break;
+				}
+				if (window_duration_us > max_window_us)
+				{
+					break;
+				}
+				if (window_duration_us >= min_window_us)
+				{
+					qualifying_peak_bps = std::max(qualifying_peak_bps, ClampBandwidthBps(window_bytes, window_duration_us));
+				}
+			}
+		}
+
+		if (total_bytes == 0 || total_duration_us <= 0)
+		{
+			return 0;
+		}
+
+		const uint32_t avg_bps = ClampBandwidthBps(total_bytes, total_duration_us);
+		const uint32_t window_peak_bps = (qualifying_peak_bps > 0) ? qualifying_peak_bps : oversized_peak_bps;
+		return PackBandwidthMetrics(std::max(window_peak_bps, avg_bps), avg_bps);
+	}
 }  // namespace
 
 void HlsMediaPlaylist::RecordSegmentBandwidthOnCreate(const std::shared_ptr<base::modules::Segment> &segment)
 {
-	if (segment == nullptr)
+	if (segment == nullptr || IsSubtitleOnly())
 	{
 		return;
 	}
@@ -293,11 +358,6 @@ void HlsMediaPlaylist::RecordSegmentBandwidthOnCreate(const std::shared_ptr<base
 	{
 		_all_segment_bytes -= existing->second.bytes;
 		_all_segment_duration_us -= existing->second.duration_us;
-		auto bps_it = _all_segment_bps.find(existing->second.bps);
-		if (bps_it != _all_segment_bps.end())
-		{
-			_all_segment_bps.erase(bps_it);
-		}
 		_segment_bandwidths.erase(existing);
 	}
 
@@ -305,11 +365,9 @@ void HlsMediaPlaylist::RecordSegmentBandwidthOnCreate(const std::shared_ptr<base
 	const int64_t seg_duration_us = std::llround(segment->GetDurationMs() * 1000.0);
 	if (seg_bytes > 0 && seg_duration_us > 0)
 	{
-		const uint32_t seg_bps = ClampBandwidthBps((static_cast<double>(seg_bytes) * 8000000.0) / static_cast<double>(seg_duration_us));
-		_segment_bandwidths.emplace(seg_number, SegmentBandwidthEntry{seg_bytes, seg_duration_us, seg_bps});
+		_segment_bandwidths.emplace(seg_number, SegmentBandwidthEntry{seg_bytes, seg_duration_us});
 		_all_segment_bytes += seg_bytes;
 		_all_segment_duration_us += seg_duration_us;
-		_all_segment_bps.insert(seg_bps);
 	}
 
 	RebuildBandwidthCache();
@@ -317,16 +375,16 @@ void HlsMediaPlaylist::RecordSegmentBandwidthOnCreate(const std::shared_ptr<base
 
 void HlsMediaPlaylist::RemoveSegmentBandwidthOnDelete(uint64_t segment_number)
 {
+	if (IsSubtitleOnly())
+	{
+		return;
+	}
+
 	auto existing = _segment_bandwidths.find(segment_number);
 	if (existing != _segment_bandwidths.end())
 	{
 		_all_segment_bytes -= existing->second.bytes;
 		_all_segment_duration_us -= existing->second.duration_us;
-		auto bps_it = _all_segment_bps.find(existing->second.bps);
-		if (bps_it != _all_segment_bps.end())
-		{
-			_all_segment_bps.erase(bps_it);
-		}
 		_segment_bandwidths.erase(existing);
 	}
 
@@ -335,12 +393,12 @@ void HlsMediaPlaylist::RemoveSegmentBandwidthOnDelete(uint64_t segment_number)
 
 void HlsMediaPlaylist::RebuildBandwidthCache()
 {
+	const int64_t target_duration_us = static_cast<int64_t>(_config.target_duration) * 1000000LL;
+
 	uint64_t rewind_packed = 0;
-	if (_all_segment_bytes > 0 && _all_segment_duration_us > 0 && _all_segment_bps.empty() == false)
+	if (_all_segment_bytes > 0 && _all_segment_duration_us > 0 && _segment_bandwidths.empty() == false)
 	{
-		uint32_t rewind_avg = ClampBandwidthBps((static_cast<double>(_all_segment_bytes) * 8000000.0) / static_cast<double>(_all_segment_duration_us));
-		uint32_t rewind_peak = std::max(*_all_segment_bps.rbegin(), rewind_avg);
-		rewind_packed = PackBandwidthMetrics(rewind_peak, rewind_avg);
+		rewind_packed = ComputeQualifyingWindowPackedMetrics(_segment_bandwidths.begin(), _segment_bandwidths.end(), target_duration_us);
 	}
 	_cached_rewind_bandwidth.store(rewind_packed, std::memory_order_release);
 
@@ -363,21 +421,10 @@ void HlsMediaPlaylist::RebuildBandwidthCache()
 			}
 		}
 
-		uint32_t live_peak = 0;
-		uint64_t live_bytes = 0;
-		int64_t live_duration_us = 0;
-		for (auto it = _segment_bandwidths.lower_bound(min_live_number); it != _segment_bandwidths.end(); ++it)
-		{
-			live_peak = std::max(live_peak, it->second.bps);
-			live_bytes += it->second.bytes;
-			live_duration_us += it->second.duration_us;
-		}
-
-		if (live_bytes > 0 && live_duration_us > 0)
-		{
-			uint32_t live_avg = ClampBandwidthBps((static_cast<double>(live_bytes) * 8000000.0) / static_cast<double>(live_duration_us));
-			live_packed = PackBandwidthMetrics(std::max(live_peak, live_avg), live_avg);
-		}
+		live_packed = ComputeQualifyingWindowPackedMetrics(
+			_segment_bandwidths.lower_bound(min_live_number),
+			_segment_bandwidths.end(),
+			target_duration_us);
 	}
 	_cached_live_bandwidth.store(live_packed, std::memory_order_release);
 }

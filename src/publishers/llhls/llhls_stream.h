@@ -290,12 +290,20 @@ private:
 	std::mutex _master_playlists_lock;
 	void RefreshMasterPlaylistsTrackBitrates(int32_t track_id, const std::shared_ptr<LLHlsChunklist> &chunklist);
 
+	struct DumpRecordedSegmentEntry
+	{
+		uint64_t bytes = 0;
+		int64_t duration_us = 0;
+	};
+
 	struct DumpRecordedTrackStats
 	{
-		uint32_t peak_segment_bps = 0;
+		int64_t target_duration_us = 0;
+		uint32_t qualifying_peak_bps = 0;
+		uint32_t oversized_peak_bps = 0;
 		uint64_t total_bytes = 0;
 		int64_t total_duration_us = 0;
-		std::set<int64_t> recorded_segments;
+		std::map<int64_t, DumpRecordedSegmentEntry> segments;
 	};
 
 	struct DumpBitrateState

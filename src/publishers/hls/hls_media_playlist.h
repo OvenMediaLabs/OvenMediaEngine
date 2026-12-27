@@ -53,6 +53,8 @@ public:
 	bool HasVideo() const;
 	bool HasAudio() const;
 	bool HasSubtitle() const;
+	bool IsSubtitleOnly() const;
+	size_t GetTargetDuration() const { return _config.target_duration; }
 	std::shared_ptr<const MediaTrack> GetSubtitleTrack() const;
 
 	uint32_t GetBitrates() const;
@@ -81,7 +83,6 @@ private:
 	{
 		uint64_t bytes = 0;
 		int64_t duration_us = 0;
-		uint32_t bps = 0;
 	};
 
 	// Recompute the cached CODECS union. Caller must hold _segments_mutex exclusively.
@@ -118,7 +119,6 @@ private:
 	// Lightweight per-segment size/duration metadata captured at OnSegmentCreated before
 	// DVR disk offload, guarded by _segments_mutex.
 	std::map<uint64_t, SegmentBandwidthEntry> _segment_bandwidths;
-	std::multiset<uint32_t> _all_segment_bps;
 	uint64_t _all_segment_bytes = 0;
 	int64_t _all_segment_duration_us = 0;
 	// Packed (uint64_t(peak_bps) << 32) | avg_bps for O(1) lock-free master playlist reads.

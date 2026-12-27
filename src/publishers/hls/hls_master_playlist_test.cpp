@@ -7,14 +7,18 @@
 //==============================================================================
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <unistd.h>
 
+#include <base/event/command/conclude_live.h>
+#include <base/event/media_event.h>
 #include <base/info/host.h>
 #include <base/info/media_track.h>
 #include <base/info/track_stats.h>
+#include <base/modules/data_format/webvtt/webvtt_frame.h>
 #include <config/config.h>
 #include <modules/bitstream/aac/audio_specific_config.h>
 #include <modules/containers/mpegts/mpegts_packager.h>
@@ -336,6 +340,290 @@ TEST(HlsMasterPlaylistBandwidth, HlsStreamStopFinalizesRecordedMasterWithAllDump
 	uint32_t dumped_peak = parse_bw(dumped_m3u8);
 	EXPECT_LT(live_peak, 500000U) << live_m3u8;
 	EXPECT_GT(dumped_peak, 2000000U) << dumped_m3u8;
+
+	std::error_code ec;
+	std::filesystem::remove_all(dump_dir, ec);
+}
+
+TEST(HlsMasterPlaylistBandwidth, QualifyingWindowPeakIgnoresShortDiscontinuityAndFlushedTailSpikes)
+{
+	// 1. HlsMediaPlaylist with TARGETDURATION=4 (qualifying window: 2.0s..6.0s):
+	// seg 0 = 4.0s @ 1.0 Mbps (500,000 B), seg 1 = short 0.2s marker/discontinuity cut (80,000 B -> 3.2 Mbps individual rate),
+	// seg 2 = 4.0s @ 1.0 Mbps (500,000 B). Qualifying contiguous windows [0..1] and [1..2] are 4.2s @ 580,000 B = 1,104,762 bps.
+	HlsMediaPlaylist::HlsMediaPlaylistConfig media_cfg;
+	media_cfg.target_duration = 4;
+	media_cfg.segment_count = 3;
+	auto media = std::make_shared<HlsMediaPlaylist>("v0", "medialist_0.m3u8", media_cfg);
+	media->SetWallclockOffset(0);
+	media->AddMediaTrackInfo(MakeConfiguredTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, 1000000, 1000000));
+
+	media->OnSegmentCreated(MakeSizedSegment(0, 4000.0, 500000));
+	media->OnSegmentCreated(MakeSizedSegment(1, 200.0, 80000));
+	media->OnSegmentCreated(MakeSizedSegment(2, 4000.0, 500000));
+
+	HlsMasterPlaylist master("playlist.m3u8", {});
+	master.AddMediaPlaylist(media);
+
+	auto live_out = master.ToString(false);
+	EXPECT_NE(live_out.IndexOf("BANDWIDTH=1104762,AVERAGE-BANDWIDTH=1053659"), -1) << live_out.CStr();
+
+	// 2. End-to-end HlsStream recorded dump with ConcludeLive() flushing a short high-rate tail segment (< 0.5 * TARGETDURATION)
+	char dump_dir_tpl[] = "/tmp/ome_hls_dump_qual_XXXXXX";
+	ASSERT_NE(::mkdtemp(dump_dir_tpl), nullptr);
+	const std::filesystem::path dump_dir(dump_dir_tpl);
+
+	char xml_path[] = "/tmp/ome_hls_dump_qual_cfg_XXXXXX";
+	const int fd = ::mkstemp(xml_path);
+	ASSERT_GE(fd, 0);
+	::close(fd);
+	{
+		std::ofstream out(xml_path);
+		out << "<VirtualHost><Name>default</Name><Host><Names><Name>*</Name></Names></Host>"
+			<< "<Applications><Application><Name>app</Name><Type>live</Type>"
+			<< "<Publishers><HLS><SegmentDuration>1</SegmentDuration><SegmentCount>2</SegmentCount>"
+			<< "<Dumps><Dump><Id>hls_qual</Id><Enable>true</Enable><TargetStreamName>stream</TargetStreamName>"
+			<< "<Playlists><Playlist>playlist.m3u8</Playlist></Playlists>"
+			<< "<OutputPath>" << dump_dir.string() << "</OutputPath></Dump></Dumps>"
+			<< "</HLS></Publishers></Application></Applications></VirtualHost>";
+	}
+
+	cfg::vhost::VirtualHost vhost_config;
+	cfg::DataSource data_source(cfg::DataType::Xml, xml_path, cfg::ItemName("VirtualHost"));
+	vhost_config.FromDataSource("VirtualHost", cfg::ItemName("VirtualHost"), data_source);
+	::remove(xml_path);
+	ASSERT_FALSE(vhost_config.GetApplicationList().empty());
+
+	class HlsQualAppInfo : public info::Application
+	{
+	public:
+		HlsQualAppInfo(const info::Host &h, const cfg::vhost::app::Application &a)
+			: info::Application(h, 1, info::VHostAppName("default", "app"), a, false)
+		{
+		}
+	};
+
+	auto host_info = std::make_shared<info::Host>("test-server", "test-server-id", vhost_config);
+	auto app_info = std::make_shared<HlsQualAppInfo>(*host_info, vhost_config.GetApplicationList()[0]);
+	auto app = std::make_shared<HlsApplication>(nullptr, *app_info);
+
+	auto track = std::make_shared<MediaTrack>();
+	track->SetId(1);
+	track->SetMediaType(cmn::MediaType::Audio);
+	track->SetCodecId(cmn::MediaCodecId::Aac);
+	track->SetTimeBase(1, 48000);
+	track->SetSampleRate(48000);
+	track->SetChannelLayout(cmn::AudioChannel::Layout::LayoutStereo);
+	track->SetAudioSamplesPerFrame(1024);
+	const uint8_t asc_bytes[] = {0x11, 0x90};
+	auto asc = std::make_shared<AudioSpecificConfig>();
+	ASSERT_TRUE(asc->Parse(std::make_shared<ov::Data>(asc_bytes, sizeof(asc_bytes))));
+	track->SetDecoderConfigurationRecord(asc);
+
+	info::Stream stream_info(*app_info, StreamSourceType::Ovt);
+	stream_info.SetName("stream");
+	stream_info.AddTrack(track);
+	stream_info.LinkInputStream(std::make_shared<info::Stream>(*app_info, StreamSourceType::Ovt));
+
+	auto stream = HlsStream::Create(app, stream_info, 0);
+	ASSERT_TRUE(stream->EnterStart());
+
+	auto make_adts = [](size_t payload_bytes) {
+		size_t frame_len = 7 + payload_bytes;
+		std::vector<uint8_t> buf(frame_len, 0x55);
+		buf[0] = 0xFF;
+		buf[1] = 0xF1;
+		buf[2] = 0x50;
+		buf[3] = static_cast<uint8_t>(0x80 | ((frame_len >> 11) & 0x03));
+		buf[4] = static_cast<uint8_t>((frame_len >> 3) & 0xFF);
+		buf[5] = static_cast<uint8_t>(((frame_len & 0x07) << 5) | 0x1F);
+		buf[6] = 0xFC;
+		return std::make_shared<ov::Data>(buf.data(), buf.size());
+	};
+
+	int64_t frame_idx = 0;
+	auto send_adts = [&](int count, size_t payload_bytes) {
+		auto data = make_adts(payload_bytes);
+		for (int i = 0; i < count; ++i)
+		{
+			int64_t dts = frame_idx * 1024;
+			stream->SendAudioFrame(std::make_shared<MediaPacket>(
+				cmn::MediaType::Audio, 1, data, dts, dts, 1024,
+				MediaPacketFlag::Key, cmn::BitstreamFormat::AAC_ADTS, cmn::PacketType::RAW));
+			frame_idx++;
+		}
+	};
+
+	// Two ~1.0s segments at ~100 kbps (200 B frames -> 47 * 2 frames = 94 frames, plus 1 trigger frame = 95 frames),
+	// followed by 3 huge 6000 B frames (~64 ms < 0.5s, individual rate > 2.5 Mbps) flushed by ConcludeLive().
+	send_adts(95, 200);
+	send_adts(3, 6000);
+	stream->OnEvent(MediaEvent::BuildEvent(std::make_shared<EventCommandConcludeLive>()));
+	stream->EnterStop(pub::Stream::StopCause::StreamDeleted);
+
+	std::filesystem::path dumped_master_path;
+	for (const auto &entry : std::filesystem::recursive_directory_iterator(dump_dir))
+	{
+		if (entry.is_regular_file() && entry.path().filename() == "playlist.m3u8")
+		{
+			dumped_master_path = entry.path();
+			break;
+		}
+	}
+	ASSERT_FALSE(dumped_master_path.empty());
+
+	std::ifstream in(dumped_master_path);
+	std::string dumped_m3u8((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+	auto pos = dumped_m3u8.find("BANDWIDTH=");
+	ASSERT_NE(pos, std::string::npos) << dumped_m3u8;
+	uint32_t finalized_peak = static_cast<uint32_t>(std::stoul(dumped_m3u8.substr(pos + 10)));
+	// Short 64 ms tail (~2.5 Mbps alone) combines with preceding 1.0s segment (~1.08s in [0.5s, 1.5s]) -> < 400 kbps!
+	EXPECT_LT(finalized_peak, 400000U) << dumped_m3u8;
+
+	std::error_code ec;
+	std::filesystem::remove_all(dump_dir, ec);
+}
+
+TEST(HlsMasterPlaylistBandwidth, SubtitleSegmentDumpsDoNotRewriteRecordedMasterPlaylist)
+{
+	char dump_dir_tpl[] = "/tmp/ome_hls_dump_vtt_XXXXXX";
+	ASSERT_NE(::mkdtemp(dump_dir_tpl), nullptr);
+	const std::filesystem::path dump_dir(dump_dir_tpl);
+
+	char xml_path[] = "/tmp/ome_hls_dump_vtt_cfg_XXXXXX";
+	const int fd = ::mkstemp(xml_path);
+	ASSERT_GE(fd, 0);
+	::close(fd);
+	{
+		std::ofstream out(xml_path);
+		out << "<VirtualHost><Name>default</Name><Host><Names><Name>*</Name></Names></Host>"
+			<< "<Applications><Application><Name>app</Name><Type>live</Type>"
+			<< "<Publishers><HLS><SegmentDuration>1</SegmentDuration><SegmentCount>2</SegmentCount>"
+			<< "<Dumps><Dump><Id>hls_vtt</Id><Enable>true</Enable><TargetStreamName>stream</TargetStreamName>"
+			<< "<Playlists><Playlist>playlist.m3u8</Playlist></Playlists>"
+			<< "<OutputPath>" << dump_dir.string() << "</OutputPath></Dump></Dumps>"
+			<< "</HLS></Publishers></Application></Applications></VirtualHost>";
+	}
+
+	cfg::vhost::VirtualHost vhost_config;
+	cfg::DataSource data_source(cfg::DataType::Xml, xml_path, cfg::ItemName("VirtualHost"));
+	vhost_config.FromDataSource("VirtualHost", cfg::ItemName("VirtualHost"), data_source);
+	::remove(xml_path);
+	ASSERT_FALSE(vhost_config.GetApplicationList().empty());
+
+	class HlsVttAppInfo : public info::Application
+	{
+	public:
+		HlsVttAppInfo(const info::Host &h, const cfg::vhost::app::Application &a)
+			: info::Application(h, 1, info::VHostAppName("default", "app"), a, false)
+		{
+		}
+	};
+
+	auto host_info = std::make_shared<info::Host>("test-server", "test-server-id", vhost_config);
+	auto app_info = std::make_shared<HlsVttAppInfo>(*host_info, vhost_config.GetApplicationList()[0]);
+	auto app = std::make_shared<HlsApplication>(nullptr, *app_info);
+
+	auto audio_track = std::make_shared<MediaTrack>();
+	audio_track->SetId(1);
+	audio_track->SetMediaType(cmn::MediaType::Audio);
+	audio_track->SetCodecId(cmn::MediaCodecId::Aac);
+	audio_track->SetTimeBase(1, 48000);
+	audio_track->SetSampleRate(48000);
+	audio_track->SetChannelLayout(cmn::AudioChannel::Layout::LayoutStereo);
+	audio_track->SetAudioSamplesPerFrame(1024);
+	const uint8_t asc_bytes[] = {0x11, 0x90};
+	auto asc = std::make_shared<AudioSpecificConfig>();
+	ASSERT_TRUE(asc->Parse(std::make_shared<ov::Data>(asc_bytes, sizeof(asc_bytes))));
+	audio_track->SetDecoderConfigurationRecord(asc);
+
+	auto vtt_track = std::make_shared<MediaTrack>();
+	vtt_track->SetId(2);
+	vtt_track->SetMediaType(cmn::MediaType::Subtitle);
+	vtt_track->SetCodecId(cmn::MediaCodecId::WebVTT);
+	vtt_track->SetPublicName("en");
+	vtt_track->SetLanguage("en");
+	vtt_track->SetTimeBase(1, 1000);
+
+	info::Stream stream_info(*app_info, StreamSourceType::Ovt);
+	stream_info.SetName("stream");
+	stream_info.AddTrack(audio_track);
+	stream_info.AddTrack(vtt_track);
+	stream_info.LinkInputStream(std::make_shared<info::Stream>(*app_info, StreamSourceType::Ovt));
+
+	auto stream = HlsStream::Create(app, stream_info, 0);
+	ASSERT_TRUE(stream->EnterStart());
+
+	size_t frame_len = 7 + 200;
+	std::vector<uint8_t> adts_buf(frame_len, 0x55);
+	adts_buf[0] = 0xFF;
+	adts_buf[1] = 0xF1;
+	adts_buf[2] = 0x50;
+	adts_buf[3] = static_cast<uint8_t>(0x80 | ((frame_len >> 11) & 0x03));
+	adts_buf[4] = static_cast<uint8_t>((frame_len >> 3) & 0xFF);
+	adts_buf[5] = static_cast<uint8_t>(((frame_len & 0x07) << 5) | 0x1F);
+	adts_buf[6] = 0xFC;
+	auto adts_data = std::make_shared<ov::Data>(adts_buf.data(), adts_buf.size());
+
+	int64_t frame_idx = 0;
+	auto send_constant_adts = [&](int count) {
+		for (int i = 0; i < count; ++i)
+		{
+			int64_t dts = frame_idx * 1024;
+			stream->SendAudioFrame(std::make_shared<MediaPacket>(
+				cmn::MediaType::Audio, 1, adts_data, dts, dts, 1024,
+				MediaPacketFlag::Key, cmn::BitstreamFormat::AAC_ADTS, cmn::PacketType::RAW));
+			frame_idx++;
+		}
+	};
+
+	// Produce 3 identical 47-frame audio+VTT segments (0, 1, 2) so _ready_to_play is true and audio metrics are steady
+	send_constant_adts(47 * 3 + 1);
+
+	std::filesystem::path dumped_master_path;
+	size_t vtt_count_before = 0;
+	for (const auto &entry : std::filesystem::recursive_directory_iterator(dump_dir))
+	{
+		if (entry.is_regular_file())
+		{
+			if (entry.path().filename() == "playlist.m3u8")
+			{
+				dumped_master_path = entry.path();
+			}
+			else if (entry.path().extension() == ".vtt")
+			{
+				vtt_count_before++;
+			}
+		}
+	}
+	ASSERT_FALSE(dumped_master_path.empty());
+	ASSERT_EQ(vtt_count_before, 3U);
+
+	// Backdate playlist.m3u8 mtime, inject a large WebVTT cue for segment 3 so the .vtt segment size
+	// jumps dramatically while audio segment 3 remains identical in size/duration.
+	const auto sentinel_mtime = std::filesystem::last_write_time(dumped_master_path) - std::chrono::seconds(120);
+	std::filesystem::last_write_time(dumped_master_path, sentinel_mtime);
+
+	std::string long_caption(2048, 'X');
+	auto vtt_frame = WebVTTFrame::Create("en", 3100, 3900, "", long_caption.c_str());
+	stream->SendDataFrame(std::make_shared<MediaPacket>(
+		cmn::MediaType::Data, 2, vtt_frame->Serialize(), 3100, 3100, 0,
+		MediaPacketFlag::NoFlag, cmn::BitstreamFormat::WebVTT, cmn::PacketType::RAW));
+
+	send_constant_adts(47);
+
+	size_t vtt_count_after = 0;
+	for (const auto &entry : std::filesystem::recursive_directory_iterator(dump_dir))
+	{
+		if (entry.is_regular_file() && entry.path().extension() == ".vtt")
+		{
+			vtt_count_after++;
+		}
+	}
+	EXPECT_EQ(vtt_count_after, 4U);
+	// Subtitle segment size change must NOT trigger a master playlist rewrite!
+	EXPECT_EQ(std::filesystem::last_write_time(dumped_master_path), sentinel_mtime);
+
+	stream->EnterStop(pub::Stream::StopCause::StreamDeleted);
 
 	std::error_code ec;
 	std::filesystem::remove_all(dump_dir, ec);

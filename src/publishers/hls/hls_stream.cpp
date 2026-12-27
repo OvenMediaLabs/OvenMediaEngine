@@ -1301,11 +1301,141 @@ std::tuple<HlsStream::RequestResult, std::shared_ptr<const ov::Data>> HlsStream:
 	return std::make_tuple(RequestResult::Success, segment->GetData());
 }
 
+namespace
+{
+	uint32_t ClampDumpBandwidthBps(uint64_t bytes, int64_t duration_us)
+	{
+		if (bytes == 0 || duration_us <= 0)
+		{
+			return 0U;
+		}
+		const double bps = (static_cast<double>(bytes) * 8000000.0) / static_cast<double>(duration_us);
+		if (!std::isfinite(bps) || bps <= 0.0)
+		{
+			return 0U;
+		}
+		if (bps >= static_cast<double>(std::numeric_limits<uint32_t>::max()))
+		{
+			return std::numeric_limits<uint32_t>::max();
+		}
+		return static_cast<uint32_t>(std::llround(bps));
+	}
+
+	template <typename SegmentMap>
+	void RecordOrderedDumpSegmentMetric(
+		SegmentMap &segments,
+		typename SegmentMap::key_type segment_number,
+		uint64_t seg_bytes,
+		int64_t seg_duration_us,
+		int64_t &state_target_duration_us,
+		int64_t target_duration_us,
+		uint64_t &total_bytes,
+		int64_t &total_duration_us,
+		uint32_t &qualifying_peak_bps,
+		uint32_t &oversized_peak_bps)
+	{
+		const bool target_changed = (target_duration_us > 0 && state_target_duration_us != 0 && state_target_duration_us != target_duration_us);
+		if (target_duration_us > 0)
+		{
+			state_target_duration_us = target_duration_us;
+		}
+
+		auto [inserted_it, inserted] = segments.emplace(segment_number, typename SegmentMap::mapped_type{seg_bytes, seg_duration_us});
+		if (!inserted)
+		{
+			return;
+		}
+
+		total_bytes += seg_bytes;
+		total_duration_us += seg_duration_us;
+
+		const int64_t min_window_us = (state_target_duration_us > 0) ? (state_target_duration_us / 2) : 0;
+		const int64_t max_window_us = (state_target_duration_us > 0) ? (state_target_duration_us + min_window_us) : std::numeric_limits<int64_t>::max();
+
+		if (!target_changed && inserted_it == std::prev(segments.end()))
+		{
+			uint64_t window_bytes = 0;
+			int64_t window_duration_us = 0;
+			for (auto cur = inserted_it;; --cur)
+			{
+				window_bytes += cur->second.bytes;
+				window_duration_us += cur->second.duration_us;
+
+				if (cur == inserted_it && window_duration_us > max_window_us)
+				{
+					oversized_peak_bps = std::max(oversized_peak_bps, ClampDumpBandwidthBps(window_bytes, window_duration_us));
+					break;
+				}
+				if (window_duration_us > max_window_us)
+				{
+					break;
+				}
+				if (window_duration_us >= min_window_us)
+				{
+					qualifying_peak_bps = std::max(qualifying_peak_bps, ClampDumpBandwidthBps(window_bytes, window_duration_us));
+				}
+
+				if (cur == segments.begin())
+				{
+					break;
+				}
+			}
+			return;
+		}
+
+		qualifying_peak_bps = 0;
+		oversized_peak_bps = 0;
+		for (auto start_it = segments.begin(); start_it != segments.end(); ++start_it)
+		{
+			uint64_t window_bytes = 0;
+			int64_t window_duration_us = 0;
+			for (auto end_it = start_it; end_it != segments.end(); ++end_it)
+			{
+				window_bytes += end_it->second.bytes;
+				window_duration_us += end_it->second.duration_us;
+
+				if (end_it == start_it && window_duration_us > max_window_us)
+				{
+					oversized_peak_bps = std::max(oversized_peak_bps, ClampDumpBandwidthBps(window_bytes, window_duration_us));
+					break;
+				}
+				if (window_duration_us > max_window_us)
+				{
+					break;
+				}
+				if (window_duration_us >= min_window_us)
+				{
+					qualifying_peak_bps = std::max(qualifying_peak_bps, ClampDumpBandwidthBps(window_bytes, window_duration_us));
+				}
+			}
+		}
+	}
+
+	std::pair<uint32_t, uint32_t> ResolveDumpBandwidthMetrics(
+		uint64_t total_bytes,
+		int64_t total_duration_us,
+		uint32_t qualifying_peak_bps,
+		uint32_t oversized_peak_bps)
+	{
+		if (total_bytes == 0 || total_duration_us <= 0)
+		{
+			return {0U, 0U};
+		}
+		const uint32_t avg_bps = ClampDumpBandwidthBps(total_bytes, total_duration_us);
+		const uint32_t window_peak_bps = (qualifying_peak_bps > 0) ? qualifying_peak_bps : oversized_peak_bps;
+		return {std::max(window_peak_bps, avg_bps), avg_bps};
+	}
+}  // namespace
+
 void HlsStream::InitializeAllDumps()
 {
 	auto dump_configs = _ts_config.GetDumps().GetDumps();
 	// Select the dump setting for this stream.
 	std::lock_guard<std::shared_mutex> lock(_dumps_lock);
+	{
+		std::lock_guard<std::mutex> bw_lock(_dump_bandwidth_lock);
+		_dump_variant_bandwidths.clear();
+	}
 	for (auto dump : dump_configs)
 	{
 		if (dump.IsEnabled() == false)
@@ -1357,18 +1487,6 @@ bool HlsStream::DumpMasterPlaylist(const std::shared_ptr<mdl::Dump> &dump)
 		return false;
 	}
 
-	auto clamp_bps = [](double bps) -> uint32_t {
-		if (!std::isfinite(bps) || bps <= 0.0)
-		{
-			return 0U;
-		}
-		if (bps >= static_cast<double>(std::numeric_limits<uint32_t>::max()))
-		{
-			return std::numeric_limits<uint32_t>::max();
-		}
-		return static_cast<uint32_t>(std::llround(bps));
-	};
-
 	std::map<ov::String, std::pair<uint32_t, uint32_t>> variant_overrides;
 	{
 		std::lock_guard<std::mutex> bw_lock(_dump_bandwidth_lock);
@@ -1377,11 +1495,11 @@ bool HlsStream::DumpMasterPlaylist(const std::shared_ptr<mdl::Dump> &dump)
 		{
 			for (const auto &[variant_name, state] : dump_it->second)
 			{
-				if (state.total_bytes > 0 && state.total_duration_us > 0)
+				auto metrics = ResolveDumpBandwidthMetrics(
+					state.total_bytes, state.total_duration_us, state.qualifying_peak_bps, state.oversized_peak_bps);
+				if (metrics.first > 0)
 				{
-					uint32_t avg_bps = clamp_bps((static_cast<double>(state.total_bytes) * 8000000.0) / static_cast<double>(state.total_duration_us));
-					uint32_t peak_bps = std::max(state.peak_segment_bps, avg_bps);
-					variant_overrides[variant_name] = {peak_bps, avg_bps};
+					variant_overrides[variant_name] = metrics;
 				}
 			}
 		}
@@ -1441,14 +1559,14 @@ void HlsStream::DumpSegmentOfAllItems(const ov::String &packager_id, const uint3
 			if (dump_it != _dump_variant_bandwidths.end())
 			{
 				auto var_it = dump_it->second.find(packager_id);
-				if (var_it != dump_it->second.end() && var_it->second.total_bytes > 0 && var_it->second.total_duration_us > 0)
+				if (var_it != dump_it->second.end())
 				{
-					double raw_avg = (static_cast<double>(var_it->second.total_bytes) * 8000000.0) / static_cast<double>(var_it->second.total_duration_us);
-					uint32_t avg_bps = (std::isfinite(raw_avg) && raw_avg > 0.0)
-										   ? static_cast<uint32_t>(std::min<double>(std::llround(raw_avg), static_cast<double>(std::numeric_limits<uint32_t>::max())))
-										   : 0U;
-					uint32_t peak_bps = std::max(var_it->second.peak_segment_bps, avg_bps);
-					should_refresh = (std::make_pair(peak_bps, avg_bps) != var_it->second.last_published);
+					auto metrics = ResolveDumpBandwidthMetrics(
+						var_it->second.total_bytes,
+						var_it->second.total_duration_us,
+						var_it->second.qualifying_peak_bps,
+						var_it->second.oversized_peak_bps);
+					should_refresh = (metrics.first > 0 && metrics != var_it->second.last_published);
 				}
 			}
 		}
@@ -1536,19 +1654,27 @@ bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::St
 		return false;
 	}
 
-	const uint64_t seg_bytes = segment_data->GetLength();
-	const int64_t seg_duration_us = std::llround(segment->GetDurationMs() * 1000.0);
-	if (seg_bytes > 0 && seg_duration_us > 0)
+	if (!playlist->IsSubtitleOnly())
 	{
-		double raw_bps = (static_cast<double>(seg_bytes) * 8000000.0) / static_cast<double>(seg_duration_us);
-		uint32_t seg_bps = (std::isfinite(raw_bps) && raw_bps > 0.0)
-							   ? static_cast<uint32_t>(std::min<double>(std::llround(raw_bps), static_cast<double>(std::numeric_limits<uint32_t>::max())))
-							   : 0U;
-		std::lock_guard<std::mutex> bw_lock(_dump_bandwidth_lock);
-		auto &state = _dump_variant_bandwidths[dump->GetId()][packager_id];
-		state.peak_segment_bps = std::max(state.peak_segment_bps, seg_bps);
-		state.total_bytes += seg_bytes;
-		state.total_duration_us += seg_duration_us;
+		const uint64_t seg_bytes = segment_data->GetLength();
+		const int64_t seg_duration_us = std::llround(segment->GetDurationMs() * 1000.0);
+		const int64_t target_duration_us = static_cast<int64_t>(playlist->GetTargetDuration()) * 1000000LL;
+		if (seg_bytes > 0 && seg_duration_us > 0)
+		{
+			std::lock_guard<std::mutex> bw_lock(_dump_bandwidth_lock);
+			auto &state = _dump_variant_bandwidths[dump->GetId()][packager_id];
+			RecordOrderedDumpSegmentMetric(
+				state.segments,
+				segment_number,
+				seg_bytes,
+				seg_duration_us,
+				state.target_duration_us,
+				target_duration_us,
+				state.total_bytes,
+				state.total_duration_us,
+				state.qualifying_peak_bps,
+				state.oversized_peak_bps);
+		}
 	}
 
 	return true;

@@ -154,11 +154,20 @@ private:
 	std::map<ov::String, std::shared_ptr<mdl::Dump>> _dumps;
 	std::shared_mutex _dumps_lock;
 
+	struct DumpSegmentBandwidthEntry
+	{
+		uint64_t bytes = 0;
+		int64_t duration_us = 0;
+	};
+
 	struct DumpVariantBandwidthState
 	{
-		uint32_t peak_segment_bps = 0;
+		int64_t target_duration_us = 0;
+		uint32_t qualifying_peak_bps = 0;
+		uint32_t oversized_peak_bps = 0;
 		uint64_t total_bytes = 0;
 		int64_t total_duration_us = 0;
+		std::map<uint32_t, DumpSegmentBandwidthEntry> segments;
 		std::pair<uint32_t, uint32_t> last_published{0U, 0U};
 	};
 	mutable std::mutex _dump_bandwidth_lock;
