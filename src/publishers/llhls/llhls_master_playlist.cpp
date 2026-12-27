@@ -217,6 +217,7 @@ bool LLHlsMasterPlaylist::UpdateTrackSegmentBitrates(int32_t track_id, uint32_t 
 bool LLHlsMasterPlaylist::UpdateTrackSegmentBitrates(int32_t track_id, const TrackWindowBitrates &bitrates)
 {
 	bool should_refresh = false;
+	bool check_framerate = false;
 	{
 		std::lock_guard<std::shared_mutex> lock(_track_meta_guard);
 		if (_referenced_track_ids.find(track_id) == _referenced_track_ids.end())
@@ -237,6 +238,7 @@ bool LLHlsMasterPlaylist::UpdateTrackSegmentBitrates(int32_t track_id, const Tra
 
 		if (_published_cache_generation > 0)
 		{
+			check_framerate = true;
 			const auto &curr = normalized.ForRewind(_default_rewind);
 			TrackBitrateMetrics published{0U, 0U};
 			auto pub_it = _published_track_bitrates.find(track_id);
@@ -264,6 +266,11 @@ bool LLHlsMasterPlaylist::UpdateTrackSegmentBitrates(int32_t track_id, const Tra
 				}
 			}
 		}
+	}
+
+	if (!should_refresh && check_framerate && HasStaleVideoFramerate())
+	{
+		should_refresh = true;
 	}
 
 	if (should_refresh)
@@ -339,11 +346,8 @@ LLHlsMasterPlaylist::ResolvedStreamMetrics LLHlsMasterPlaylist::ResolveStreamMet
 		out.avg_bps = ClampAddUint32(v_avg, max_a_avg);
 		out.peak_bps = std::max(ClampAddUint32(v_peak, max_a_peak), out.avg_bps);
 
-		out.framerate = stream_info._framerate;
-		if (out.framerate <= 0.0 && video_track != nullptr)
-		{
-			out.framerate = video_track->GetFrameRate();
-		}
+		const double live_framerate = (video_track != nullptr) ? video_track->GetFrameRate() : 0.0;
+		out.framerate = (live_framerate > 0.0) ? live_framerate : stream_info._framerate;
 		if (out.framerate <= 0.0)
 		{
 			out.unmeasured_fields++;
@@ -399,6 +403,46 @@ uint32_t LLHlsMasterPlaylist::CountCurrentUnmeasuredFields() const
 		}
 	}
 	return unmeasured;
+}
+
+bool LLHlsMasterPlaylist::HasStaleVideoFramerate() const
+{
+	std::map<int32_t, double> published_fps;
+	{
+		std::shared_lock<std::shared_mutex> meta_lock(_track_meta_guard);
+		published_fps = _published_video_framerates;
+	}
+
+	std::shared_lock<std::shared_mutex> lock(_stream_infos_guard);
+	for (const auto &stream_info : _stream_infos)
+	{
+		if (stream_info == nullptr || stream_info->_media_info == nullptr ||
+			stream_info->_media_info->_type != cmn::MediaType::Video ||
+			stream_info->_media_info->_track == nullptr)
+		{
+			continue;
+		}
+
+		const auto &video_track = stream_info->_media_info->_track;
+		double curr_fps = video_track->GetFrameRate();
+		if (curr_fps <= 0.0)
+		{
+			curr_fps = stream_info->_framerate;
+		}
+
+		double pub_fps = 0.0;
+		auto it = published_fps.find(video_track->GetId());
+		if (it != published_fps.end())
+		{
+			pub_fps = it->second;
+		}
+
+		if (std::abs(curr_fps - pub_fps) >= 0.0005)
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 bool LLHlsMasterPlaylist::AddStreamInfo(const ov::String &video_group_id, int video_index_hint, const ov::String &audio_group_id, const ov::String &subtitle_group_id)
@@ -575,7 +619,8 @@ void LLHlsMasterPlaylist::RefreshDefaultPlaylistCache() const
 		uint64_t snapshot_version = 0;
 		auto seg_bitrates = GetTrackSegmentBitratesSnapshot(&snapshot_version);
 		uint32_t unmeasured_count = 0;
-		ov::String playlist = MakePlaylist("", _default_legacy, _default_rewind, true, &seg_bitrates, &unmeasured_count);
+		std::map<int32_t, double> video_framerates;
+		ov::String playlist = MakePlaylist("", _default_legacy, _default_rewind, true, &seg_bitrates, &unmeasured_count, &video_framerates);
 		auto gzip_data = ov::Zip::CompressGzip(playlist.ToData(false));
 
 		std::lock_guard<std::shared_mutex> cache_lock(_cache_guard);
@@ -589,7 +634,8 @@ void LLHlsMasterPlaylist::RefreshDefaultPlaylistCache() const
 
 		if (_published_cache_generation > 0 &&
 			snapshot_version == _published_metrics_version &&
-			unmeasured_count > _cached_unmeasured_count)
+			unmeasured_count > _cached_unmeasured_count &&
+			video_framerates == _published_video_framerates)
 		{
 			break;
 		}
@@ -598,6 +644,7 @@ void LLHlsMasterPlaylist::RefreshDefaultPlaylistCache() const
 		_cached_default_playlist_gzip = std::move(gzip_data);
 		_cached_unmeasured_count = unmeasured_count;
 		_published_track_bitrates = std::move(seg_bitrates);
+		_published_video_framerates = std::move(video_framerates);
 		_published_metrics_version = snapshot_version;
 		_published_cache_generation++;
 		break;
@@ -620,7 +667,8 @@ ov::String LLHlsMasterPlaylist::MakePlaylist(
 	bool rewind,
 	bool include_path,
 	const std::map<int32_t, TrackWindowBitrates> *seg_bitrates_override,
-	uint32_t *out_unmeasured_count) const
+	uint32_t *out_unmeasured_count,
+	std::map<int32_t, double> *out_video_framerates) const
 {
 	ov::String playlist(10240);
 
@@ -760,6 +808,10 @@ ov::String LLHlsMasterPlaylist::MakePlaylist(
 		// If variant_info is video, output RESOLUTION, FRAME-RATE
 		if (stream_info->_media_info->_type == cmn::MediaType::Video)
 		{
+			if (out_video_framerates != nullptr && stream_info->_media_info->_track != nullptr)
+			{
+				(*out_video_framerates)[stream_info->_media_info->_track->GetId()] = metrics.framerate;
+			}
 			playlist.AppendFormat(",RESOLUTION=%dx%d", stream_info->_width, stream_info->_height);
 			// https://datatracker.ietf.org/doc/html/draft-pantos-hls-rfc8216bis#section-4.4.6.2
 			// The value is a decimal-floating-point describing the maximum frame
@@ -856,7 +908,7 @@ ov::String LLHlsMasterPlaylist::ToString(const ov::String &chunk_query_string, b
 
 		if (has_cache)
 		{
-			if (cached_unmeasured > 0 && CountCurrentUnmeasuredFields() < cached_unmeasured)
+			if ((cached_unmeasured > 0 && CountCurrentUnmeasuredFields() < cached_unmeasured) || HasStaleVideoFramerate())
 			{
 				RefreshDefaultPlaylistCache();
 				std::shared_lock<std::shared_mutex> lock(_cache_guard);
@@ -886,7 +938,7 @@ std::shared_ptr<const ov::Data> LLHlsMasterPlaylist::ToGzipData(const ov::String
 
 		if (cached_gzip != nullptr)
 		{
-			if (cached_unmeasured > 0 && CountCurrentUnmeasuredFields() < cached_unmeasured)
+			if ((cached_unmeasured > 0 && CountCurrentUnmeasuredFields() < cached_unmeasured) || HasStaleVideoFramerate())
 			{
 				RefreshDefaultPlaylistCache();
 				std::shared_lock<std::shared_mutex> lock(_cache_guard);

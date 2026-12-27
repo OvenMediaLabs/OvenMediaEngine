@@ -528,6 +528,8 @@ std::tuple<bool, ov::String> HlsStream::ConcludeLive()
 		playlist->SetEndList();
 	}
 
+	DumpMasterPlaylistOfAllItems();
+
 	return {true, ""};
 }
 
@@ -1425,6 +1427,33 @@ namespace
 		const uint32_t window_peak_bps = (qualifying_peak_bps > 0) ? qualifying_peak_bps : oversized_peak_bps;
 		return {std::max(window_peak_bps, avg_bps), avg_bps};
 	}
+
+	bool ShouldRefreshLiveDumpBandwidth(
+		const std::pair<uint32_t, uint32_t> &current,
+		const std::pair<uint32_t, uint32_t> &published)
+	{
+		if (current.first == 0)
+		{
+			return false;
+		}
+		if (published.first == 0 || current.first > published.first)
+		{
+			return true;
+		}
+		const uint64_t peak_diff = published.first - current.first;
+		if (peak_diff * 10 > static_cast<uint64_t>(published.first))
+		{
+			return true;
+		}
+		if (current.second > 0 && published.second == 0)
+		{
+			return true;
+		}
+		const uint64_t avg_diff = (current.second >= published.second)
+									  ? (current.second - published.second)
+									  : (published.second - current.second);
+		return (published.second > 0) && (avg_diff * 10 > static_cast<uint64_t>(published.second));
+	}
 }  // namespace
 
 void HlsStream::InitializeAllDumps()
@@ -1566,7 +1595,7 @@ void HlsStream::DumpSegmentOfAllItems(const ov::String &packager_id, const uint3
 						var_it->second.total_duration_us,
 						var_it->second.qualifying_peak_bps,
 						var_it->second.oversized_peak_bps);
-					should_refresh = (metrics.first > 0 && metrics != var_it->second.last_published);
+					should_refresh = ShouldRefreshLiveDumpBandwidth(metrics, var_it->second.last_published);
 				}
 			}
 		}

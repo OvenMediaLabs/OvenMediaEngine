@@ -481,18 +481,71 @@ std::tuple<bool, ov::String> LLHlsStream::ConcludeLive()
 	_concluded = true;
 
 	// Flush all packagers
-	for (auto &it : _packager_map)
+	std::map<int32_t, std::shared_ptr<bmff::FMP4Packager>> packager_map;
+	{
+		std::shared_lock<std::shared_mutex> packager_lock(_packager_map_lock);
+		packager_map = _packager_map;
+	}
+	for (auto &it : packager_map)
 	{
 		auto packager = it.second;
-		packager->Flush();
+		if (packager != nullptr)
+		{
+			packager->Flush();
+		}
 	}
 
 	// Append #EXT-X-ENDLIST all chunklists
-	for (auto &it : _chunklist_map)
+	std::map<int32_t, std::shared_ptr<LLHlsChunklist>> chunklist_map;
+	{
+		std::shared_lock<std::shared_mutex> chunklist_lock(_chunklist_map_lock);
+		chunklist_map = _chunklist_map;
+	}
+	for (auto &it : chunklist_map)
 	{
 		auto chunklist_writer = it.second;
-		chunklist_writer->SetEndList();
+		if (chunklist_writer != nullptr)
+		{
+			chunklist_writer->SetEndList();
+		}
 	}
+
+	// Refresh cached master playlists with exact finalized-DVR segment metrics
+	// (bypassing live 10% hysteresis now that _end_list promoted chunklists to VOD).
+	std::vector<std::shared_ptr<LLHlsMasterPlaylist>> master_playlists;
+	{
+		std::lock_guard<std::mutex> guard(_master_playlists_lock);
+		for (const auto &[name, mp] : _master_playlists)
+		{
+			if (mp != nullptr)
+			{
+				master_playlists.push_back(mp);
+			}
+		}
+	}
+	for (const auto &mp : master_playlists)
+	{
+		bool updated = false;
+		for (const auto &[track_id, chunklist_writer] : chunklist_map)
+		{
+			if (chunklist_writer == nullptr || !mp->HasTrack(track_id))
+			{
+				continue;
+			}
+			auto windows = chunklist_writer->GetWindowSegmentBitrates();
+			LLHlsMasterPlaylist::TrackWindowBitrates metrics;
+			metrics.live = {windows.live.first, windows.live.second};
+			metrics.rewind = {windows.rewind.first, windows.rewind.second};
+			mp->SetTrackSegmentBitrates(track_id, metrics);
+			updated = true;
+		}
+		if (updated)
+		{
+			mp->UpdateCacheForDefaultPlaylist();
+		}
+	}
+
+	DumpMasterPlaylistsOfAllItems();
 
 	return {true, ""};
 }
@@ -1111,7 +1164,26 @@ bool LLHlsStream::ShouldRefreshDumpMasterPlaylist(
 		return false;
 	}
 
-	return (recorded.peak_bps != published.peak_bps) || (recorded.avg_bps != published.avg_bps);
+	if (published.peak_bps == 0 || recorded.peak_bps > published.peak_bps)
+	{
+		return true;
+	}
+
+	const uint64_t peak_diff = published.peak_bps - recorded.peak_bps;
+	if (peak_diff * 10 > static_cast<uint64_t>(published.peak_bps))
+	{
+		return true;
+	}
+
+	if (recorded.avg_bps > 0 && published.avg_bps == 0)
+	{
+		return true;
+	}
+
+	const uint64_t avg_diff = (recorded.avg_bps >= published.avg_bps)
+								  ? (recorded.avg_bps - published.avg_bps)
+								  : (published.avg_bps - recorded.avg_bps);
+	return (published.avg_bps > 0) && (avg_diff * 10 > static_cast<uint64_t>(published.avg_bps));
 }
 
 void LLHlsStream::DumpMasterPlaylistsOfAllItems()

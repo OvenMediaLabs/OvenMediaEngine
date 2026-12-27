@@ -410,25 +410,25 @@ TEST(LLHlsMasterPlaylistBandwidth, DumpRecordingUpdatesMasterBandwidthWithoutHtt
 	EXPECT_GT(dump2_avg_second, dump2_avg_first);
 	EXPECT_LT(dump2_avg_second - dump2_avg_first, dump2_avg_first / 10);
 
-	// Feed two 72 B/frame segments so the buffered 92 B tail flushes and a ~5% (<10%) downward
-	// average shift is also written to dump2/llhls.m3u8 immediately.
+	// Feed two 72 B/frame segments so the buffered 92 B tail flushes (~5% <10% downward average shift).
+	// During ongoing live dumping, <=10% average jitter avoids rewriting master playlists on every segment
+	// under exclusive _dumps_lock; StopDump() then forces the exact finalized VOD master rewrite.
 	send_frames(110, 72);
 	std::string dump1_later_m3u8 = read_file_text(dump_dir_1 / "llhls.m3u8");
 	std::string dump2_m3u8 = read_file_text(dump_dir_2 / "llhls.m3u8");
 	uint32_t dump1_peak_later = parse_bandwidth(dump1_later_m3u8);
 	uint32_t dump2_peak = parse_bandwidth(dump2_m3u8);
-	uint32_t dump2_avg_third = parse_avg_bandwidth(dump2_m3u8);
+	uint32_t dump2_avg_live = parse_avg_bandwidth(dump2_m3u8);
 
 	// dump1 still lists segment 0 in _old_segments, so its BANDWIDTH retains the >=3 Mbps peak;
-	// dump2 started after segment 0, reflects <500 kbps, and updated AVERAGE-BANDWIDTH on <10% up and down shifts.
+	// dump2 started after segment 0, reflects <500 kbps, and skips live disk rewrite on ~5% (<10%) jitter.
 	EXPECT_GE(dump1_peak_later, dump1_peak_early) << dump1_later_m3u8;
 	EXPECT_GT(dump2_peak, 0U) << dump2_m3u8;
 	EXPECT_LT(dump2_peak, 500000U) << dump2_m3u8;
-	EXPECT_LT(dump2_avg_third, dump2_avg_second) << dump2_m3u8;
-	EXPECT_LT(dump2_avg_second - dump2_avg_third, dump2_avg_second / 10) << dump2_m3u8;
+	EXPECT_EQ(dump2_avg_live, dump2_avg_second) << dump2_m3u8;
 
-	// Stop dump2 individually, then feed another ~4 Mbps segment (completed in chunklist and
-	// saved to dump1, never saved to dump2); dump2's finalized master must stay <500 kbps.
+	// Stop dump2 individually (forcing exact finalized AVERAGE-BANDWIDTH), then feed another ~4 Mbps segment
+	// (completed in chunklist and saved to dump1, never saved to dump2); dump2's finalized master must stay <500 kbps.
 	auto stop_dump2 = std::make_shared<info::Dump>();
 	stop_dump2->SetId("dump2");
 	auto [stop2_ok, stop2_err] = stream->StopDump(stop_dump2);
@@ -440,7 +440,10 @@ TEST(LLHlsMasterPlaylistBandwidth, DumpRecordingUpdatesMasterBandwidthWithoutHtt
 	stream->StopDump(stop_all);
 
 	std::string dump2_final_m3u8 = read_file_text(dump_dir_2 / "llhls.m3u8");
+	uint32_t dump2_avg_final = parse_avg_bandwidth(dump2_final_m3u8);
 	EXPECT_LT(parse_bandwidth(dump2_final_m3u8), 500000U) << dump2_final_m3u8;
+	EXPECT_LT(dump2_avg_final, dump2_avg_second) << dump2_final_m3u8;
+	EXPECT_LT(dump2_avg_second - dump2_avg_final, dump2_avg_second / 10) << dump2_final_m3u8;
 
 	stream->EnterStop(pub::Stream::StopCause::StreamDeleted);
 
@@ -674,4 +677,49 @@ TEST(LLHlsMasterPlaylistBandwidth, QualifyingWindowIgnoresShortDiscontinuityAndF
 	std::error_code ec;
 	std::filesystem::remove_all(bad_dir, ec);
 	std::filesystem::remove_all(retry_dir, ec);
+}
+
+TEST(LLHlsMasterPlaylistBandwidth, RefreshesStaleMeasuredFramerateAndFinalizedDvrWindowBitrates)
+{
+	// 1. Video track starts with an early non-zero measured framerate (15.0 fps) at AddStreamInfo() time
+	// (so cached_unmeasured == 0 from the start), then settles to 60.0 fps; cached master must update!
+	auto video = MakeBypassTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, "v0", 2000000, 0.0);
+	video->GetStats()->SetFrameRateByMeasured(15.0);
+	auto v_group = std::make_shared<MediaTrackGroup>("v0");
+	v_group->AddTrack(video);
+
+	LLHlsMasterPlaylist master;
+	master.SetDefaultOptions(false, true);
+	master.SetChunkPath("/app/stream/");
+	master.SetTrackCodecs(1, "avc1.640028");
+	ASSERT_TRUE(master.AddMediaCandidateGroup(v_group, [](const auto &) { return "chunklist_0_video.m3u8"; }));
+	ASSERT_TRUE(master.AddStreamInfo("v0", 0, "", ""));
+	master.UpdateCacheForDefaultPlaylist();
+
+	auto early_out = master.ToString("", false, true, true);
+	EXPECT_NE(early_out.IndexOf("FRAME-RATE=15.000"), -1) << early_out.CStr();
+
+	video->GetStats()->SetFrameRateByMeasured(60.0);
+	auto settled_out = master.ToString("", false, true, true);
+	EXPECT_NE(settled_out.IndexOf("FRAME-RATE=60.000"), -1) << settled_out.CStr();
+
+	// 2. Finalized DVR chunklist (SetEndList): non-rewind chunklist promotes to VOD and lists all retained
+	// DVR segments from _segments.begin(), so GetWindowSegmentBitrates().live must match rewind.
+	LLHlsChunklist chunklist("chunklist_0_video.m3u8", video, 2, 6, 1.0, "init.m4s", true);
+	chunklist.CreateSegmentInfo(LLHlsChunklist::SegmentInfo(0, "seg_0.m4s"));
+	chunklist.AppendPartialSegmentInfo(0, LLHlsChunklist::SegmentInfo(0, 0, 6.0, 3000000, "p0.m4s", "p1.m4s", true, true));
+	for (uint32_t seq = 1; seq <= 3; ++seq)
+	{
+		chunklist.CreateSegmentInfo(LLHlsChunklist::SegmentInfo(seq, ov::String::FormatString("seg_%u.m4s", seq)));
+		chunklist.AppendPartialSegmentInfo(seq, LLHlsChunklist::SegmentInfo(0, seq * 6000, 6.0, 750000, "p.m4s", "p_next.m4s", true, true));
+	}
+
+	EXPECT_EQ(chunklist.GetWindowSegmentBitrates().live.first, 1000000U);
+	chunklist.SetEndList();
+	auto non_rewind_vod = chunklist.ToString("", false, false, false);
+	EXPECT_NE(non_rewind_vod.IndexOf("seg_0.m4s"), -1) << non_rewind_vod.CStr();
+	EXPECT_NE(non_rewind_vod.IndexOf("#EXT-X-ENDLIST"), -1) << non_rewind_vod.CStr();
+	auto finalized_windows = chunklist.GetWindowSegmentBitrates();
+	EXPECT_EQ(finalized_windows.live.first, 4000000U);
+	EXPECT_EQ(finalized_windows.live.second, 1750000U);
 }

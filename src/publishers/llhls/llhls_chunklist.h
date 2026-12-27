@@ -418,7 +418,9 @@ public:
 		const int64_t target_duration_us = static_cast<int64_t>(GetTargetDuration()) * 1000000LL;
 		WindowBitrates out;
 		out.rewind = ComputeQualifyingWindowBitrates(rewind_entries, target_duration_us);
-		out.live = ComputeQualifyingWindowBitrates(live_entries, target_duration_us);
+		// Once _end_list is set (ConcludeLive), MakeChunklist promotes non-rewind playlists
+		// to VOD and lists all retained segments from _segments.begin().
+		out.live = _end_list ? out.rewind : ComputeQualifyingWindowBitrates(live_entries, target_duration_us);
 		return out;
 	}
 

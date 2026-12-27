@@ -158,6 +158,7 @@ private:
 	std::map<int32_t, TrackWindowBitrates> GetTrackSegmentBitratesSnapshot(uint64_t *out_version = nullptr) const;
 	static ResolvedStreamMetrics ResolveStreamMetrics(const StreamInfo &stream_info, const std::map<int32_t, TrackWindowBitrates> &seg_bitrates, bool rewind);
 	uint32_t CountCurrentUnmeasuredFields() const;
+	bool HasStaleVideoFramerate() const;
 	void RefreshDefaultPlaylistCache() const;
 
 	// Track ID : codecs / segment bitrates / referenced track IDs.
@@ -167,6 +168,7 @@ private:
 	std::map<int32_t, TrackWindowBitrates> _track_segment_bitrates;
 	uint64_t _metrics_version = 0;
 	mutable std::map<int32_t, TrackWindowBitrates> _published_track_bitrates;
+	mutable std::map<int32_t, double> _published_video_framerates;
 	mutable uint64_t _published_metrics_version = 0;
 	mutable uint64_t _published_cache_generation = 0;
 	mutable std::shared_mutex _track_meta_guard;
@@ -195,6 +197,7 @@ private:
 		bool rewind,
 		bool include_path = true,
 		const std::map<int32_t, TrackWindowBitrates> *seg_bitrates_override = nullptr,
-		uint32_t *out_unmeasured_count = nullptr) const;
+		uint32_t *out_unmeasured_count = nullptr,
+		std::map<int32_t, double> *out_video_framerates = nullptr) const;
 	ov::String MakeSessionKey() const;
 };
