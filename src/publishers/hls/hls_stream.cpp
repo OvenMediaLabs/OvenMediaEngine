@@ -1356,20 +1356,60 @@ bool HlsStream::DumpMasterPlaylist(const std::shared_ptr<mdl::Dump> &dump)
 		return false;
 	}
 
+	auto clamp_bps = [](double bps) -> uint32_t {
+		if (!std::isfinite(bps) || bps <= 0.0)
+		{
+			return 0U;
+		}
+		if (bps >= static_cast<double>(std::numeric_limits<uint32_t>::max()))
+		{
+			return std::numeric_limits<uint32_t>::max();
+		}
+		return static_cast<uint32_t>(std::llround(bps));
+	};
+
+	std::map<ov::String, std::pair<uint32_t, uint32_t>> variant_overrides;
+	{
+		std::lock_guard<std::mutex> bw_lock(_dump_bandwidth_lock);
+		auto dump_it = _dump_variant_bandwidths.find(dump->GetId());
+		if (dump_it != _dump_variant_bandwidths.end())
+		{
+			for (const auto &[variant_name, state] : dump_it->second)
+			{
+				if (state.total_bytes > 0 && state.total_duration_us > 0)
+				{
+					uint32_t avg_bps = clamp_bps((static_cast<double>(state.total_bytes) * 8000000.0) / static_cast<double>(state.total_duration_us));
+					uint32_t peak_bps = std::max(state.peak_segment_bps, avg_bps);
+					variant_overrides[variant_name] = {peak_bps, avg_bps};
+				}
+			}
+		}
+	}
+
 	for (const auto &playlist_name : dump->GetPlaylists())
 	{
 		auto file_name_without_ext = playlist_name.Substring(0, playlist_name.IndexOfRev('.'));
-		auto [result, data] = GetMasterPlaylistData(file_name_without_ext, false);
-		if (result == RequestResult::NotFound)
+		auto master_playlist = GetMasterPlaylist(file_name_without_ext);
+		if (master_playlist == nullptr)
 		{
 			logtw("Could not get master playlist(%s) for dump", playlist_name.CStr());
 			return false;
 		}
 
-		if (!DumpData(dump, playlist_name, data))
+		auto data = master_playlist->ToString(false, &variant_overrides).ToData(false);
+		if (data == nullptr || !DumpData(dump, playlist_name, data))
 		{
 			logtw("Could not dump master playlist(%s)", playlist_name.CStr());
 			return false;
+		}
+	}
+
+	{
+		std::lock_guard<std::mutex> bw_lock(_dump_bandwidth_lock);
+		auto &variant_map = _dump_variant_bandwidths[dump->GetId()];
+		for (const auto &[variant_name, metrics] : variant_overrides)
+		{
+			variant_map[variant_name].last_published = metrics;
 		}
 	}
 
@@ -1391,6 +1431,33 @@ void HlsStream::DumpSegmentOfAllItems(const ov::String &packager_id, const uint3
 		{
 			dump->SetEnabled(false);
 			continue;
+		}
+
+		if (_ready_to_play)
+		{
+			bool should_refresh = false;
+			{
+				std::lock_guard<std::mutex> bw_lock(_dump_bandwidth_lock);
+				auto dump_it = _dump_variant_bandwidths.find(dump->GetId());
+				if (dump_it != _dump_variant_bandwidths.end())
+				{
+					auto var_it = dump_it->second.find(packager_id);
+					if (var_it != dump_it->second.end() && var_it->second.total_bytes > 0 && var_it->second.total_duration_us > 0)
+					{
+						double raw_avg = (static_cast<double>(var_it->second.total_bytes) * 8000000.0) / static_cast<double>(var_it->second.total_duration_us);
+						uint32_t avg_bps = (std::isfinite(raw_avg) && raw_avg > 0.0)
+											   ? static_cast<uint32_t>(std::min<double>(std::llround(raw_avg), static_cast<double>(std::numeric_limits<uint32_t>::max())))
+											   : 0U;
+						uint32_t peak_bps = std::max(var_it->second.peak_segment_bps, avg_bps);
+						should_refresh = (std::make_pair(peak_bps, avg_bps) != var_it->second.last_published);
+					}
+				}
+			}
+
+			if (should_refresh)
+			{
+				DumpMasterPlaylist(dump);
+			}
 		}
 	}
 }
@@ -1471,6 +1538,21 @@ bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::St
 		return false;
 	}
 
+	const uint64_t seg_bytes = segment_data->GetLength();
+	const int64_t seg_duration_us = std::llround(segment->GetDurationMs() * 1000.0);
+	if (seg_bytes > 0 && seg_duration_us > 0)
+	{
+		double raw_bps = (static_cast<double>(seg_bytes) * 8000000.0) / static_cast<double>(seg_duration_us);
+		uint32_t seg_bps = (std::isfinite(raw_bps) && raw_bps > 0.0)
+							   ? static_cast<uint32_t>(std::min<double>(std::llround(raw_bps), static_cast<double>(std::numeric_limits<uint32_t>::max())))
+							   : 0U;
+		std::lock_guard<std::mutex> bw_lock(_dump_bandwidth_lock);
+		auto &state = _dump_variant_bandwidths[dump->GetId()][packager_id];
+		state.peak_segment_bps = std::max(state.peak_segment_bps, seg_bps);
+		state.total_bytes += seg_bytes;
+		state.total_duration_us += seg_duration_us;
+	}
+
 	return true;
 }
 
@@ -1502,6 +1584,11 @@ void HlsStream::StopDump(const std::shared_ptr<mdl::Dump> &dump)
 	DumpMasterPlaylist(dump);
 
 	dump->CompleteDump();
+
+	{
+		std::lock_guard<std::mutex> bw_lock(_dump_bandwidth_lock);
+		_dump_variant_bandwidths.erase(dump->GetId());
+	}
 }
 
 bool HlsStream::AddVttPackager(const std::shared_ptr<const MediaTrack> &track)

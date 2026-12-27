@@ -154,6 +154,16 @@ private:
 	std::map<ov::String, std::shared_ptr<mdl::Dump>> _dumps;
 	std::shared_mutex _dumps_lock;
 
+	struct DumpVariantBandwidthState
+	{
+		uint32_t peak_segment_bps = 0;
+		uint64_t total_bytes = 0;
+		int64_t total_duration_us = 0;
+		std::pair<uint32_t, uint32_t> last_published{0U, 0U};
+	};
+	mutable std::mutex _dump_bandwidth_lock;
+	std::map<ov::String, std::map<ov::String, DumpVariantBandwidthState>> _dump_variant_bandwidths;
+
 	bool _ready_to_play = false; // true if the stream is ready to play, all playlists are ready and have enough segments
 
 	bool CreateOriginSessionPool();

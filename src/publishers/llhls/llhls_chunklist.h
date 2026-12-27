@@ -506,7 +506,7 @@ private:
 
 	bool SaveOldSegmentInfo(std::shared_ptr<SegmentInfo> &segment_info);
 
-	ov::String MakeChunklist(const ov::String &query_string, bool skip, bool legacy, bool rewind, bool vod = false, uint32_t vod_start_segment_number = 0) const;
+	ov::String MakeChunklist(const ov::String &query_string, bool skip, bool legacy, bool rewind, bool vod = false, uint32_t vod_start_segment_number = 0, uint64_t *out_cache_version = nullptr) const;
 
 	// EXT-X-KEY tag for the given content version, empty when that version carries
 	// no key (unencrypted, or unknown version)
@@ -568,6 +568,8 @@ private:
 	mutable std::shared_mutex _renditions_guard;
 
 	ov::String _cached_default_chunklist;
+	uint64_t _chunklist_cache_version = 0;
+	uint64_t _applied_chunklist_cache_version = 0;
 	mutable std::shared_mutex _cached_default_chunklist_guard;
 
 	std::shared_ptr<ov::Data> _cached_default_chunklist_gzip;

@@ -389,18 +389,43 @@ TEST(LLHlsMasterPlaylistBandwidth, DumpRecordingUpdatesMasterBandwidthWithoutHtt
 	auto [ok2, err2] = stream->StartDump(dump2);
 	ASSERT_TRUE(ok2) << err2.CStr();
 
-	send_frames(60, 64);
+	auto parse_avg_bandwidth = [](const std::string &m3u8) -> uint32_t {
+		auto pos = m3u8.find("AVERAGE-BANDWIDTH=");
+		if (pos == std::string::npos)
+		{
+			return 0;
+		}
+		return static_cast<uint32_t>(std::stoul(m3u8.substr(pos + 18)));
+	};
 
+	// Segment 8 completes with the earlier 64 B frames (~38.1 kbps), then segment 9 completes
+	// with 92 B frames (~44.9 kbps), shifting cumulative VOD average by +8.9% (<10%) to ~41.5 kbps,
+	// and segment 10 with 60 B frames shifts cumulative VOD average down by ~4% (<10%).
+	send_frames(52, 92);
+	uint32_t dump2_avg_first = parse_avg_bandwidth(read_file_text(dump_dir_2 / "llhls.m3u8"));
+	ASSERT_GT(dump2_avg_first, 0U);
+
+	send_frames(52, 92);
+	uint32_t dump2_avg_second = parse_avg_bandwidth(read_file_text(dump_dir_2 / "llhls.m3u8"));
+	EXPECT_GT(dump2_avg_second, dump2_avg_first);
+	EXPECT_LT(dump2_avg_second - dump2_avg_first, dump2_avg_first / 10);
+
+	// Feed two 72 B/frame segments so the buffered 92 B tail flushes and a ~5% (<10%) downward
+	// average shift is also written to dump2/llhls.m3u8 immediately.
+	send_frames(110, 72);
 	std::string dump1_later_m3u8 = read_file_text(dump_dir_1 / "llhls.m3u8");
 	std::string dump2_m3u8 = read_file_text(dump_dir_2 / "llhls.m3u8");
 	uint32_t dump1_peak_later = parse_bandwidth(dump1_later_m3u8);
 	uint32_t dump2_peak = parse_bandwidth(dump2_m3u8);
+	uint32_t dump2_avg_third = parse_avg_bandwidth(dump2_m3u8);
 
 	// dump1 still lists segment 0 in _old_segments, so its BANDWIDTH retains the >=3 Mbps peak;
-	// dump2 started after segment 0 and only records the low-bitrate segments (<500 kbps).
+	// dump2 started after segment 0, reflects <500 kbps, and updated AVERAGE-BANDWIDTH on <10% up and down shifts.
 	EXPECT_GE(dump1_peak_later, dump1_peak_early) << dump1_later_m3u8;
 	EXPECT_GT(dump2_peak, 0U) << dump2_m3u8;
 	EXPECT_LT(dump2_peak, 500000U) << dump2_m3u8;
+	EXPECT_LT(dump2_avg_third, dump2_avg_second) << dump2_m3u8;
+	EXPECT_LT(dump2_avg_second - dump2_avg_third, dump2_avg_second / 10) << dump2_m3u8;
 
 	auto stop_all = std::make_shared<info::Dump>();
 	stream->StopDump(stop_all);

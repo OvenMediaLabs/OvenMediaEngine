@@ -159,3 +159,33 @@ TEST(HlsMasterPlaylistBandwidth, OffloadedDvrSegmentPreservesByteLengthWithoutLo
 	auto after_delete = master.ToString(true);
 	EXPECT_NE(after_delete.IndexOf("BANDWIDTH=2000000,AVERAGE-BANDWIDTH=2000000"), -1) << after_delete.CStr();
 }
+
+TEST(HlsMasterPlaylistBandwidth, RecordedMasterUsesPerDumpMetricsAfterPeakSegmentLeavesLiveWindow)
+{
+	HlsMediaPlaylist::HlsMediaPlaylistConfig media_cfg;
+	media_cfg.segment_count = 2;
+	auto media = std::make_shared<HlsMediaPlaylist>("v0", "medialist_0.m3u8", media_cfg);
+	media->SetWallclockOffset(0);
+	media->AddMediaTrackInfo(MakeConfiguredTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, 1000000, 1000000));
+
+	// Segment 0 was 4,000,000 bps (2,000,000 B / 4s), then scrolled out while segments 1..3 run at 1,000,000 bps (500,000 B / 4s)
+	auto seg_0 = MakeSizedSegment(0, 4000.0, 2000000);
+	media->OnSegmentCreated(seg_0);
+	media->OnSegmentCreated(MakeSizedSegment(1, 4000.0, 500000));
+	media->OnSegmentCreated(MakeSizedSegment(2, 4000.0, 500000));
+	media->OnSegmentCreated(MakeSizedSegment(3, 4000.0, 500000));
+	ASSERT_TRUE(media->OnSegmentDeleted(seg_0));
+
+	HlsMasterPlaylist master("playlist.m3u8", {});
+	master.AddMediaPlaylist(media);
+
+	// Live master reports 1,000,000 bps
+	auto live_out = master.ToString(false);
+	EXPECT_NE(live_out.IndexOf("BANDWIDTH=1000000,AVERAGE-BANDWIDTH=1000000"), -1) << live_out.CStr();
+
+	// Recorded VOD dump master carrying cumulative dump metrics across segs 0..3 (peak 4,000,000, avg 1,750,000)
+	std::map<ov::String, std::pair<uint32_t, uint32_t>> dump_overrides;
+	dump_overrides["v0"] = {4000000U, 1750000U};
+	auto dump_out = master.ToString(false, &dump_overrides);
+	EXPECT_NE(dump_out.IndexOf("BANDWIDTH=4000000,AVERAGE-BANDWIDTH=1750000"), -1) << dump_out.CStr();
+}

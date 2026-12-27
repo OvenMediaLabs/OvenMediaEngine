@@ -60,6 +60,8 @@ public:
 	// Consistent {peak_bps, avg_bps} snapshot across the listed segment window
 	// (falling back to track bitrates before packaged segments exist)
 	std::pair<uint32_t, uint32_t> GetBandwidthMetrics(bool rewind = true) const;
+	// Track configured/measured {peak_bps, avg_bps} fallback without segment metrics
+	std::pair<uint32_t, uint32_t> GetTrackBandwidthMetrics() const;
 	bool GetResolution(uint32_t &width, uint32_t &height) const;
 	// <width>x<height>
 	ov::String GetResolutionString() const;

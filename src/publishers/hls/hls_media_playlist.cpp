@@ -391,6 +391,11 @@ std::pair<uint32_t, uint32_t> HlsMediaPlaylist::GetBandwidthMetrics(bool rewind)
 		return cached;
 	}
 
+	return GetTrackBandwidthMetrics();
+}
+
+std::pair<uint32_t, uint32_t> HlsMediaPlaylist::GetTrackBandwidthMetrics() const
+{
 	uint64_t avg_sum = 0;
 	uint64_t peak_sum = 0;
 	{

@@ -40,7 +40,7 @@ void HlsMasterPlaylist::AddVttPlaylist(const std::shared_ptr<HlsMediaPlaylist> &
 	_vtt_playlists.emplace_back(vtt_playlist);
 }
 
-ov::String HlsMasterPlaylist::ToString(bool rewind) const
+ov::String HlsMasterPlaylist::ToString(bool rewind, const std::map<ov::String, std::pair<uint32_t, uint32_t>> *variant_bandwidth_overrides) const
 {
 	std::vector<std::shared_ptr<HlsMediaPlaylist>> media_playlists;
 	{
@@ -92,7 +92,25 @@ ov::String HlsMasterPlaylist::ToString(bool rewind) const
 			continue;
 		}
 
-		auto [peak_bandwidth, avg_bandwidth] = media_playlist->GetBandwidthMetrics(rewind);
+		std::pair<uint32_t, uint32_t> bandwidth_metrics{0U, 0U};
+		if (variant_bandwidth_overrides != nullptr)
+		{
+			auto override_it = variant_bandwidth_overrides->find(media_playlist->GetVariantName());
+			if (override_it != variant_bandwidth_overrides->end() && override_it->second.first > 0)
+			{
+				bandwidth_metrics = override_it->second;
+			}
+			else
+			{
+				bandwidth_metrics = media_playlist->GetTrackBandwidthMetrics();
+			}
+		}
+		else
+		{
+			bandwidth_metrics = media_playlist->GetBandwidthMetrics(rewind);
+		}
+
+		auto [peak_bandwidth, avg_bandwidth] = bandwidth_metrics;
 		peak_bandwidth = std::max(peak_bandwidth, avg_bandwidth);
 		if (peak_bandwidth == 0)
 		{

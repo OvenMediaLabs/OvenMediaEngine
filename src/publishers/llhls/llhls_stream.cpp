@@ -952,15 +952,7 @@ bool LLHlsStream::ShouldRefreshDumpMasterPlaylist(
 		return false;
 	}
 
-	if (published.peak_bps == 0 || vod_peak > published.peak_bps)
-	{
-		return true;
-	}
-
-	uint64_t peak_diff = (vod_peak >= published.peak_bps) ? (vod_peak - published.peak_bps) : (published.peak_bps - vod_peak);
-	uint64_t avg_diff = (vod_avg >= published.avg_bps) ? (vod_avg - published.avg_bps) : (published.avg_bps - vod_avg);
-	return (published.peak_bps > 0 && peak_diff * 10 > static_cast<uint64_t>(published.peak_bps)) ||
-		   (published.avg_bps > 0 && avg_diff * 10 > static_cast<uint64_t>(published.avg_bps));
+	return (vod_peak != published.peak_bps) || (vod_avg != published.avg_bps);
 }
 
 void LLHlsStream::DumpMasterPlaylistsOfAllItems()
@@ -2985,6 +2977,9 @@ void LLHlsStream::OnMediaSegmentDeleted(const int32_t &track_id, const uint32_t 
 	}
 	else
 	{
+		// RemoveSegmentInfo() has already atomically invalidated and rebuilt both
+		// plain and gzip chunklist caches without segment_number before returning,
+		// so lowering master BANDWIDTH here can never advertise below a served segment.
 		RefreshMasterPlaylistsTrackBitrates(track_id, playlist);
 	}
 
@@ -3189,6 +3184,10 @@ std::tuple<bool, ov::String> LLHlsStream::StopDump(const std::shared_ptr<info::D
 			return {false, "Could not find dump info"};
 		}
 		auto dump_item = it->second;
+		if (dump_item->IsEnabled())
+		{
+			DumpMasterPlaylist(dump_item);
+		}
 		dump_item->SetEnabled(false);
 		dump_item->CompleteDump();
 		{
@@ -3202,6 +3201,10 @@ std::tuple<bool, ov::String> LLHlsStream::StopDump(const std::shared_ptr<info::D
 		for (const auto &it : _dumps)
 		{
 			auto dump_item = it.second;
+			if (dump_item->IsEnabled())
+			{
+				DumpMasterPlaylist(dump_item);
+			}
 			dump_item->SetEnabled(false);
 			dump_item->CompleteDump();
 		}

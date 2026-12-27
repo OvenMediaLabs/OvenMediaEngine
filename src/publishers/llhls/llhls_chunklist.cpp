@@ -76,7 +76,11 @@ void LLHlsChunklist::Release()
 
 void LLHlsChunklist::SetEndList()
 {
-	_end_list = true;
+	{
+		std::lock_guard<std::shared_mutex> lock(_segments_guard);
+		_end_list = true;
+		++_chunklist_cache_version;
+	}
 
 	UpdateCacheForDefaultChunklist();
 }
@@ -163,6 +167,7 @@ bool LLHlsChunklist::CompleteSegmentInfo(uint32_t segment_sequence, const ov::St
 
 		_upcoming_map_uri = next_partial_map_uri;
 		_upcoming_content_version = next_partial_track_version;
+		++_chunklist_cache_version;
 	}
 
 	UpdateCacheForDefaultChunklist();
@@ -235,6 +240,7 @@ void LLHlsChunklist::SetUpcomingMapUri(const ov::String &map_uri, std::optional<
 		std::lock_guard<std::shared_mutex> lock(_segments_guard);
 		_upcoming_map_uri = map_uri;
 		_upcoming_content_version = track_version;
+		++_chunklist_cache_version;
 	}
 
 	UpdateCacheForDefaultChunklist();
@@ -313,6 +319,7 @@ bool LLHlsChunklist::AppendPartialSegmentInfo(uint32_t segment_sequence, const S
 		_last_partial_segment_sequence = info.GetSequence();
 
 		segment->InsertPartialSegmentInfo(std::make_shared<SegmentInfo>(info));
+		++_chunklist_cache_version;
 	}
 
 	UpdateCacheForDefaultChunklist();
@@ -348,6 +355,16 @@ bool LLHlsChunklist::RemoveSegmentInfo(uint32_t segment_sequence)
 		SaveOldSegmentInfo(old_segment);
 
 		_segments.erase(segment_sequence);
+		const uint64_t invalidated_version = ++_chunklist_cache_version;
+
+		// Atomically invalidate both plain and gzip caches before releasing _segments_guard
+		// so no concurrent reader can ever pair lowered segment bitrates with a cached
+		// chunklist that still lists the removed segment.
+		std::lock_guard<std::shared_mutex> plain_lock(_cached_default_chunklist_guard);
+		std::lock_guard<std::shared_mutex> gzip_lock(_cached_default_chunklist_gzip_guard);
+		_cached_default_chunklist.Clear();
+		_cached_default_chunklist_gzip.reset();
+		_applied_chunklist_cache_version = invalidated_version;
 	}
 
 	UpdateCacheForDefaultChunklist();
@@ -358,13 +375,18 @@ bool LLHlsChunklist::RemoveSegmentInfo(uint32_t segment_sequence)
 void LLHlsChunklist::UpdateCacheForDefaultChunklist()
 {
 	// no query string, no skip, no legacy, all segments
-	ov::String chunklist = MakeChunklist("", false, false, true);
+	uint64_t snapshot_version = 0;
+	ov::String chunklist = MakeChunklist("", false, false, true, false, 0, &snapshot_version);
 	auto gzip_data = chunklist.IsEmpty() ? nullptr : ov::Zip::CompressGzip(chunklist.ToData(false));
 
 	std::lock_guard<std::shared_mutex> plain_lock(_cached_default_chunklist_guard);
 	std::lock_guard<std::shared_mutex> gzip_lock(_cached_default_chunklist_gzip_guard);
-	_cached_default_chunklist = std::move(chunklist);
-	_cached_default_chunklist_gzip = std::move(gzip_data);
+	if (snapshot_version >= _applied_chunklist_cache_version)
+	{
+		_cached_default_chunklist = std::move(chunklist);
+		_cached_default_chunklist_gzip = std::move(gzip_data);
+		_applied_chunklist_cache_version = snapshot_version;
+	}
 }
 
 bool LLHlsChunklist::SaveOldSegmentInfo(std::shared_ptr<SegmentInfo> &segment_info)
@@ -440,9 +462,13 @@ ov::String LLHlsChunklist::MakeExtXKey(uint32_t content_version) const
 	return pub::llhls::MakeCencKeyTag(it->second, pub::llhls::PlaylistType::Media);
 }
 
-ov::String LLHlsChunklist::MakeChunklist(const ov::String &query_string, bool skip, bool legacy, bool rewind, bool vod, uint32_t vod_start_segment_number) const
+ov::String LLHlsChunklist::MakeChunklist(const ov::String &query_string, bool skip, bool legacy, bool rewind, bool vod, uint32_t vod_start_segment_number, uint64_t *out_cache_version) const
 {
 	std::shared_lock<std::shared_mutex> segment_lock(_segments_guard);
+	if (out_cache_version != nullptr)
+	{
+		*out_cache_version = _chunklist_cache_version;
+	}
 	uint8_t version = 6;
 	if (_segments.size() == 0)
 	{
