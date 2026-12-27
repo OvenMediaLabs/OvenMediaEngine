@@ -1,0 +1,121 @@
+//==============================================================================
+//
+//  OvenMediaEngine
+//
+//  Copyright (c) 2026 AirenSoft. All rights reserved.
+//
+//==============================================================================
+#include <gtest/gtest.h>
+
+#include <base/info/media_track.h>
+#include <base/info/track_stats.h>
+#include <modules/containers/mpegts/mpegts_packager.h>
+
+#include "hls_master_playlist.h"
+#include "hls_media_playlist.h"
+
+namespace
+{
+	std::shared_ptr<MediaTrack> MakeConfiguredTrack(
+		uint32_t id,
+		cmn::MediaType type,
+		cmn::MediaCodecId codec,
+		int32_t config_bitrate,
+		int32_t last_second_bitrate)
+	{
+		auto track = std::make_shared<MediaTrack>();
+		track->SetId(id);
+		track->SetMediaType(type);
+		track->SetCodecId(codec);
+		track->SetTimeBase(1, 90000);
+		if (type == cmn::MediaType::Video)
+		{
+			track->SetResolution(1920, 1080);
+			track->SetFrameRateByConfig(30.0);
+		}
+		track->SetBitrateByConfig(config_bitrate);
+
+		auto stats = std::make_shared<TrackStats>();
+		stats->SetBitrateLastSecond(last_second_bitrate);
+		track->LinkStats(stats);
+		return track;
+	}
+
+	std::shared_ptr<mpegts::Segment> MakeSizedSegment(
+		int64_t number,
+		double duration_ms,
+		size_t byte_size,
+		const ov::String &codecs = "avc1.640028,mp4a.40.2")
+	{
+		auto segment = std::make_shared<mpegts::Segment>(number, number * 4000, duration_ms);
+		segment->SetCodecsParameter(codecs);
+		segment->SetUrl(ov::String::FormatString("seg_%" PRId64 ".ts", number));
+		if (byte_size > 0)
+		{
+			auto payload = std::make_shared<ov::Data>(byte_size);
+			payload->SetLength(byte_size);
+			segment->AddPacketData(payload);
+		}
+		return segment;
+	}
+}  // namespace
+
+TEST(HlsMasterPlaylistBandwidth, NeverEmitsBandwidthBelowAverageWhenInstantaneousDips)
+{
+	HlsMediaPlaylist::HlsMediaPlaylistConfig media_cfg;
+	auto media = std::make_shared<HlsMediaPlaylist>("v0", "medialist_0.m3u8", media_cfg);
+	media->SetWallclockOffset(0);
+
+	// Instantaneous 1s counter (1.8 Mbps + 120 kbps = 1.92 Mbps) is lower than
+	// configured average (2.0 Mbps + 256 kbps = 2.256 Mbps)
+	media->AddMediaTrackInfo(MakeConfiguredTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, 2000000, 1800000));
+	media->AddMediaTrackInfo(MakeConfiguredTrack(2, cmn::MediaType::Audio, cmn::MediaCodecId::Aac, 256000, 120000));
+
+	// Empty-data placeholder segment for CODECS discovery before TS bytes are measured
+	media->OnSegmentCreated(MakeSizedSegment(0, 4000.0, 0));
+
+	HlsMasterPlaylist master("playlist.m3u8", {});
+	master.AddMediaPlaylist(media);
+
+	auto out = master.ToString(true);
+	EXPECT_NE(out.IndexOf("BANDWIDTH=2256000,AVERAGE-BANDWIDTH=2256000"), -1) << out.CStr();
+}
+
+TEST(HlsMasterPlaylistBandwidth, DerivesPeakAndAverageFromPackagedSegments)
+{
+	HlsMediaPlaylist::HlsMediaPlaylistConfig media_cfg;
+	media_cfg.segment_count = 3;
+	auto media = std::make_shared<HlsMediaPlaylist>("v0", "medialist_0.m3u8", media_cfg);
+	media->SetWallclockOffset(0);
+	media->AddMediaTrackInfo(MakeConfiguredTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, 2000000, 1500000));
+
+	// Three 4.0s segments:
+	// seg 1: 1,000,000 B -> 2,000,000 bps
+	// seg 2: 1,500,000 B -> 3,000,000 bps (peak)
+	// seg 3: 1,100,000 B -> 2,200,000 bps
+	// Total: 3,600,000 B over 12.0s -> 2,400,000 bps average
+	media->OnSegmentCreated(MakeSizedSegment(1, 4000.0, 1000000));
+	media->OnSegmentCreated(MakeSizedSegment(2, 4000.0, 1500000));
+	media->OnSegmentCreated(MakeSizedSegment(3, 4000.0, 1100000));
+
+	HlsMasterPlaylist master("playlist.m3u8", {});
+	master.AddMediaPlaylist(media);
+
+	auto out = master.ToString(false);
+	EXPECT_NE(out.IndexOf("BANDWIDTH=3000000,AVERAGE-BANDWIDTH=2400000,RESOLUTION=1920x1080,FRAME-RATE=30.000"), -1) << out.CStr();
+}
+
+TEST(HlsMasterPlaylistBandwidth, UsesPositiveFallbackWithoutZeroAverageBeforeMeasurement)
+{
+	HlsMediaPlaylist::HlsMediaPlaylistConfig media_cfg;
+	auto media = std::make_shared<HlsMediaPlaylist>("v0", "medialist_0.m3u8", media_cfg);
+	media->SetWallclockOffset(0);
+	media->AddMediaTrackInfo(MakeConfiguredTrack(1, cmn::MediaType::Audio, cmn::MediaCodecId::Aac, 0, 0));
+
+	HlsMasterPlaylist master("playlist.m3u8", {});
+	master.AddMediaPlaylist(media);
+
+	auto out = master.ToString(true);
+	EXPECT_NE(out.IndexOf("#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="), -1) << out.CStr();
+	EXPECT_EQ(out.IndexOf("AVERAGE-BANDWIDTH=0"), -1) << out.CStr();
+}

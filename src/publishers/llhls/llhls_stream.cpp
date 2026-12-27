@@ -758,6 +758,24 @@ std::shared_ptr<LLHlsMasterPlaylist> LLHlsStream::CreateMasterPlaylist(const std
 		master_playlist->AddMediaCandidateGroup(track_group, [=](const std::shared_ptr<const MediaTrack> &track) -> ov::String {
 			return GetChunklistName(track->GetId());
 		});
+
+		for (const auto &group_track : track_group->GetTracks())
+		{
+			if (group_track == nullptr)
+			{
+				continue;
+			}
+
+			auto chunklist = GetChunklistWriter(group_track->GetId());
+			if (chunklist != nullptr)
+			{
+				auto [peak_bps, avg_bps] = chunklist->GetSegmentBitrates();
+				if (peak_bps > 0)
+				{
+					master_playlist->SetTrackSegmentBitrates(group_track->GetId(), peak_bps, avg_bps);
+				}
+			}
+		}
 	}
 
 	// Add stream
@@ -833,6 +851,43 @@ std::shared_ptr<LLHlsMasterPlaylist> LLHlsStream::CreateMasterPlaylist(const std
 	master_playlist->UpdateCacheForDefaultPlaylist();
 
 	return master_playlist;
+}
+
+void LLHlsStream::RefreshMasterPlaylistsTrackBitrates(int32_t track_id, const std::shared_ptr<LLHlsChunklist> &chunklist)
+{
+	if (chunklist == nullptr)
+	{
+		return;
+	}
+
+	auto [peak_bps, avg_bps] = chunklist->GetSegmentBitrates();
+
+	std::vector<std::shared_ptr<LLHlsMasterPlaylist>> master_playlists;
+	{
+		std::lock_guard<std::mutex> guard(_master_playlists_lock);
+		master_playlists.reserve(_master_playlists.size());
+		for (const auto &[name, mp] : _master_playlists)
+		{
+			if (mp != nullptr)
+			{
+				master_playlists.push_back(mp);
+			}
+		}
+	}
+
+	bool updated = false;
+	for (const auto &mp : master_playlists)
+	{
+		if (mp->UpdateTrackSegmentBitrates(track_id, peak_bps, avg_bps))
+		{
+			updated = true;
+		}
+	}
+
+	if (updated)
+	{
+		DumpMasterPlaylistsOfAllItems();
+	}
 }
 
 void LLHlsStream::DumpMasterPlaylistsOfAllItems()
@@ -2718,6 +2773,10 @@ void LLHlsStream::OnMediaChunkUpdated(const int32_t &track_id, const uint32_t &s
 		std::unique_lock<std::mutex> guard(_master_playlists_lock);
 		_master_playlists.clear();
 	}
+	else if (last_chunk == true)
+	{
+		RefreshMasterPlaylistsTrackBitrates(track_id, playlist);
+	}
 
 	logtt("Media chunk updated : track_id = %u, segment_number = %u, chunk_number = %d, start_timestamp = %" PRId64 ", chunk_duration = %f", track_id, segment_number, chunk_number, partial_segment->GetStartTimestamp(), chunk_duration);
 
@@ -2817,6 +2876,10 @@ void LLHlsStream::OnMediaSegmentDeleted(const int32_t &track_id, const uint32_t 
 		std::unique_lock<std::mutex> guard(_master_playlists_lock);
 		_master_playlists.clear();
 	}
+	else
+	{
+		RefreshMasterPlaylistsTrackBitrates(track_id, playlist);
+	}
 
 	logtt("Media segment deleted : track_id = %d, segment_number = %d", track_id, segment_number);
 }
@@ -2862,6 +2925,7 @@ void LLHlsStream::OnMediaSegmentCompleted(const int32_t &track_id, const uint32_
 	// A subtitle chunklist gets no map here; a configuration change of the VTT
 	// reference track is not supported yet
 	playlist->CompleteSegmentInfo(segment_number, GetNextPartialSegmentName(track_id, segment_number, 0, true), next_partial_map_uri, next_partial_track_version, markers);
+	RefreshMasterPlaylistsTrackBitrates(track_id, playlist);
 
 	// The subtitle segments mirror the reference's: a completion without a last
 	// chunk closes them here, as the last chunk would have

@@ -279,6 +279,7 @@ private:
 
 	std::map<ov::String, std::shared_ptr<LLHlsMasterPlaylist>> _master_playlists;
 	std::mutex _master_playlists_lock;
+	void RefreshMasterPlaylistsTrackBitrates(int32_t track_id, const std::shared_ptr<LLHlsChunklist> &chunklist);
 
 	bool _playlist_ready = false;
 	mutable std::shared_mutex _playlist_ready_lock;

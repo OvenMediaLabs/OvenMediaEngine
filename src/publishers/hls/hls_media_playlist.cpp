@@ -11,6 +11,8 @@
 #include "hls_private.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 #include <base/modules/data_format/cue_event/cue_event.h>
 
@@ -248,32 +250,104 @@ bool HlsMediaPlaylist::HasSubtitle() const
 	return _subtitle_track != nullptr;
 }
 
-uint32_t HlsMediaPlaylist::GetBitrates() const
+namespace
 {
-	std::shared_lock<std::shared_mutex> lock(_tracks_mutex);
-	uint32_t bitrates = 0;
-	for (const auto &track_it : _media_tracks)
+	uint32_t ClampBandwidthBps(double bps)
 	{
-		const auto &track = track_it.second;
-		bitrates += track->GetBitrateLastSecond();
+		if (!std::isfinite(bps) || bps <= 0.0)
+		{
+			return 0U;
+		}
+		if (bps >= static_cast<double>(std::numeric_limits<uint32_t>::max()))
+		{
+			return std::numeric_limits<uint32_t>::max();
+		}
+		return static_cast<uint32_t>(std::llround(bps));
+	}
+}  // namespace
+
+std::pair<uint32_t, uint32_t> HlsMediaPlaylist::GetBandwidthMetrics(bool rewind) const
+{
+	uint32_t peak_segment_bps = 0;
+	uint64_t total_bytes = 0;
+	double total_duration_ms = 0.0;
+
+	{
+		std::shared_lock<std::shared_mutex> seg_lock(_segments_mutex);
+		if (_segments.empty() == false)
+		{
+			auto first_it = _segments.begin();
+			if (rewind == false && _config.segment_count > 0)
+			{
+				size_t segment_size = _segments.size();
+				size_t shift_count = (segment_size > _config.segment_count) ? _config.segment_count : (segment_size - 1);
+				uint64_t last_segment_number = _segments.rbegin()->second->GetNumber();
+
+				auto found_it = _segments.find(last_segment_number - shift_count);
+				if (found_it != _segments.end())
+				{
+					first_it = found_it;
+				}
+				else if (segment_size > _config.segment_count)
+				{
+					first_it = std::prev(_segments.end(), static_cast<std::ptrdiff_t>(_config.segment_count));
+				}
+			}
+
+			for (auto it = first_it; it != _segments.end(); ++it)
+			{
+				const auto &segment = it->second;
+				if (segment == nullptr || segment->GetDataLength() == 0 || segment->GetDurationMs() <= 0.0)
+				{
+					continue;
+				}
+
+				uint32_t seg_bps = ClampBandwidthBps((static_cast<double>(segment->GetDataLength()) * 8000.0) / segment->GetDurationMs());
+				peak_segment_bps = std::max(peak_segment_bps, seg_bps);
+				total_bytes += segment->GetDataLength();
+				total_duration_ms += segment->GetDurationMs();
+			}
+		}
 	}
 
-	return bitrates;
+	if (total_bytes > 0 && total_duration_ms > 0.0)
+	{
+		uint32_t avg_bps = ClampBandwidthBps((static_cast<double>(total_bytes) * 8000.0) / total_duration_ms);
+		return {std::max(peak_segment_bps, avg_bps), avg_bps};
+	}
+
+	uint64_t avg_sum = 0;
+	uint64_t peak_sum = 0;
+	{
+		std::shared_lock<std::shared_mutex> track_lock(_tracks_mutex);
+		for (const auto &track_it : _media_tracks)
+		{
+			const auto &track = track_it.second;
+			if (track == nullptr || track->GetMediaType() == cmn::MediaType::Subtitle)
+			{
+				continue;
+			}
+
+			uint32_t track_br = static_cast<uint32_t>(std::max<int32_t>(0, track->GetBitrate()));
+			uint32_t track_last = static_cast<uint32_t>(std::max<int32_t>(0, track->GetBitrateLastSecond()));
+			avg_sum += (track_br > 0) ? track_br : track_last;
+			peak_sum += std::max(track_br, track_last);
+		}
+	}
+
+	uint32_t avg_bps = static_cast<uint32_t>(std::min<uint64_t>(avg_sum, std::numeric_limits<uint32_t>::max()));
+	uint32_t peak_bps = std::max(static_cast<uint32_t>(std::min<uint64_t>(peak_sum, std::numeric_limits<uint32_t>::max())), avg_bps);
+	return {peak_bps, avg_bps};
+}
+
+uint32_t HlsMediaPlaylist::GetBitrates() const
+{
+	return GetBandwidthMetrics().first;
 }
 
 uint32_t HlsMediaPlaylist::GetAverageBitrate() const
 {
-	std::shared_lock<std::shared_mutex> lock(_tracks_mutex);
-	uint32_t bitrates = 0;
-	for (const auto &track_it : _media_tracks)
-	{
-		const auto &track = track_it.second;
-
-		// conf first, measure next
-		bitrates += track->GetBitrate();
-	}
-
-	return bitrates;
+	return GetBandwidthMetrics().second;
 }
 
 bool HlsMediaPlaylist::GetResolution(uint32_t &width, uint32_t &height) const

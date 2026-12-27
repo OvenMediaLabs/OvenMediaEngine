@@ -9,6 +9,13 @@
 
 #include "hls_master_playlist.h"
 
+#include <algorithm>
+
+namespace
+{
+	constexpr uint32_t kDefaultFallbackBandwidth = 1000000U;
+}  // namespace
+
 HlsMasterPlaylist::HlsMasterPlaylist(const ov::String &playlist_file_name, const Config &config)
 	: _playlist_file_name(playlist_file_name)
 	, _config(config)
@@ -85,33 +92,41 @@ ov::String HlsMasterPlaylist::ToString(bool rewind) const
 			continue;
 		}
 
+		auto [peak_bandwidth, avg_bandwidth] = media_playlist->GetBandwidthMetrics(rewind);
+		peak_bandwidth = std::max(peak_bandwidth, avg_bandwidth);
+		if (peak_bandwidth == 0)
+		{
+			peak_bandwidth = kDefaultFallbackBandwidth;
+		}
+
+		result += ov::String::FormatString("#EXT-X-STREAM-INF:BANDWIDTH=%u", peak_bandwidth);
+		if (avg_bandwidth > 0)
+		{
+			result += ov::String::FormatString(",AVERAGE-BANDWIDTH=%u", avg_bandwidth);
+		}
+
 		if (media_playlist->HasVideo())
 		{
-			result += ov::String::FormatString("#EXT-X-STREAM-INF:BANDWIDTH=%d,AVERAGE-BANDWIDTH=%d,RESOLUTION=%s,FRAME-RATE=%.3f,CODECS=\"%s\"",
-											media_playlist->GetBitrates(),
-											media_playlist->GetAverageBitrate(),
-											media_playlist->GetResolutionString().CStr(),
-											media_playlist->GetFramerate(),	
-											media_playlist->GetCodecsString().CStr());
-			if (has_vtt)
+			uint32_t width = 0;
+			uint32_t height = 0;
+			if (media_playlist->GetResolution(width, height) && width > 0 && height > 0)
 			{
-				result += ov::String::FormatString(",SUBTITLES=\"%s\"", kSubtitleTrackVariantName);
+				result += ov::String::FormatString(",RESOLUTION=%ux%u", width, height);
 			}
-			result += "\n";
-											
+
+			double framerate = media_playlist->GetFramerate();
+			if (framerate > 0.0)
+			{
+				result += ov::String::FormatString(",FRAME-RATE=%.3f", framerate);
+			}
 		}
-		else
+
+		result += ov::String::FormatString(",CODECS=\"%s\"", media_playlist->GetCodecsString().CStr());
+		if (has_vtt)
 		{
-			result += ov::String::FormatString("#EXT-X-STREAM-INF:BANDWIDTH=%d,AVERAGE-BANDWIDTH=%d,CODECS=\"%s\"",
-											media_playlist->GetBitrates(),
-											media_playlist->GetAverageBitrate(),
-											media_playlist->GetCodecsString().CStr());
-			if (has_vtt)
-			{
-				result += ov::String::FormatString(",SUBTITLES=\"%s\"", kSubtitleTrackVariantName);
-			}
-			result += "\n";
+			result += ov::String::FormatString(",SUBTITLES=\"%s\"", kSubtitleTrackVariantName);
 		}
+		result += "\n";
 
 		result += ov::String::FormatString("%s", media_playlist->GetPlaylistFileName().CStr());
 
