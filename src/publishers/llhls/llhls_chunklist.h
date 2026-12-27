@@ -392,8 +392,31 @@ public:
 
 		std::vector<std::pair<uint64_t, int64_t>> rewind_entries;
 		std::vector<std::pair<uint64_t, int64_t>> live_entries;
-		rewind_entries.reserve(_segments.size());
-		live_entries.reserve(_segments.size());
+		rewind_entries.reserve((_end_list ? _old_segments.size() : 0) + _segments.size());
+		if (!_end_list)
+		{
+			live_entries.reserve(_segments.size());
+		}
+
+		// When _end_list is set (ConcludeLive), MakeChunklist promotes HTTP chunklists to VOD
+		// and lists _old_segments (retained while a dump is active) ahead of _segments.
+		// Live streams (_end_list == false) never list _old_segments in HTTP chunklists.
+		if (_end_list)
+		{
+			for (const auto &[seq, segment] : _old_segments)
+			{
+				if (segment == nullptr || segment->IsCompleted() == false || segment->GetSize() == 0 || segment->GetDuration() <= 0.0)
+				{
+					continue;
+				}
+
+				const int64_t duration_us = std::llround(segment->GetDuration() * 1000000.0);
+				if (duration_us > 0)
+				{
+					rewind_entries.emplace_back(segment->GetSize(), duration_us);
+				}
+			}
+		}
 
 		for (const auto &[seq, segment] : _segments)
 		{
@@ -409,7 +432,7 @@ public:
 			}
 
 			rewind_entries.emplace_back(segment->GetSize(), duration_us);
-			if (seq >= live_min_seq)
+			if (!_end_list && seq >= live_min_seq)
 			{
 				live_entries.emplace_back(segment->GetSize(), duration_us);
 			}
@@ -418,8 +441,6 @@ public:
 		const int64_t target_duration_us = static_cast<int64_t>(GetTargetDuration()) * 1000000LL;
 		WindowBitrates out;
 		out.rewind = ComputeQualifyingWindowBitrates(rewind_entries, target_duration_us);
-		// Once _end_list is set (ConcludeLive), MakeChunklist promotes non-rewind playlists
-		// to VOD and lists all retained segments from _segments.begin().
 		out.live = _end_list ? out.rewind : ComputeQualifyingWindowBitrates(live_entries, target_duration_us);
 		return out;
 	}

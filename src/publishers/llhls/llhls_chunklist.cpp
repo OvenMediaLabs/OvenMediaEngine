@@ -97,12 +97,24 @@ int64_t LLHlsChunklist::GetWallclockOffset() const
 
 void LLHlsChunklist::SaveOldSegmentInfo(bool enable)
 {
-	_keep_old_segments = enable;
-
-	if (_keep_old_segments == false)
+	bool refresh_cache = false;
 	{
 		std::lock_guard<std::shared_mutex> lock(_segments_guard);
-		_old_segments.clear();
+		_keep_old_segments = enable;
+		if (_keep_old_segments == false && _old_segments.empty() == false)
+		{
+			_old_segments.clear();
+			if (_end_list == true)
+			{
+				++_chunklist_cache_version;
+				refresh_cache = true;
+			}
+		}
+	}
+
+	if (refresh_cache)
+	{
+		UpdateCacheForDefaultChunklist();
 	}
 }
 

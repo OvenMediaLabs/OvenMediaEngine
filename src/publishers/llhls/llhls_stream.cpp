@@ -510,7 +510,21 @@ std::tuple<bool, ov::String> LLHlsStream::ConcludeLive()
 		}
 	}
 
-	// Refresh cached master playlists with exact finalized-DVR segment metrics
+	RefreshConcludedMasterPlaylists();
+	DumpMasterPlaylistsOfAllItems();
+
+	return {true, ""};
+}
+
+void LLHlsStream::RefreshConcludedMasterPlaylists()
+{
+	std::map<int32_t, std::shared_ptr<LLHlsChunklist>> chunklist_map;
+	{
+		std::shared_lock<std::shared_mutex> chunklist_lock(_chunklist_map_lock);
+		chunklist_map = _chunklist_map;
+	}
+
+	// Refresh cached master playlists with exact finalized segment metrics
 	// (bypassing live 10% hysteresis now that _end_list promoted chunklists to VOD).
 	std::vector<std::shared_ptr<LLHlsMasterPlaylist>> master_playlists;
 	{
@@ -544,10 +558,6 @@ std::tuple<bool, ov::String> LLHlsStream::ConcludeLive()
 			mp->UpdateCacheForDefaultPlaylist();
 		}
 	}
-
-	DumpMasterPlaylistsOfAllItems();
-
-	return {true, ""};
 }
 
 bool LLHlsStream::IsConcluded() const
@@ -3483,6 +3493,11 @@ std::tuple<bool, ov::String> LLHlsStream::StopDump(const std::shared_ptr<info::D
 	StopToSaveOldSegmentsInfo();
 
 	lock.unlock();
+
+	if (IsConcluded())
+	{
+		RefreshConcludedMasterPlaylists();
+	}
 
 	return {true, ""};
 }

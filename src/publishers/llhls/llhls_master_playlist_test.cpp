@@ -703,9 +703,12 @@ TEST(LLHlsMasterPlaylistBandwidth, RefreshesStaleMeasuredFramerateAndFinalizedDv
 	auto settled_out = master.ToString("", false, true, true);
 	EXPECT_NE(settled_out.IndexOf("FRAME-RATE=60.000"), -1) << settled_out.CStr();
 
-	// 2. Finalized DVR chunklist (SetEndList): non-rewind chunklist promotes to VOD and lists all retained
-	// DVR segments from _segments.begin(), so GetWindowSegmentBitrates().live must match rewind.
-	LLHlsChunklist chunklist("chunklist_0_video.m3u8", video, 2, 6, 1.0, "init.m4s", true);
+	// 2. Finalized chunklist (SetEndList) with an active dump (_old_segments populated):
+	// During live streaming (_end_list == false), _old_segments are excluded from HTTP window metrics.
+	// Once SetEndList() promotes HTTP chunklists to VOD, MakeChunklist lists _old_segments + _segments,
+	// so both rewind and non-rewind GetWindowSegmentBitrates() must include _old_segments.
+	LLHlsChunklist chunklist("chunklist_0_video.m3u8", video, 1, 6, 1.0, "init.m4s", true);
+	chunklist.SaveOldSegmentInfo(true);
 	chunklist.CreateSegmentInfo(LLHlsChunklist::SegmentInfo(0, "seg_0.m4s"));
 	chunklist.AppendPartialSegmentInfo(0, LLHlsChunklist::SegmentInfo(0, 0, 6.0, 3000000, "p0.m4s", "p1.m4s", true, true));
 	for (uint32_t seq = 1; seq <= 3; ++seq)
@@ -714,12 +717,20 @@ TEST(LLHlsMasterPlaylistBandwidth, RefreshesStaleMeasuredFramerateAndFinalizedDv
 		chunklist.AppendPartialSegmentInfo(seq, LLHlsChunklist::SegmentInfo(0, seq * 6000, 6.0, 750000, "p.m4s", "p_next.m4s", true, true));
 	}
 
-	EXPECT_EQ(chunklist.GetWindowSegmentBitrates().live.first, 1000000U);
+	// Scroll segment 0 (4 Mbps) into _old_segments while dump is active
+	ASSERT_TRUE(chunklist.RemoveSegmentInfo(0));
+	auto live_windows = chunklist.GetWindowSegmentBitrates();
+	EXPECT_EQ(live_windows.rewind.first, 1000000U);
+	EXPECT_EQ(live_windows.live.first, 1000000U);
+
+	// ConcludeLive -> SetEndList(): MakeChunklist now lists _old_segments (seg_0) + _segments (1..3)
 	chunklist.SetEndList();
 	auto non_rewind_vod = chunklist.ToString("", false, false, false);
 	EXPECT_NE(non_rewind_vod.IndexOf("seg_0.m4s"), -1) << non_rewind_vod.CStr();
 	EXPECT_NE(non_rewind_vod.IndexOf("#EXT-X-ENDLIST"), -1) << non_rewind_vod.CStr();
 	auto finalized_windows = chunklist.GetWindowSegmentBitrates();
+	EXPECT_EQ(finalized_windows.rewind.first, 4000000U);
+	EXPECT_EQ(finalized_windows.rewind.second, 1750000U);
 	EXPECT_EQ(finalized_windows.live.first, 4000000U);
 	EXPECT_EQ(finalized_windows.live.second, 1750000U);
 }

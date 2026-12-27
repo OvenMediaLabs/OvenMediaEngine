@@ -95,8 +95,11 @@ ov::String HlsMasterPlaylist::ToString(bool rewind, const std::map<ov::String, s
 		std::pair<uint32_t, uint32_t> bandwidth_metrics{0U, 0U};
 		if (variant_bandwidth_overrides != nullptr)
 		{
+			// Recorded VOD dump masters supply cumulative per-dump segment metrics so
+			// variants reflect every recorded segment rather than the current live window.
 			auto override_it = variant_bandwidth_overrides->find(media_playlist->GetVariantName());
-			if (override_it != variant_bandwidth_overrides->end() && override_it->second.first > 0)
+			if (override_it != variant_bandwidth_overrides->end() &&
+				(override_it->second.first > 0 || override_it->second.second > 0))
 			{
 				bandwidth_metrics = override_it->second;
 			}
