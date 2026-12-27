@@ -407,13 +407,8 @@ uint32_t LLHlsMasterPlaylist::CountCurrentUnmeasuredFields() const
 
 bool LLHlsMasterPlaylist::HasStaleVideoFramerate() const
 {
-	std::map<int32_t, double> published_fps;
-	{
-		std::shared_lock<std::shared_mutex> meta_lock(_track_meta_guard);
-		published_fps = _published_video_framerates;
-	}
-
 	std::shared_lock<std::shared_mutex> lock(_stream_infos_guard);
+	std::shared_lock<std::shared_mutex> meta_lock(_track_meta_guard);
 	for (const auto &stream_info : _stream_infos)
 	{
 		if (stream_info == nullptr || stream_info->_media_info == nullptr ||
@@ -431,8 +426,8 @@ bool LLHlsMasterPlaylist::HasStaleVideoFramerate() const
 		}
 
 		double pub_fps = 0.0;
-		auto it = published_fps.find(video_track->GetId());
-		if (it != published_fps.end())
+		auto it = _published_video_framerates.find(video_track->GetId());
+		if (it != _published_video_framerates.end())
 		{
 			pub_fps = it->second;
 		}
@@ -909,7 +904,7 @@ ov::String LLHlsMasterPlaylist::ToString(const ov::String &chunk_query_string, b
 
 		if (has_cache)
 		{
-			if (cached_unmeasured > 0 && CountCurrentUnmeasuredFields() < cached_unmeasured)
+			if ((cached_unmeasured > 0 && CountCurrentUnmeasuredFields() < cached_unmeasured) || HasStaleVideoFramerate())
 			{
 				RefreshDefaultPlaylistCache();
 				std::shared_lock<std::shared_mutex> lock(_cache_guard);
@@ -939,7 +934,7 @@ std::shared_ptr<const ov::Data> LLHlsMasterPlaylist::ToGzipData(const ov::String
 
 		if (cached_gzip != nullptr)
 		{
-			if (cached_unmeasured > 0 && CountCurrentUnmeasuredFields() < cached_unmeasured)
+			if ((cached_unmeasured > 0 && CountCurrentUnmeasuredFields() < cached_unmeasured) || HasStaleVideoFramerate())
 			{
 				RefreshDefaultPlaylistCache();
 				std::shared_lock<std::shared_mutex> lock(_cache_guard);

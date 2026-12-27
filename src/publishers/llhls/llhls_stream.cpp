@@ -419,9 +419,12 @@ bool LLHlsStream::Stop()
 		for (auto &it : _dumps)
 		{
 			auto dump = it.second;
-			if (dump != nullptr && dump->IsEnabled())
+			if (dump != nullptr)
 			{
-				DumpMasterPlaylist(dump);
+				if (dump->IsEnabled())
+				{
+					DumpMasterPlaylist(dump);
+				}
 				dump->SetEnabled(false);
 				dump->CompleteDump();
 			}
