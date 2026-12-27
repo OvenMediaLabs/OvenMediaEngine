@@ -1323,10 +1323,12 @@ namespace
 		return static_cast<uint32_t>(std::llround(bps));
 	}
 
-	template <typename SegmentMap>
-	void RecordOrderedDumpSegmentMetric(
-		SegmentMap &segments,
-		typename SegmentMap::key_type segment_number,
+	template <typename EntryDeque>
+	void RecordBoundedDumpSegmentMetric(
+		EntryDeque &tail_segments,
+		int64_t &tail_duration_us,
+		std::optional<uint32_t> &last_segment_number,
+		uint32_t segment_number,
 		uint64_t seg_bytes,
 		int64_t seg_duration_us,
 		int64_t &state_target_duration_us,
@@ -1336,80 +1338,53 @@ namespace
 		uint32_t &qualifying_peak_bps,
 		uint32_t &oversized_peak_bps)
 	{
-		const bool target_changed = (target_duration_us > 0 && state_target_duration_us != 0 && state_target_duration_us != target_duration_us);
+		if (last_segment_number.has_value() && segment_number <= last_segment_number.value())
+		{
+			return;
+		}
+		last_segment_number = segment_number;
+
 		if (target_duration_us > 0)
 		{
 			state_target_duration_us = target_duration_us;
 		}
 
-		auto [inserted_it, inserted] = segments.emplace(segment_number, typename SegmentMap::mapped_type{seg_bytes, seg_duration_us});
-		if (!inserted)
-		{
-			return;
-		}
-
+		tail_segments.push_back({seg_bytes, seg_duration_us});
+		tail_duration_us += seg_duration_us;
 		total_bytes += seg_bytes;
 		total_duration_us += seg_duration_us;
 
 		const int64_t min_window_us = (state_target_duration_us > 0) ? (state_target_duration_us / 2) : 0;
 		const int64_t max_window_us = (state_target_duration_us > 0) ? (state_target_duration_us + min_window_us) : std::numeric_limits<int64_t>::max();
 
-		if (!target_changed && inserted_it == std::prev(segments.end()))
+		uint64_t window_bytes = 0;
+		int64_t window_duration_us = 0;
+		for (auto cur = tail_segments.rbegin(); cur != tail_segments.rend(); ++cur)
 		{
-			uint64_t window_bytes = 0;
-			int64_t window_duration_us = 0;
-			for (auto cur = inserted_it;; --cur)
+			window_bytes += cur->bytes;
+			window_duration_us += cur->duration_us;
+
+			if (cur == tail_segments.rbegin() && window_duration_us > max_window_us)
 			{
-				window_bytes += cur->second.bytes;
-				window_duration_us += cur->second.duration_us;
-
-				if (cur == inserted_it && window_duration_us > max_window_us)
-				{
-					oversized_peak_bps = std::max(oversized_peak_bps, ClampDumpBandwidthBps(window_bytes, window_duration_us));
-					break;
-				}
-				if (window_duration_us > max_window_us)
-				{
-					break;
-				}
-				if (window_duration_us >= min_window_us)
-				{
-					qualifying_peak_bps = std::max(qualifying_peak_bps, ClampDumpBandwidthBps(window_bytes, window_duration_us));
-				}
-
-				if (cur == segments.begin())
-				{
-					break;
-				}
+				oversized_peak_bps = std::max(oversized_peak_bps, ClampDumpBandwidthBps(window_bytes, window_duration_us));
+				break;
 			}
-			return;
+			if (window_duration_us > max_window_us)
+			{
+				break;
+			}
+			if (window_duration_us >= min_window_us)
+			{
+				qualifying_peak_bps = std::max(qualifying_peak_bps, ClampDumpBandwidthBps(window_bytes, window_duration_us));
+			}
 		}
 
-		qualifying_peak_bps = 0;
-		oversized_peak_bps = 0;
-		for (auto start_it = segments.begin(); start_it != segments.end(); ++start_it)
+		// Any prefix entry whose remaining suffix already exceeds max_window_us (1.5x TARGETDURATION)
+		// can never belong to a future qualifying window, keeping recording memory strictly O(1).
+		while (tail_segments.size() > 1 && (tail_duration_us - tail_segments.front().duration_us) > max_window_us)
 		{
-			uint64_t window_bytes = 0;
-			int64_t window_duration_us = 0;
-			for (auto end_it = start_it; end_it != segments.end(); ++end_it)
-			{
-				window_bytes += end_it->second.bytes;
-				window_duration_us += end_it->second.duration_us;
-
-				if (end_it == start_it && window_duration_us > max_window_us)
-				{
-					oversized_peak_bps = std::max(oversized_peak_bps, ClampDumpBandwidthBps(window_bytes, window_duration_us));
-					break;
-				}
-				if (window_duration_us > max_window_us)
-				{
-					break;
-				}
-				if (window_duration_us >= min_window_us)
-				{
-					qualifying_peak_bps = std::max(qualifying_peak_bps, ClampDumpBandwidthBps(window_bytes, window_duration_us));
-				}
-			}
+			tail_duration_us -= tail_segments.front().duration_us;
+			tail_segments.pop_front();
 		}
 	}
 
@@ -1692,8 +1667,10 @@ bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::St
 		{
 			std::lock_guard<std::mutex> bw_lock(_dump_bandwidth_lock);
 			auto &state = _dump_variant_bandwidths[dump->GetId()][packager_id];
-			RecordOrderedDumpSegmentMetric(
-				state.segments,
+			RecordBoundedDumpSegmentMetric(
+				state.tail_segments,
+				state.tail_duration_us,
+				state.last_segment_number,
 				segment_number,
 				seg_bytes,
 				seg_duration_us,

@@ -21,8 +21,10 @@
 #include "hls_media_playlist.h"
 
 #include <modules/dump/dump.h>
+#include <deque>
 #include <memory>
 #include <map>
+#include <optional>
 #include <shared_mutex>
 
 // max initial media packet buffer size, for OOM protection
@@ -167,7 +169,9 @@ private:
 		uint32_t oversized_peak_bps = 0;
 		uint64_t total_bytes = 0;
 		int64_t total_duration_us = 0;
-		std::map<uint32_t, DumpSegmentBandwidthEntry> segments;
+		int64_t tail_duration_us = 0;
+		std::optional<uint32_t> last_segment_number;
+		std::deque<DumpSegmentBandwidthEntry> tail_segments;
 		std::pair<uint32_t, uint32_t> last_published{0U, 0U};
 	};
 	mutable std::mutex _dump_bandwidth_lock;

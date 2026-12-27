@@ -345,6 +345,83 @@ namespace
 	}
 }  // namespace
 
+void HlsMediaPlaylist::RefreshSegmentStartWindowPeak(std::map<uint64_t, SegmentBandwidthEntry>::iterator start_it)
+{
+	if (start_it->second.start_qualifying_peak_bps > 0)
+	{
+		auto old_it = _rewind_qualifying_peaks.find(start_it->second.start_qualifying_peak_bps);
+		if (old_it != _rewind_qualifying_peaks.end())
+		{
+			_rewind_qualifying_peaks.erase(old_it);
+		}
+	}
+	if (start_it->second.oversized_bps > 0)
+	{
+		auto old_ov = _rewind_oversized_peaks.find(start_it->second.oversized_bps);
+		if (old_ov != _rewind_oversized_peaks.end())
+		{
+			_rewind_oversized_peaks.erase(old_ov);
+		}
+	}
+
+	const int64_t target_duration_us = static_cast<int64_t>(_config.target_duration) * 1000000LL;
+	const int64_t min_window_us = (target_duration_us > 0) ? (target_duration_us / 2) : 0;
+	const int64_t max_window_us = (target_duration_us > 0) ? (target_duration_us + min_window_us) : std::numeric_limits<int64_t>::max();
+
+	uint32_t new_qual = 0;
+	uint32_t new_oversized = 0;
+	uint64_t window_bytes = 0;
+	int64_t window_duration_us = 0;
+	for (auto end_it = start_it; end_it != _segment_bandwidths.end(); ++end_it)
+	{
+		window_bytes += end_it->second.bytes;
+		window_duration_us += end_it->second.duration_us;
+		if (end_it == start_it && window_duration_us > max_window_us)
+		{
+			new_oversized = ClampBandwidthBps(window_bytes, window_duration_us);
+			break;
+		}
+		if (window_duration_us > max_window_us)
+		{
+			break;
+		}
+		if (window_duration_us >= min_window_us)
+		{
+			new_qual = std::max(new_qual, ClampBandwidthBps(window_bytes, window_duration_us));
+		}
+	}
+
+	start_it->second.start_qualifying_peak_bps = new_qual;
+	start_it->second.oversized_bps = new_oversized;
+	if (new_qual > 0)
+	{
+		_rewind_qualifying_peaks.insert(new_qual);
+	}
+	if (new_oversized > 0)
+	{
+		_rewind_oversized_peaks.insert(new_oversized);
+	}
+}
+
+void HlsMediaPlaylist::RefreshPredecessorsWithinWindow(std::map<uint64_t, SegmentBandwidthEntry>::iterator pivot_it)
+{
+	const int64_t target_duration_us = static_cast<int64_t>(_config.target_duration) * 1000000LL;
+	const int64_t max_window_us = (target_duration_us > 0) ? (target_duration_us + (target_duration_us / 2)) : std::numeric_limits<int64_t>::max();
+
+	int64_t suffix_before_pivot_us = 0;
+	auto cur = pivot_it;
+	while (cur != _segment_bandwidths.begin())
+	{
+		--cur;
+		if (suffix_before_pivot_us >= max_window_us)
+		{
+			break;
+		}
+		RefreshSegmentStartWindowPeak(cur);
+		suffix_before_pivot_us += cur->second.duration_us;
+	}
+}
+
 void HlsMediaPlaylist::RecordSegmentBandwidthOnCreate(const std::shared_ptr<base::modules::Segment> &segment)
 {
 	if (segment == nullptr || IsSubtitleOnly())
@@ -356,18 +433,45 @@ void HlsMediaPlaylist::RecordSegmentBandwidthOnCreate(const std::shared_ptr<base
 	auto existing = _segment_bandwidths.find(seg_number);
 	if (existing != _segment_bandwidths.end())
 	{
+		if (existing->second.start_qualifying_peak_bps > 0)
+		{
+			auto old_it = _rewind_qualifying_peaks.find(existing->second.start_qualifying_peak_bps);
+			if (old_it != _rewind_qualifying_peaks.end())
+			{
+				_rewind_qualifying_peaks.erase(old_it);
+			}
+		}
+		if (existing->second.oversized_bps > 0)
+		{
+			auto old_ov = _rewind_oversized_peaks.find(existing->second.oversized_bps);
+			if (old_ov != _rewind_oversized_peaks.end())
+			{
+				_rewind_oversized_peaks.erase(old_ov);
+			}
+		}
 		_all_segment_bytes -= existing->second.bytes;
 		_all_segment_duration_us -= existing->second.duration_us;
-		_segment_bandwidths.erase(existing);
+		auto next_it = _segment_bandwidths.erase(existing);
+
+		const uint64_t seg_bytes = segment->GetDataLength();
+		const int64_t seg_duration_us = std::llround(segment->GetDurationMs() * 1000.0);
+		if (seg_bytes == 0 || seg_duration_us <= 0)
+		{
+			RefreshPredecessorsWithinWindow(next_it);
+			RebuildBandwidthCache();
+			return;
+		}
 	}
 
 	const uint64_t seg_bytes = segment->GetDataLength();
 	const int64_t seg_duration_us = std::llround(segment->GetDurationMs() * 1000.0);
 	if (seg_bytes > 0 && seg_duration_us > 0)
 	{
-		_segment_bandwidths.emplace(seg_number, SegmentBandwidthEntry{seg_bytes, seg_duration_us});
+		auto [ins_it, _] = _segment_bandwidths.emplace(seg_number, SegmentBandwidthEntry{seg_bytes, seg_duration_us, 0U, 0U});
 		_all_segment_bytes += seg_bytes;
 		_all_segment_duration_us += seg_duration_us;
+		RefreshSegmentStartWindowPeak(ins_it);
+		RefreshPredecessorsWithinWindow(ins_it);
 	}
 
 	RebuildBandwidthCache();
@@ -383,9 +487,26 @@ void HlsMediaPlaylist::RemoveSegmentBandwidthOnDelete(uint64_t segment_number)
 	auto existing = _segment_bandwidths.find(segment_number);
 	if (existing != _segment_bandwidths.end())
 	{
+		if (existing->second.start_qualifying_peak_bps > 0)
+		{
+			auto old_it = _rewind_qualifying_peaks.find(existing->second.start_qualifying_peak_bps);
+			if (old_it != _rewind_qualifying_peaks.end())
+			{
+				_rewind_qualifying_peaks.erase(old_it);
+			}
+		}
+		if (existing->second.oversized_bps > 0)
+		{
+			auto old_ov = _rewind_oversized_peaks.find(existing->second.oversized_bps);
+			if (old_ov != _rewind_oversized_peaks.end())
+			{
+				_rewind_oversized_peaks.erase(old_ov);
+			}
+		}
 		_all_segment_bytes -= existing->second.bytes;
 		_all_segment_duration_us -= existing->second.duration_us;
-		_segment_bandwidths.erase(existing);
+		auto next_it = _segment_bandwidths.erase(existing);
+		RefreshPredecessorsWithinWindow(next_it);
 	}
 
 	RebuildBandwidthCache();
@@ -398,7 +519,17 @@ void HlsMediaPlaylist::RebuildBandwidthCache()
 	uint64_t rewind_packed = 0;
 	if (_all_segment_bytes > 0 && _all_segment_duration_us > 0 && _segment_bandwidths.empty() == false)
 	{
-		rewind_packed = ComputeQualifyingWindowPackedMetrics(_segment_bandwidths.begin(), _segment_bandwidths.end(), target_duration_us);
+		const uint32_t rewind_avg = ClampBandwidthBps(_all_segment_bytes, _all_segment_duration_us);
+		uint32_t rewind_window_peak = 0;
+		if (_rewind_qualifying_peaks.empty() == false)
+		{
+			rewind_window_peak = *_rewind_qualifying_peaks.rbegin();
+		}
+		else if (_rewind_oversized_peaks.empty() == false)
+		{
+			rewind_window_peak = *_rewind_oversized_peaks.rbegin();
+		}
+		rewind_packed = PackBandwidthMetrics(std::max(rewind_window_peak, rewind_avg), rewind_avg);
 	}
 	_cached_rewind_bandwidth.store(rewind_packed, std::memory_order_release);
 

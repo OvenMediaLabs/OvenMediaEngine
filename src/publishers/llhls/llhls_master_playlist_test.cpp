@@ -700,6 +700,7 @@ TEST(LLHlsMasterPlaylistBandwidth, RefreshesStaleMeasuredFramerateAndFinalizedDv
 	EXPECT_NE(early_out.IndexOf("FRAME-RATE=15.000"), -1) << early_out.CStr();
 
 	video->GetStats()->SetFrameRateByMeasured(60.0);
+	EXPECT_TRUE(master.UpdateTrackSegmentBitrates(1, 2000000, 2000000));
 	auto settled_out = master.ToString("", false, true, true);
 	EXPECT_NE(settled_out.IndexOf("FRAME-RATE=60.000"), -1) << settled_out.CStr();
 

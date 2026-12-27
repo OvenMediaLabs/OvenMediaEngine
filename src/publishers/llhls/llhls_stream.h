@@ -304,7 +304,9 @@ private:
 		uint32_t oversized_peak_bps = 0;
 		uint64_t total_bytes = 0;
 		int64_t total_duration_us = 0;
-		std::map<int64_t, DumpRecordedSegmentEntry> segments;
+		int64_t tail_duration_us = 0;
+		std::optional<int64_t> last_segment_number;
+		std::deque<DumpRecordedSegmentEntry> tail_segments;
 	};
 
 	struct DumpBitrateState

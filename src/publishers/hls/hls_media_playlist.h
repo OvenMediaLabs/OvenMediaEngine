@@ -83,12 +83,16 @@ private:
 	{
 		uint64_t bytes = 0;
 		int64_t duration_us = 0;
+		uint32_t start_qualifying_peak_bps = 0;
+		uint32_t oversized_bps = 0;
 	};
 
 	// Recompute the cached CODECS union. Caller must hold _segments_mutex exclusively.
 	void RebuildCodecsParameter();
 	// Maintain precomputed rewind/live bandwidth caches on segment add/remove.
 	// Caller must hold _segments_mutex exclusively.
+	void RefreshSegmentStartWindowPeak(std::map<uint64_t, SegmentBandwidthEntry>::iterator start_it);
+	void RefreshPredecessorsWithinWindow(std::map<uint64_t, SegmentBandwidthEntry>::iterator pivot_it);
 	void RecordSegmentBandwidthOnCreate(const std::shared_ptr<base::modules::Segment> &segment);
 	void RemoveSegmentBandwidthOnDelete(uint64_t segment_number);
 	void RebuildBandwidthCache();
@@ -119,6 +123,8 @@ private:
 	// Lightweight per-segment size/duration metadata captured at OnSegmentCreated before
 	// DVR disk offload, guarded by _segments_mutex.
 	std::map<uint64_t, SegmentBandwidthEntry> _segment_bandwidths;
+	std::multiset<uint32_t> _rewind_qualifying_peaks;
+	std::multiset<uint32_t> _rewind_oversized_peaks;
 	uint64_t _all_segment_bytes = 0;
 	int64_t _all_segment_duration_us = 0;
 	// Packed (uint64_t(peak_bps) << 32) | avg_bps for O(1) lock-free master playlist reads.

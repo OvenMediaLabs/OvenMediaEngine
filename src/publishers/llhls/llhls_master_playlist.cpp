@@ -437,7 +437,8 @@ bool LLHlsMasterPlaylist::HasStaleVideoFramerate() const
 			pub_fps = it->second;
 		}
 
-		if (std::abs(curr_fps - pub_fps) >= 0.0005)
+		if (curr_fps > 0.0 &&
+			(pub_fps <= 0.0 || curr_fps > pub_fps + 0.05 || (pub_fps - curr_fps) > pub_fps * 0.10))
 		{
 			return true;
 		}
@@ -908,7 +909,7 @@ ov::String LLHlsMasterPlaylist::ToString(const ov::String &chunk_query_string, b
 
 		if (has_cache)
 		{
-			if ((cached_unmeasured > 0 && CountCurrentUnmeasuredFields() < cached_unmeasured) || HasStaleVideoFramerate())
+			if (cached_unmeasured > 0 && CountCurrentUnmeasuredFields() < cached_unmeasured)
 			{
 				RefreshDefaultPlaylistCache();
 				std::shared_lock<std::shared_mutex> lock(_cache_guard);
@@ -938,7 +939,7 @@ std::shared_ptr<const ov::Data> LLHlsMasterPlaylist::ToGzipData(const ov::String
 
 		if (cached_gzip != nullptr)
 		{
-			if ((cached_unmeasured > 0 && CountCurrentUnmeasuredFields() < cached_unmeasured) || HasStaleVideoFramerate())
+			if (cached_unmeasured > 0 && CountCurrentUnmeasuredFields() < cached_unmeasured)
 			{
 				RefreshDefaultPlaylistCache();
 				std::shared_lock<std::shared_mutex> lock(_cache_guard);
