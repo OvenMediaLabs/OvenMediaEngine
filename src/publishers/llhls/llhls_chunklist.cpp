@@ -79,6 +79,7 @@ void LLHlsChunklist::SetEndList()
 	{
 		std::lock_guard<std::shared_mutex> lock(_segments_guard);
 		_end_list = true;
+		RebuildActiveBandwidthCacheLocked();
 		++_chunklist_cache_version;
 	}
 
@@ -106,6 +107,7 @@ void LLHlsChunklist::SaveOldSegmentInfo(bool enable)
 			_old_segments.clear();
 			if (_end_list == true)
 			{
+				RebuildActiveBandwidthCacheLocked();
 				++_chunklist_cache_version;
 				refresh_cache = true;
 			}
@@ -116,6 +118,220 @@ void LLHlsChunklist::SaveOldSegmentInfo(bool enable)
 	{
 		UpdateCacheForDefaultChunklist();
 	}
+}
+
+void LLHlsChunklist::RefreshActiveSegmentStartWindowLocked(std::map<int64_t, ActiveSegmentBandwidthEntry>::iterator start_it)
+{
+	if (start_it->second.start_qualifying_peak_bps > 0)
+	{
+		auto old_it = _rewind_qualifying_peaks.find(start_it->second.start_qualifying_peak_bps);
+		if (old_it != _rewind_qualifying_peaks.end())
+		{
+			_rewind_qualifying_peaks.erase(old_it);
+		}
+	}
+	if (start_it->second.oversized_bps > 0)
+	{
+		auto old_ov = _rewind_oversized_peaks.find(start_it->second.oversized_bps);
+		if (old_ov != _rewind_oversized_peaks.end())
+		{
+			_rewind_oversized_peaks.erase(old_ov);
+		}
+	}
+
+	const int64_t target_duration_us = static_cast<int64_t>(GetTargetDuration()) * 1000000LL;
+	const int64_t min_window_us = (target_duration_us > 0) ? (target_duration_us / 2) : 0;
+	const int64_t max_window_us = (target_duration_us > 0) ? (target_duration_us + min_window_us) : std::numeric_limits<int64_t>::max();
+
+	uint32_t new_qual = 0;
+	uint32_t new_oversized = 0;
+	uint64_t window_bytes = 0;
+	int64_t window_duration_us = 0;
+	for (auto end_it = start_it; end_it != _active_completed_segments.end(); ++end_it)
+	{
+		window_bytes += end_it->second.bytes;
+		window_duration_us += end_it->second.duration_us;
+		if (end_it == start_it && window_duration_us > max_window_us)
+		{
+			new_oversized = ClampQualifyingBps(window_bytes, window_duration_us);
+			break;
+		}
+		if (window_duration_us > max_window_us)
+		{
+			break;
+		}
+		if (window_duration_us >= min_window_us)
+		{
+			new_qual = std::max(new_qual, ClampQualifyingBps(window_bytes, window_duration_us));
+		}
+	}
+
+	start_it->second.start_qualifying_peak_bps = new_qual;
+	start_it->second.oversized_bps = new_oversized;
+	if (new_qual > 0)
+	{
+		_rewind_qualifying_peaks.insert(new_qual);
+	}
+	if (new_oversized > 0)
+	{
+		_rewind_oversized_peaks.insert(new_oversized);
+	}
+}
+
+void LLHlsChunklist::RefreshActivePredecessorsLocked(std::map<int64_t, ActiveSegmentBandwidthEntry>::iterator pivot_it)
+{
+	const int64_t target_duration_us = static_cast<int64_t>(GetTargetDuration()) * 1000000LL;
+	const int64_t max_window_us = (target_duration_us > 0) ? (target_duration_us + (target_duration_us / 2)) : std::numeric_limits<int64_t>::max();
+
+	int64_t suffix_before_pivot_us = 0;
+	auto cur = pivot_it;
+	while (cur != _active_completed_segments.begin())
+	{
+		--cur;
+		if (suffix_before_pivot_us >= max_window_us)
+		{
+			break;
+		}
+		RefreshActiveSegmentStartWindowLocked(cur);
+		suffix_before_pivot_us += cur->second.duration_us;
+	}
+}
+
+void LLHlsChunklist::RecordCompletedSegmentBandwidthLocked(const std::shared_ptr<SegmentInfo> &segment)
+{
+	if (segment == nullptr || segment->IsCompleted() == false)
+	{
+		return;
+	}
+
+	const int64_t seq = segment->GetSequence();
+	auto existing = _active_completed_segments.find(seq);
+	if (existing != _active_completed_segments.end())
+	{
+		if (existing->second.start_qualifying_peak_bps > 0)
+		{
+			auto old_it = _rewind_qualifying_peaks.find(existing->second.start_qualifying_peak_bps);
+			if (old_it != _rewind_qualifying_peaks.end())
+			{
+				_rewind_qualifying_peaks.erase(old_it);
+			}
+		}
+		if (existing->second.oversized_bps > 0)
+		{
+			auto old_ov = _rewind_oversized_peaks.find(existing->second.oversized_bps);
+			if (old_ov != _rewind_oversized_peaks.end())
+			{
+				_rewind_oversized_peaks.erase(old_ov);
+			}
+		}
+		_active_completed_bytes -= existing->second.bytes;
+		_active_completed_duration_us -= existing->second.duration_us;
+		auto next_it = _active_completed_segments.erase(existing);
+
+		const uint64_t seg_bytes = segment->GetSize();
+		const int64_t seg_duration_us = std::llround(segment->GetDuration() * 1000000.0);
+		if (seg_bytes == 0 || seg_duration_us <= 0)
+		{
+			RefreshActivePredecessorsLocked(next_it);
+			RebuildActiveBandwidthCacheLocked();
+			return;
+		}
+	}
+
+	const uint64_t seg_bytes = segment->GetSize();
+	const int64_t seg_duration_us = std::llround(segment->GetDuration() * 1000000.0);
+	if (seg_bytes > 0 && seg_duration_us > 0)
+	{
+		auto [ins_it, _] = _active_completed_segments.emplace(seq, ActiveSegmentBandwidthEntry{seg_bytes, seg_duration_us, 0U, 0U});
+		_active_completed_bytes += seg_bytes;
+		_active_completed_duration_us += seg_duration_us;
+		RefreshActiveSegmentStartWindowLocked(ins_it);
+		RefreshActivePredecessorsLocked(ins_it);
+	}
+
+	RebuildActiveBandwidthCacheLocked();
+}
+
+void LLHlsChunklist::RemoveCompletedSegmentBandwidthLocked(int64_t segment_sequence)
+{
+	auto existing = _active_completed_segments.find(segment_sequence);
+	if (existing != _active_completed_segments.end())
+	{
+		if (existing->second.start_qualifying_peak_bps > 0)
+		{
+			auto old_it = _rewind_qualifying_peaks.find(existing->second.start_qualifying_peak_bps);
+			if (old_it != _rewind_qualifying_peaks.end())
+			{
+				_rewind_qualifying_peaks.erase(old_it);
+			}
+		}
+		if (existing->second.oversized_bps > 0)
+		{
+			auto old_ov = _rewind_oversized_peaks.find(existing->second.oversized_bps);
+			if (old_ov != _rewind_oversized_peaks.end())
+			{
+				_rewind_oversized_peaks.erase(old_ov);
+			}
+		}
+		_active_completed_bytes -= existing->second.bytes;
+		_active_completed_duration_us -= existing->second.duration_us;
+		auto next_it = _active_completed_segments.erase(existing);
+		RefreshActivePredecessorsLocked(next_it);
+	}
+
+	RebuildActiveBandwidthCacheLocked();
+}
+
+void LLHlsChunklist::RebuildActiveBandwidthCacheLocked()
+{
+	if (_end_list == true)
+	{
+		const uint64_t finalized = PackBitrateMetrics(ComputeVodSegmentBitratesLocked(0));
+		_cached_rewind_bitrates.store(finalized, std::memory_order_release);
+		_cached_live_bitrates.store(finalized, std::memory_order_release);
+		return;
+	}
+
+	uint64_t rewind_packed = 0;
+	if (_active_completed_bytes > 0 && _active_completed_duration_us > 0 && _active_completed_segments.empty() == false)
+	{
+		const uint32_t rewind_avg = ClampQualifyingBps(_active_completed_bytes, _active_completed_duration_us);
+		uint32_t rewind_window_peak = 0;
+		if (_rewind_qualifying_peaks.empty() == false)
+		{
+			rewind_window_peak = *_rewind_qualifying_peaks.rbegin();
+		}
+		else if (_rewind_oversized_peaks.empty() == false)
+		{
+			rewind_window_peak = *_rewind_oversized_peaks.rbegin();
+		}
+		rewind_packed = PackBitrateMetrics({std::max(rewind_window_peak, rewind_avg), rewind_avg});
+	}
+	_cached_rewind_bitrates.store(rewind_packed, std::memory_order_release);
+
+	uint64_t live_packed = 0;
+	if (_segments.empty() == false && _active_completed_segments.empty() == false)
+	{
+		int64_t live_min_seq = _segments.begin()->first;
+		const int64_t last_completed = _last_completed_segment_sequence.load(std::memory_order_relaxed);
+		if (_max_segment_count > 0 && last_completed >= 0)
+		{
+			const int64_t target_seq = last_completed - static_cast<int64_t>(_max_segment_count);
+			if (target_seq > live_min_seq)
+			{
+				live_min_seq = target_seq;
+			}
+		}
+
+		std::vector<std::pair<uint64_t, int64_t>> live_entries;
+		for (auto it = _active_completed_segments.lower_bound(live_min_seq); it != _active_completed_segments.end(); ++it)
+		{
+			live_entries.emplace_back(it->second.bytes, it->second.duration_us);
+		}
+		const int64_t target_duration_us = static_cast<int64_t>(GetTargetDuration()) * 1000000LL;
+		live_packed = PackBitrateMetrics(ComputeQualifyingWindowBitrates(live_entries, target_duration_us));
+	}
+	_cached_live_bitrates.store(live_packed, std::memory_order_release);
 }
 
 const std::shared_ptr<const MediaTrack> &LLHlsChunklist::GetTrack() const
@@ -148,6 +364,10 @@ bool LLHlsChunklist::CreateSegmentInfo(const SegmentInfo &info)
 	// Create segment
 	auto segment = std::make_shared<SegmentInfo>(info);
 	_segments.emplace(segment->GetSequence(), segment);
+	if (segment->IsCompleted() == true)
+	{
+		RecordCompletedSegmentBandwidthLocked(segment);
+	}
 
 	return true;
 }
@@ -179,6 +399,7 @@ bool LLHlsChunklist::CompleteSegmentInfo(uint32_t segment_sequence, const ov::St
 
 		_upcoming_map_uri = next_partial_map_uri;
 		_upcoming_content_version = next_partial_track_version;
+		RecordCompletedSegmentBandwidthLocked(segment);
 		++_chunklist_cache_version;
 	}
 
@@ -331,6 +552,10 @@ bool LLHlsChunklist::AppendPartialSegmentInfo(uint32_t segment_sequence, const S
 		_last_partial_segment_sequence = info.GetSequence();
 
 		segment->InsertPartialSegmentInfo(std::make_shared<SegmentInfo>(info));
+		if (segment->IsCompleted() == true)
+		{
+			RecordCompletedSegmentBandwidthLocked(segment);
+		}
 		++_chunklist_cache_version;
 	}
 
@@ -367,6 +592,7 @@ bool LLHlsChunklist::RemoveSegmentInfo(uint32_t segment_sequence)
 		SaveOldSegmentInfo(old_segment);
 
 		_segments.erase(segment_sequence);
+		RemoveCompletedSegmentBandwidthLocked(segment_sequence);
 		const uint64_t invalidated_version = ++_chunklist_cache_version;
 
 		// Atomically invalidate both plain and gzip caches before releasing _segments_guard
