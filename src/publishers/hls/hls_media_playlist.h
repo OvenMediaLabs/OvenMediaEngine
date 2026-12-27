@@ -15,6 +15,7 @@
 #include <modules/containers/mpegts/mpegts_packager.h>
 
 #include <atomic>
+#include <set>
 #include <shared_mutex>
 
 class HlsMediaPlaylist
@@ -52,10 +53,17 @@ public:
 	bool HasVideo() const;
 	bool HasAudio() const;
 	bool HasSubtitle() const;
+	bool IsSubtitleOnly() const;
+	size_t GetTargetDuration() const { return _config.target_duration; }
 	std::shared_ptr<const MediaTrack> GetSubtitleTrack() const;
 
 	uint32_t GetBitrates() const;
 	uint32_t GetAverageBitrate() const;
+	// Consistent {peak_bps, avg_bps} snapshot across the listed segment window
+	// (falling back to track bitrates before packaged segments exist)
+	std::pair<uint32_t, uint32_t> GetBandwidthMetrics(bool rewind = true) const;
+	// Track configured/measured {peak_bps, avg_bps} fallback without segment metrics
+	std::pair<uint32_t, uint32_t> GetTrackBandwidthMetrics() const;
 	bool GetResolution(uint32_t &width, uint32_t &height) const;
 	// <width>x<height>
 	ov::String GetResolutionString() const;
@@ -71,8 +79,23 @@ public:
 	std::size_t GetSegmentCount() const;
 
 private:
+	struct SegmentBandwidthEntry
+	{
+		uint64_t bytes = 0;
+		int64_t duration_us = 0;
+		uint32_t start_qualifying_peak_bps = 0;
+		uint32_t oversized_bps = 0;
+	};
+
 	// Recompute the cached CODECS union. Caller must hold _segments_mutex exclusively.
 	void RebuildCodecsParameter();
+	// Maintain precomputed rewind/live bandwidth caches on segment add/remove.
+	// Caller must hold _segments_mutex exclusively.
+	void RefreshSegmentStartWindowPeak(std::map<uint64_t, SegmentBandwidthEntry>::iterator start_it);
+	void RefreshPredecessorsWithinWindow(std::map<uint64_t, SegmentBandwidthEntry>::iterator pivot_it);
+	void RecordSegmentBandwidthOnCreate(const std::shared_ptr<base::modules::Segment> &segment);
+	void RemoveSegmentBandwidthOnDelete(uint64_t segment_number);
+	void RebuildBandwidthCache();
 
 	HlsMediaPlaylistConfig _config;
 	ov::String _variant_name;
@@ -88,6 +111,7 @@ private:
 	mutable std::shared_mutex _tracks_mutex;
 
 	std::atomic<bool> _excluded { false };
+	mutable std::atomic<double> _max_video_framerate{0.0};
 
 	// Segment number : Segment
 	std::map<uint64_t, std::shared_ptr<base::modules::Segment>> _segments;
@@ -97,6 +121,16 @@ private:
 	int64_t _removed_discontinuity_count = 0;	// discontinuities that have scrolled out entirely
 	// Cached CODECS union of the retained segments, rebuilt on add/remove, guarded by _segments_mutex
 	ov::String _codecs_parameter;
+	// Lightweight per-segment size/duration metadata captured at OnSegmentCreated before
+	// DVR disk offload, guarded by _segments_mutex.
+	std::map<uint64_t, SegmentBandwidthEntry> _segment_bandwidths;
+	std::multiset<uint32_t> _rewind_qualifying_peaks;
+	std::multiset<uint32_t> _rewind_oversized_peaks;
+	uint64_t _all_segment_bytes = 0;
+	int64_t _all_segment_duration_us = 0;
+	// Packed (uint64_t(peak_bps) << 32) | avg_bps for O(1) lock-free master playlist reads.
+	std::atomic<uint64_t> _cached_rewind_bandwidth{0};
+	std::atomic<uint64_t> _cached_live_bandwidth{0};
 	int64_t _wallclock_offset_ms = INT64_MIN;
 
 	bool _end_list = false;

@@ -9,6 +9,13 @@
 
 #include "hls_master_playlist.h"
 
+#include <algorithm>
+
+namespace
+{
+	constexpr uint32_t kDefaultFallbackBandwidth = 1000000U;
+}  // namespace
+
 HlsMasterPlaylist::HlsMasterPlaylist(const ov::String &playlist_file_name, const Config &config)
 	: _playlist_file_name(playlist_file_name)
 	, _config(config)
@@ -33,7 +40,7 @@ void HlsMasterPlaylist::AddVttPlaylist(const std::shared_ptr<HlsMediaPlaylist> &
 	_vtt_playlists.emplace_back(vtt_playlist);
 }
 
-ov::String HlsMasterPlaylist::ToString(bool rewind) const
+ov::String HlsMasterPlaylist::ToString(bool rewind, const std::map<ov::String, std::pair<uint32_t, uint32_t>> *variant_bandwidth_overrides) const
 {
 	std::vector<std::shared_ptr<HlsMediaPlaylist>> media_playlists;
 	{
@@ -85,33 +92,62 @@ ov::String HlsMasterPlaylist::ToString(bool rewind) const
 			continue;
 		}
 
-		if (media_playlist->HasVideo())
+		std::pair<uint32_t, uint32_t> bandwidth_metrics{0U, 0U};
+		if (variant_bandwidth_overrides != nullptr)
 		{
-			result += ov::String::FormatString("#EXT-X-STREAM-INF:BANDWIDTH=%d,AVERAGE-BANDWIDTH=%d,RESOLUTION=%s,FRAME-RATE=%.3f,CODECS=\"%s\"",
-											media_playlist->GetBitrates(),
-											media_playlist->GetAverageBitrate(),
-											media_playlist->GetResolutionString().CStr(),
-											media_playlist->GetFramerate(),	
-											media_playlist->GetCodecsString().CStr());
-			if (has_vtt)
+			// Recorded VOD dump masters supply cumulative per-dump segment metrics so
+			// variants reflect every recorded segment rather than the current live window.
+			auto override_it = variant_bandwidth_overrides->find(media_playlist->GetVariantName());
+			if (override_it != variant_bandwidth_overrides->end() &&
+				(override_it->second.first > 0 || override_it->second.second > 0))
 			{
-				result += ov::String::FormatString(",SUBTITLES=\"%s\"", kSubtitleTrackVariantName);
+				bandwidth_metrics = override_it->second;
 			}
-			result += "\n";
-											
+			else
+			{
+				bandwidth_metrics = media_playlist->GetTrackBandwidthMetrics();
+			}
 		}
 		else
 		{
-			result += ov::String::FormatString("#EXT-X-STREAM-INF:BANDWIDTH=%d,AVERAGE-BANDWIDTH=%d,CODECS=\"%s\"",
-											media_playlist->GetBitrates(),
-											media_playlist->GetAverageBitrate(),
-											media_playlist->GetCodecsString().CStr());
-			if (has_vtt)
-			{
-				result += ov::String::FormatString(",SUBTITLES=\"%s\"", kSubtitleTrackVariantName);
-			}
-			result += "\n";
+			bandwidth_metrics = media_playlist->GetBandwidthMetrics(rewind);
 		}
+
+		auto [peak_bandwidth, avg_bandwidth] = bandwidth_metrics;
+		peak_bandwidth = std::max(peak_bandwidth, avg_bandwidth);
+		if (peak_bandwidth == 0)
+		{
+			peak_bandwidth = kDefaultFallbackBandwidth;
+		}
+
+		result += ov::String::FormatString("#EXT-X-STREAM-INF:BANDWIDTH=%u", peak_bandwidth);
+		if (avg_bandwidth > 0)
+		{
+			result += ov::String::FormatString(",AVERAGE-BANDWIDTH=%u", avg_bandwidth);
+		}
+
+		if (media_playlist->HasVideo())
+		{
+			uint32_t width = 0;
+			uint32_t height = 0;
+			if (media_playlist->GetResolution(width, height) && width > 0 && height > 0)
+			{
+				result += ov::String::FormatString(",RESOLUTION=%ux%u", width, height);
+			}
+
+			double framerate = media_playlist->GetFramerate();
+			if (framerate > 0.0)
+			{
+				result += ov::String::FormatString(",FRAME-RATE=%.3f", framerate);
+			}
+		}
+
+		result += ov::String::FormatString(",CODECS=\"%s\"", media_playlist->GetCodecsString().CStr());
+		if (has_vtt)
+		{
+			result += ov::String::FormatString(",SUBTITLES=\"%s\"", kSubtitleTrackVariantName);
+		}
+		result += "\n";
 
 		result += ov::String::FormatString("%s", media_playlist->GetPlaylistFileName().CStr());
 

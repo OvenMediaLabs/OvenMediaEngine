@@ -8,6 +8,8 @@
 //==============================================================================
 #pragma once
 
+#include <atomic>
+
 #include <base/info/media_track.h>
 #include <base/mediarouter/media_buffer.h>
 #include "marker_box.h"
@@ -67,8 +69,7 @@ namespace mpegts
 
         uint64_t GetDataLength() const override
         {
-            auto data = GetData();
-            return data == nullptr ? 0 : data->GetLength();
+            return _data_length.load(std::memory_order_acquire);
         }
 
         bool IsCompleted() const override
@@ -134,6 +135,7 @@ namespace mpegts
             }
 
             _data->Append(data);
+            _data_length.store(_data->GetLength(), std::memory_order_release);
 
 			_is_data_in_memory = true;
 
@@ -169,6 +171,10 @@ namespace mpegts
 
 		void ResetData()
 		{
+			if (_data != nullptr)
+			{
+				_data_length.store(_data->GetLength(), std::memory_order_release);
+			}
 			_data.reset();
 			_data = nullptr;
 
@@ -199,6 +205,7 @@ namespace mpegts
         
 		ov::String _file_path;
         std::shared_ptr<ov::Data> _data;
+        std::atomic<uint64_t> _data_length{0};
 
 		bool _is_data_in_memory = false;
 		bool _is_data_in_file = false;

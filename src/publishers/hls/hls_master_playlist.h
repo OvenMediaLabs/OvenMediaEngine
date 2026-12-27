@@ -8,6 +8,9 @@
 //==============================================================================
 #pragma once
 
+#include <map>
+#include <utility>
+
 #include <base/ovlibrary/ovlibrary.h>
 
 #include "hls_media_playlist.h"
@@ -29,7 +32,7 @@ public:
 	void AddMediaPlaylist(const std::shared_ptr<HlsMediaPlaylist> &media_playlist);
 	void AddVttPlaylist(const std::shared_ptr<HlsMediaPlaylist> &vtt_playlist);
 
-	ov::String ToString(bool rewind) const;
+	ov::String ToString(bool rewind, const std::map<ov::String, std::pair<uint32_t, uint32_t>> *variant_bandwidth_overrides = nullptr) const;
 
 private:
 	ov::String _playlist_file_name;

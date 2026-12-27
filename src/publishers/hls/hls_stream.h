@@ -21,8 +21,10 @@
 #include "hls_media_playlist.h"
 
 #include <modules/dump/dump.h>
+#include <deque>
 #include <memory>
 #include <map>
+#include <optional>
 #include <shared_mutex>
 
 // max initial media packet buffer size, for OOM protection
@@ -153,6 +155,27 @@ private:
 	// Dumps map
 	std::map<ov::String, std::shared_ptr<mdl::Dump>> _dumps;
 	std::shared_mutex _dumps_lock;
+
+	struct DumpSegmentBandwidthEntry
+	{
+		uint64_t bytes = 0;
+		int64_t duration_us = 0;
+	};
+
+	struct DumpVariantBandwidthState
+	{
+		int64_t target_duration_us = 0;
+		uint32_t qualifying_peak_bps = 0;
+		uint32_t oversized_peak_bps = 0;
+		uint64_t total_bytes = 0;
+		int64_t total_duration_us = 0;
+		int64_t tail_duration_us = 0;
+		std::optional<uint32_t> last_segment_number;
+		std::deque<DumpSegmentBandwidthEntry> tail_segments;
+		std::pair<uint32_t, uint32_t> last_published{0U, 0U};
+	};
+	mutable std::mutex _dump_bandwidth_lock;
+	std::map<ov::String, std::map<ov::String, DumpVariantBandwidthState>> _dump_variant_bandwidths;
 
 	bool _ready_to_play = false; // true if the stream is ready to play, all playlists are ready and have enough segments
 

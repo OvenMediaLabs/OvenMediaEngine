@@ -8,7 +8,13 @@
 //==============================================================================
 #pragma once
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <limits>
 #include <optional>
+#include <set>
+#include <utility>
 
 #include <base/ovlibrary/ovlibrary.h>
 #include <base/info/media_track.h>
@@ -123,6 +129,7 @@ public:
 			}
 
 			_duration += partial_segment->GetDuration();
+			_size += partial_segment->GetSize();
 
 			if (partial_segment->HasMarker())
 			{
@@ -352,18 +359,190 @@ public:
 
 	std::shared_ptr<SegmentInfo> GetSegmentInfo(uint32_t segment_sequence) const;
 	bool GetLastSequenceNumber(int64_t &msn, int64_t &psn) const;
+	uint32_t GetTargetDuration() const
+	{
+		return static_cast<uint32_t>(std::round(_target_duration));
+	}
+
+	struct WindowBitrates
+	{
+		std::pair<uint32_t, uint32_t> live{0U, 0U};
+		std::pair<uint32_t, uint32_t> rewind{0U, 0U};
+	};
+
+	// Lock-free O(1) peak and average bitrates (bps) across completed segments in both
+	// the non-rewind live window and the full retained rewind/DVR window, maintained
+	// incrementally in O(log N) on segment completion/removal using RFC 8216 contiguous
+	// segment sets lasting 0.5-1.5x TARGETDURATION.
+	WindowBitrates GetWindowSegmentBitrates() const
+	{
+		WindowBitrates out;
+		out.rewind = UnpackBitrateMetrics(_cached_rewind_bitrates.load(std::memory_order_acquire));
+		out.live = UnpackBitrateMetrics(_cached_live_bitrates.load(std::memory_order_acquire));
+		return out;
+	}
+
+	std::pair<uint32_t, uint32_t> GetSegmentBitrates(bool rewind = true) const
+	{
+		auto windows = GetWindowSegmentBitrates();
+		return rewind ? windows.rewind : windows.live;
+	}
+
+	// Peak and average bitrates (bps) across all recorded segments in a VOD/dump
+	// chunklist (_old_segments + _segments) starting at vod_start_segment_number.
+	std::pair<uint32_t, uint32_t> GetVodSegmentBitrates(uint32_t vod_start_segment_number) const
+	{
+		std::shared_lock<std::shared_mutex> lock(_segments_guard);
+		return ComputeVodSegmentBitratesLocked(vod_start_segment_number);
+	}
 
 	void SetEndList();
+
+	void MarkBitrateRefreshPending()
+	{
+		_bitrate_refresh_pending.store(true, std::memory_order_release);
+	}
+
+	bool ConsumeBitrateRefreshPending()
+	{
+		return _bitrate_refresh_pending.exchange(false, std::memory_order_acq_rel);
+	}
 
 	void SetWallclockOffset(int64_t offset_ms);
 	int64_t GetWallclockOffset() const;
 
 private:
+	static uint32_t ClampQualifyingBps(uint64_t bytes, int64_t duration_us)
+	{
+		if (bytes == 0 || duration_us <= 0)
+		{
+			return 0U;
+		}
+		const double bps = (static_cast<double>(bytes) * 8000000.0) / static_cast<double>(duration_us);
+		if (!std::isfinite(bps) || bps <= 0.0)
+		{
+			return 0U;
+		}
+		if (bps >= static_cast<double>(std::numeric_limits<uint32_t>::max()))
+		{
+			return std::numeric_limits<uint32_t>::max();
+		}
+		return static_cast<uint32_t>(std::llround(bps));
+	}
+
+	static std::pair<uint32_t, uint32_t> ComputeQualifyingWindowBitrates(
+		const std::vector<std::pair<uint64_t, int64_t>> &entries,
+		int64_t target_duration_us)
+	{
+		if (entries.empty())
+		{
+			return {0U, 0U};
+		}
+
+		const int64_t min_window_us = (target_duration_us > 0) ? (target_duration_us / 2) : 0;
+		const int64_t max_window_us = (target_duration_us > 0) ? (target_duration_us + min_window_us) : std::numeric_limits<int64_t>::max();
+
+		uint64_t total_bytes = 0;
+		int64_t total_duration_us = 0;
+		uint32_t qualifying_peak_bps = 0;
+		uint32_t oversized_peak_bps = 0;
+
+		for (size_t i = 0; i < entries.size(); ++i)
+		{
+			total_bytes += entries[i].first;
+			total_duration_us += entries[i].second;
+
+			uint64_t window_bytes = 0;
+			int64_t window_duration_us = 0;
+			for (size_t j = i; j < entries.size(); ++j)
+			{
+				window_bytes += entries[j].first;
+				window_duration_us += entries[j].second;
+
+				if (j == i && window_duration_us > max_window_us)
+				{
+					oversized_peak_bps = std::max(oversized_peak_bps, ClampQualifyingBps(window_bytes, window_duration_us));
+					break;
+				}
+				if (window_duration_us > max_window_us)
+				{
+					break;
+				}
+				if (window_duration_us >= min_window_us)
+				{
+					qualifying_peak_bps = std::max(qualifying_peak_bps, ClampQualifyingBps(window_bytes, window_duration_us));
+				}
+			}
+		}
+
+		if (total_bytes == 0 || total_duration_us <= 0)
+		{
+			return {0U, 0U};
+		}
+
+		const uint32_t avg_bps = ClampQualifyingBps(total_bytes, total_duration_us);
+		const uint32_t window_peak_bps = (qualifying_peak_bps > 0) ? qualifying_peak_bps : oversized_peak_bps;
+		return {std::max(window_peak_bps, avg_bps), avg_bps};
+	}
+
+	struct ActiveSegmentBandwidthEntry
+	{
+		uint64_t bytes = 0;
+		int64_t duration_us = 0;
+		uint32_t start_qualifying_peak_bps = 0;
+		uint32_t oversized_bps = 0;
+	};
+
+	static uint64_t PackBitrateMetrics(const std::pair<uint32_t, uint32_t> &metrics)
+	{
+		return (static_cast<uint64_t>(metrics.first) << 32) | static_cast<uint64_t>(metrics.second);
+	}
+
+	static std::pair<uint32_t, uint32_t> UnpackBitrateMetrics(uint64_t packed)
+	{
+		return {static_cast<uint32_t>(packed >> 32), static_cast<uint32_t>(packed & 0xFFFFFFFFULL)};
+	}
+
+	std::pair<uint32_t, uint32_t> ComputeVodSegmentBitratesLocked(uint32_t vod_start_segment_number) const
+	{
+		std::vector<std::pair<uint64_t, int64_t>> entries;
+		entries.reserve(_old_segments.size() + _segments.size());
+
+		auto accumulate = [&](const std::map<int64_t, std::shared_ptr<SegmentInfo>> &seg_map) {
+			for (auto it = seg_map.lower_bound(static_cast<int64_t>(vod_start_segment_number)); it != seg_map.end(); ++it)
+			{
+				const auto &segment = it->second;
+				if (segment == nullptr || segment->IsCompleted() == false || segment->GetSize() == 0 || segment->GetDuration() <= 0.0)
+				{
+					continue;
+				}
+
+				const int64_t duration_us = std::llround(segment->GetDuration() * 1000000.0);
+				if (duration_us > 0)
+				{
+					entries.emplace_back(segment->GetSize(), duration_us);
+				}
+			}
+		};
+
+		accumulate(_old_segments);
+		accumulate(_segments);
+
+		const int64_t target_duration_us = static_cast<int64_t>(GetTargetDuration()) * 1000000LL;
+		return ComputeQualifyingWindowBitrates(entries, target_duration_us);
+	}
+
+	void RefreshActiveSegmentStartWindowLocked(std::map<int64_t, ActiveSegmentBandwidthEntry>::iterator start_it);
+	void RefreshActivePredecessorsLocked(std::map<int64_t, ActiveSegmentBandwidthEntry>::iterator pivot_it);
+	void RecordCompletedSegmentBandwidthLocked(const std::shared_ptr<SegmentInfo> &segment);
+	void RemoveCompletedSegmentBandwidthLocked(int64_t segment_sequence);
+	void RebuildActiveBandwidthCacheLocked();
+
 	std::shared_ptr<SegmentInfo> GetLastSegmentInfo() const;
 
 	bool SaveOldSegmentInfo(std::shared_ptr<SegmentInfo> &segment_info);
 
-	ov::String MakeChunklist(const ov::String &query_string, bool skip, bool legacy, bool rewind, bool vod = false, uint32_t vod_start_segment_number = 0) const;
+	ov::String MakeChunklist(const ov::String &query_string, bool skip, bool legacy, bool rewind, bool vod = false, uint32_t vod_start_segment_number = 0, uint64_t *out_cache_version = nullptr) const;
 
 	// EXT-X-KEY tag for the given content version, empty when that version carries
 	// no key (unencrypted, or unknown version)
@@ -425,10 +604,24 @@ private:
 	mutable std::shared_mutex _renditions_guard;
 
 	ov::String _cached_default_chunklist;
+	uint64_t _chunklist_cache_version = 0;
+	uint64_t _applied_chunklist_cache_version = 0;
 	mutable std::shared_mutex _cached_default_chunklist_guard;
 
 	std::shared_ptr<ov::Data> _cached_default_chunklist_gzip;
 	mutable std::shared_mutex _cached_default_chunklist_gzip_guard;
+
+	std::atomic<bool> _bitrate_refresh_pending{false};
+
+	// Incremental active-window segment metrics for O(log N) DVR updates and O(1) reads,
+	// guarded by _segments_guard.
+	std::map<int64_t, ActiveSegmentBandwidthEntry> _active_completed_segments;
+	std::multiset<uint32_t> _rewind_qualifying_peaks;
+	std::multiset<uint32_t> _rewind_oversized_peaks;
+	uint64_t _active_completed_bytes = 0;
+	int64_t _active_completed_duration_us = 0;
+	std::atomic<uint64_t> _cached_rewind_bitrates{0};
+	std::atomic<uint64_t> _cached_live_bitrates{0};
 
 	// CENC key material per content version, so each segment's EXT-X-KEY matches the
 	// key its version was packaged with. A single entry when there is no key rotation.
