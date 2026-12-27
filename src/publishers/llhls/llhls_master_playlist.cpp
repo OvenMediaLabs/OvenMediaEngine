@@ -637,6 +637,24 @@ void LLHlsMasterPlaylist::RefreshDefaultPlaylistCache() const
 			continue;
 		}
 
+		bool stale_framerate_snapshot = false;
+		for (const auto &[track_id, pub_fps] : _published_video_framerates)
+		{
+			auto snap_it = video_framerates.find(track_id);
+			const double snap_fps = (snap_it != video_framerates.end()) ? snap_it->second : 0.0;
+			if (snap_fps < pub_fps)
+			{
+				stale_framerate_snapshot = true;
+				break;
+			}
+		}
+		if (stale_framerate_snapshot)
+		{
+			// A concurrent refresh already published a higher frame-rate high-water mark;
+			// retry so this snapshot incorporates the updated atomic _max_framerate.
+			continue;
+		}
+
 		if (_published_cache_generation > 0 &&
 			snapshot_version == _published_metrics_version &&
 			unmeasured_count > _cached_unmeasured_count &&

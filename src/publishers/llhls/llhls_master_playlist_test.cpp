@@ -742,4 +742,35 @@ TEST(LLHlsMasterPlaylistBandwidth, RefreshesStaleMeasuredFramerateAndFinalizedDv
 	EXPECT_EQ(finalized_windows.rewind.second, 1750000U);
 	EXPECT_EQ(finalized_windows.live.first, 4000000U);
 	EXPECT_EQ(finalized_windows.live.second, 1750000U);
+
+	// 3. Concurrent FPS-only lazy HTTP refreshes must never overwrite a newer 60 fps snapshot with 15/30 fps
+	for (int iter = 0; iter < 32; ++iter)
+	{
+		auto v_race = MakeBypassTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, "v0", 2000000, 0.0);
+		v_race->GetStats()->SetFrameRateByMeasured(12.0);
+		auto vg_race = std::make_shared<MediaTrackGroup>("v0");
+		vg_race->AddTrack(v_race);
+
+		LLHlsMasterPlaylist race_master;
+		race_master.SetDefaultOptions(false, true);
+		race_master.SetChunkPath("/app/stream/");
+		race_master.SetTrackCodecs(1, "avc1.640028");
+		ASSERT_TRUE(race_master.AddMediaCandidateGroup(vg_race, [](const auto &) { return "chunklist_0_video.m3u8"; }));
+		ASSERT_TRUE(race_master.AddStreamInfo("v0", 0, "", ""));
+		race_master.UpdateCacheForDefaultPlaylist();
+
+		v_race->GetStats()->SetFrameRateByMeasured(24.0);
+		std::thread reader_a([&]() {
+			EXPECT_FALSE(race_master.ToString("", false, true, true).IsEmpty());
+		});
+		std::thread reader_b([&]() {
+			v_race->GetStats()->SetFrameRateByMeasured(60.0);
+			EXPECT_FALSE(race_master.ToString("", false, true, true).IsEmpty());
+		});
+		reader_a.join();
+		reader_b.join();
+
+		auto final_master = race_master.ToString("", false, true, true);
+		EXPECT_NE(final_master.IndexOf("FRAME-RATE=60.000"), -1) << "Iter " << iter << ":\n" << final_master.CStr();
+	}
 }
