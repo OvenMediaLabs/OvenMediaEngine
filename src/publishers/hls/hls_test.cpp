@@ -1101,8 +1101,20 @@ TEST(HlsServerTimeRestart, NeverReusesSegmentUrlAcrossRestartBeforeSlotRepayment
 	EXPECT_NE(first_run_urls.back().find(std::to_string(kBaseSlot + 5)), std::string::npos) << first_run_urls.back();
 	stream1->EnterStop(pub::Stream::StopCause::StreamDeleted);
 
+	// Verify direct non-evicted restart advances exact S+5 -> S+6
+	EXPECT_EQ(app->ReserveInitialSegmentNumber("unevicted", kBaseSlot), kBaseSlot);
+	app->RecordPublishedSegmentNumber("unevicted", kBaseSlot + 5);
+	EXPECT_EQ(app->ReserveInitialSegmentNumber("unevicted", kBaseSlot + 5), kBaseSlot + 6);
+
+	// Force capacity eviction (> 4096 other stream names with higher floors) before
+	// restarting "stream" at +21.5 s (raw wall-clock slot floor(21.5 / 4) = S+5)
+	for (int i = 0; i < 4200; i++)
+	{
+		app->RecordPublishedSegmentNumber(ov::String::FormatString("other_%d", i), kBaseSlot + 10);
+	}
+
 	// Restart at +21.5 s (raw wall-clock slot floor(21.5 / 4) = S+5): HlsApplication's
-	// sequence high-water mark must advance the restarted stream to S+6
+	// sequence high-water mark (and evicted floor) must still advance past S+5
 	info::Stream stream_info2(*app_info, StreamSourceType::Ovt);
 	stream_info2.SetName("stream");
 	stream_info2.AddTrack(make_audio_track());
@@ -1126,7 +1138,14 @@ TEST(HlsServerTimeRestart, NeverReusesSegmentUrlAcrossRestartBeforeSlotRepayment
 	std::vector<std::string> second_run_urls;
 	collect_segments(stream2, &second_run_urls);
 	ASSERT_FALSE(second_run_urls.empty());
-	EXPECT_NE(second_run_urls.front().find(std::to_string(kBaseSlot + 6)), std::string::npos) << second_run_urls.front();
+
+	// Extract the restarted stream's first segment number and verify it is >= S+6
+	auto first_underscore = second_run_urls.front().find('_');
+	auto second_underscore = second_run_urls.front().find('_', first_underscore + 1);
+	auto third_underscore = second_run_urls.front().find('_', second_underscore + 1);
+	ASSERT_NE(third_underscore, std::string::npos);
+	int64_t restarted_first_number = std::stoll(second_run_urls.front().substr(second_underscore + 1, third_underscore - second_underscore - 1));
+	EXPECT_GE(restarted_first_number, kBaseSlot + 6);
 
 	for (const auto &url2 : second_run_urls)
 	{
