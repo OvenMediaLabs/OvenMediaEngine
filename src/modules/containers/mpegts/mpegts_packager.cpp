@@ -24,9 +24,10 @@ namespace mpegts
 		_last_segment_id = config.initial_segment_number;
 		_next_target_duration_ms = config.target_duration_ms;
 
-		// EXT-X-TARGETDURATION is the target duration rounded to whole seconds,
-		// and every segment must round to it as well; leave 50 ms of frame room.
-		const double target_duration_s = std::round(static_cast<double>(config.target_duration_ms) / 1000.0);
+		// EXT-X-TARGETDURATION is the target duration rounded to whole seconds
+		// (at least 1 s per RFC 8216 4.3.3.1), and every segment must round to
+		// it as well; leave 50 ms of frame room.
+		const double target_duration_s = std::max(1.0, std::round(static_cast<double>(config.target_duration_ms) / 1000.0));
 		_segment_limit_ms = (target_duration_s * 1000.0 + 500.0) - 50.0;
 
 		// Until the main track is known, the cadence is the configured duration
@@ -694,6 +695,12 @@ namespace mpegts
 		if (_config.wall_clock_slot_pacing == false)
 		{
 			_next_target_duration_ms = std::min(_next_target_duration_ms, static_cast<double>(_config.target_duration_ms));
+		}
+		else if (_slot_pacing_overrun_warned == false && segment->GetDurationMs() > _segment_limit_ms)
+		{
+			_slot_pacing_overrun_warned = true;
+			logtw("[%s] Stream(%s) Segment(%" PRId64 ") duration (%.3f ms) exceeded EXT-X-TARGETDURATION rounding limit (%.3f ms) under ServerTimeBasedSegmentNumbering wall-clock slot pacing; ensure the encoder keyframe interval divides SegmentDuration (%u ms)",
+				  _packager_id.CStr(), _config.stream_id_meta.CStr(), segment->GetNumber(), segment->GetDurationMs(), _segment_limit_ms, _config.target_duration_ms);
 		}
 
         AddSegment(segment);

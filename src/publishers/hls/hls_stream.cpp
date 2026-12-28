@@ -8,6 +8,9 @@
 //==============================================================================
 #include "hls_stream.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include <base/ovlibrary/hex.h>
 #include <config/config_manager.h>
 #include <modules/dump/dump.h>
@@ -168,7 +171,8 @@ bool HlsStream::Start()
 			start_time = std::chrono::system_clock::now();
 		}
 
-		_initial_segment_number = std::chrono::duration_cast<std::chrono::milliseconds>(start_time.time_since_epoch()).count() / (_ts_config.GetSegmentDuration() * 1000.0);
+		const uint32_t target_duration_ms = static_cast<uint32_t>(std::max(1.0, std::round(_ts_config.GetSegmentDuration() * 1000.0)));
+		_initial_segment_number = std::chrono::duration_cast<std::chrono::milliseconds>(start_time.time_since_epoch()).count() / static_cast<double>(target_duration_ms);
 	}
 
 	if (_ts_config.ShouldCreateDefaultPlaylist() == true)
@@ -964,12 +968,15 @@ bool HlsStream::CreatePackagers()
 				continue;
 			}
 
+			const uint32_t target_duration_ms = static_cast<uint32_t>(std::max(1.0, std::round(_ts_config.GetSegmentDuration() * 1000.0)));
+			const size_t target_duration_s = std::max<size_t>(1, static_cast<size_t>(std::llround(static_cast<double>(target_duration_ms) / 1000.0)));
+
 			//////////////////////////////////
 			// Create Media Playlist
 			//////////////////////////////////
 			HlsMediaPlaylist::HlsMediaPlaylistConfig media_playlist_config;
 			media_playlist_config.segment_count = _ts_config.GetSegmentCount();
-			media_playlist_config.target_duration = _ts_config.GetSegmentDuration();
+			media_playlist_config.target_duration = target_duration_s;
 			media_playlist_config.event_playlist_type = _ts_config.GetDvr().IsEnabled() && _ts_config.GetDvr().IsEventPlaylistType();
 
 			auto media_playlist_name = GetMediaPlaylistName(variant_name);
@@ -989,7 +996,7 @@ bool HlsStream::CreatePackagers()
 			// Create Packager
 			//////////////////////////////////
 			mpegts::Packager::Config packager_config;
-			packager_config.target_duration_ms = _ts_config.GetSegmentDuration() * 1000;
+			packager_config.target_duration_ms = target_duration_ms;
 			packager_config.max_segment_count = _ts_config.GetSegmentCount();
 			packager_config.initial_segment_number = _initial_segment_number;
 			packager_config.wall_clock_slot_pacing = _ts_config.IsServerTimeBasedSegmentNumbering();
@@ -1544,10 +1551,13 @@ bool HlsStream::AddVttPackager(const std::shared_ptr<const MediaTrack> &track)
 		_storage_map.emplace(variant_name, packager);
 	}
 
+	const uint32_t target_duration_ms = static_cast<uint32_t>(std::max(1.0, std::round(_ts_config.GetSegmentDuration() * 1000.0)));
+	const size_t target_duration_s = std::max<size_t>(1, static_cast<size_t>(std::llround(static_cast<double>(target_duration_ms) / 1000.0)));
+
 	// media playlist
 	HlsMediaPlaylist::HlsMediaPlaylistConfig media_playlist_config;
 	media_playlist_config.segment_count = _ts_config.GetSegmentCount();
-	media_playlist_config.target_duration = _ts_config.GetSegmentDuration();
+	media_playlist_config.target_duration = target_duration_s;
 	media_playlist_config.event_playlist_type = _ts_config.GetDvr().IsEventPlaylistType();
 
 	auto media_playlist_name = GetMediaPlaylistName(variant_name);

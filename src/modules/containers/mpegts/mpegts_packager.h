@@ -625,5 +625,6 @@ namespace mpegts
 		std::optional<int64_t> _last_keyframe_dts;
 		double _longest_keyframe_interval_ms = 0.0;
 		double _previous_longest_keyframe_interval_ms = 0.0;
+		bool _slot_pacing_overrun_warned = false;
     };
 }

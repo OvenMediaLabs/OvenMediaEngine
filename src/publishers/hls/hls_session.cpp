@@ -6,6 +6,8 @@
 //  Copyright (c) 2022 AirenSoft. All rights reserved.
 //
 //==============================================================================
+#include <charconv>
+
 #include <modules/http/server/http_exchange.h>
 #include "hls_session.h"
 #include "hls_application.h"
@@ -290,12 +292,18 @@ bool HlsSession::ParseFileName(const ov::String &file_name, RequestType &type, o
 			return false;
 		}
 
-		variant_name = name_items[1];
-		number = ov::Converter::ToInt64(name_items[2].CStr());
-		if (number < 0)
+		const auto &number_token = name_items[2];
+		const char *begin = number_token.CStr();
+		const char *end = begin + number_token.GetLength();
+		int64_t parsed_number = -1;
+		auto [ptr, ec] = std::from_chars(begin, end, parsed_number);
+		if (ec != std::errc() || ptr != end || parsed_number < 0)
 		{
 			return false;
 		}
+
+		variant_name = name_items[1];
+		number = parsed_number;
 
 		return true;
 	}

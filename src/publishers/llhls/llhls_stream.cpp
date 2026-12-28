@@ -2135,7 +2135,7 @@ bool LLHlsStream::AddPackager(const std::shared_ptr<const MediaTrack> &media_tra
 	// version 6 and later it indicates the the maximum segment duration
 	// rounded to the nearest integer number of seconds.
 
-	auto segment_duration = std::round(static_cast<double>(_storage_config.segment_duration_ms) / 1000.0);
+	auto segment_duration = std::max(1.0, std::round(static_cast<double>(_storage_config.segment_duration_ms) / 1000.0));
 	auto chunk_duration = static_cast<double>(packager_config.chunk_duration_ms) / 1000.0;
 	auto track_id = media_track->GetId();
 
@@ -2196,7 +2196,7 @@ bool LLHlsStream::AddVttPackager(const std::shared_ptr<const MediaTrack> &track)
 	}
 
 	// Chunklist
-	auto segment_duration = std::round(static_cast<double>(_storage_config.segment_duration_ms) / 1000.0);
+	auto segment_duration = std::max(1.0, std::round(static_cast<double>(_storage_config.segment_duration_ms) / 1000.0));
 	auto chunk_duration = static_cast<double>(_packager_config.chunk_duration_ms) / 1000.0;
 	auto refer_track = GetTrack(_reference_track_id);
 	if (refer_track != nullptr)

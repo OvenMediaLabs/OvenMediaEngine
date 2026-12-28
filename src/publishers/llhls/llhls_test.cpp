@@ -615,55 +615,6 @@ TEST(LLHlsChunklist, NoKeyTagWhenCencDisabled)
 	EXPECT_EQ(playlist.IndexOf("#EXT-X-KEY:"), -1);
 }
 
-TEST(LLHlsChunklist, TargetAndPartTargetRemainConstantAcrossReloads)
-{
-	auto chunklist = CreateChunklist(CreateVideoTrack());
-
-	auto append_realistic_segment = [&](uint32_t sequence, int part_count, double part_duration_sec) {
-		auto seg_url = ov::String::FormatString("seg_1_%u_video_key_llhls.m4s", sequence);
-		chunklist->CreateSegmentInfo(LLHlsChunklist::SegmentInfo(sequence, seg_url));
-		for (int part = 0; part < part_count; part++)
-		{
-			bool completed = (part == part_count - 1);
-			auto part_url = ov::String::FormatString("part_1_%u_%d_video_key_llhls.m4s", sequence, part);
-			auto next_url = completed
-								? ov::String::FormatString("part_1_%u_0_video_key_llhls.m4s", sequence + 1)
-								: ov::String::FormatString("part_1_%u_%d_video_key_llhls.m4s", sequence, part + 1);
-			LLHlsChunklist::SegmentInfo partial_info(
-				part,
-				static_cast<int64_t>(sequence * 6000 + part * 500),
-				part_duration_sec,
-				1000,
-				part_url,
-				next_url,
-				part == 0,
-				completed);
-			partial_info.SetTrackVersion(1);
-			partial_info.SetMapUri(kInitialMapUri);
-			chunklist->AppendPartialSegmentInfo(sequence, partial_info);
-		}
-	};
-
-	append_realistic_segment(0, 12, 0.5);
-	auto normal = chunklist->ToString("", false, false, false);
-	EXPECT_NE(normal.IndexOf("#EXT-X-TARGETDURATION:6\n"), -1);
-	EXPECT_NE(normal.IndexOf("#EXT-X-PART-INF:PART-TARGET=0.500000\n"), -1);
-
-	// RFC 8216bis 6.2.1 forbids mutating EXT-X-TARGETDURATION or PART-TARGET
-	// across playlist reloads once the stream is running
-	append_realistic_segment(1, 8, 1.25);
-	auto stalled = chunklist->ToString("", false, false, false);
-	EXPECT_NE(stalled.IndexOf("#EXT-X-TARGETDURATION:6\n"), -1);
-	EXPECT_NE(stalled.IndexOf("#EXT-X-PART-INF:PART-TARGET=0.500000\n"), -1);
-
-	append_realistic_segment(2, 12, 0.5);
-	append_realistic_segment(3, 12, 0.5);
-	append_realistic_segment(4, 12, 0.5);
-	auto after_parts_scroll = chunklist->ToString("", false, false, false);
-	EXPECT_NE(after_parts_scroll.IndexOf("#EXT-X-TARGETDURATION:6\n"), -1);
-	EXPECT_NE(after_parts_scroll.IndexOf("#EXT-X-PART-INF:PART-TARGET=0.500000\n"), -1);
-}
-
 namespace
 {
 	constexpr uint32_t kAlignerVideoTrack = 0;

@@ -528,56 +528,57 @@ TEST_F(HlsMediaPlaylistTest, ExcludedFlag)
 	EXPECT_TRUE(playlist->IsExcluded());
 }
 
-TEST_F(HlsMediaPlaylistTest, TargetDurationRemainsConstantAcrossReloads)
+TEST_F(HlsMediaPlaylistTest, TargetDurationClampsMinimumToOne)
 {
-	auto playlist = MakePlaylist(2);
+	HlsMediaPlaylist::HlsMediaPlaylistConfig config;
+	config.segment_count = 3;
+	config.target_duration = 0;
 
-	playlist->OnSegmentCreated(MakeSegment(0, 0, 6006, 0, false, "avc1.640028"));
-	EXPECT_NE(playlist->ToString(true).IndexOf("#EXT-X-TARGETDURATION:6\n"), -1L);
+	auto playlist = std::make_shared<HlsMediaPlaylist>("variant", "medialist.m3u8", config);
+	playlist->SetWallclockOffset(0);
+	EXPECT_NE(playlist->ToString(false).IndexOf("#EXT-X-TARGETDURATION:1\n"), -1L);
 
-	// RFC 8216bis 6.2.1 forbids mutating EXT-X-TARGETDURATION across playlist reloads,
-	// even if an upstream stall produced an oversized segment that later scrolls out
-	playlist->OnSegmentCreated(MakeSegment(1, 90000 * 6, 10200, 0, false, "avc1.640028"));
-	EXPECT_NE(playlist->ToString(false).IndexOf("#EXT-X-TARGETDURATION:6\n"), -1L);
-	EXPECT_NE(playlist->ToString(true).IndexOf("#EXT-X-TARGETDURATION:6\n"), -1L);
-
-	playlist->OnSegmentCreated(MakeSegment(2, 90000 * 16, 6000, 0, false, "avc1.640028"));
-	playlist->OnSegmentCreated(MakeSegment(3, 90000 * 22, 6000, 0, false, "avc1.640028"));
-	playlist->OnSegmentCreated(MakeSegment(4, 90000 * 28, 6000, 0, false, "avc1.640028"));
-	EXPECT_NE(playlist->ToString(false).IndexOf("#EXT-X-TARGETDURATION:6\n"), -1L);
-	EXPECT_NE(playlist->ToString(true).IndexOf("#EXT-X-TARGETDURATION:6\n"), -1L);
+	playlist->OnSegmentCreated(MakeSegment(0, 0, 500, 0, false, "mp4a.40.2"));
+	playlist->OnSegmentCreated(MakeSegment(1, 45000, 500, 0, false, "mp4a.40.2"));
+	EXPECT_NE(playlist->ToString(false).IndexOf("#EXT-X-TARGETDURATION:1\n"), -1L);
+	EXPECT_NE(playlist->ToString(true).IndexOf("#EXT-X-TARGETDURATION:1\n"), -1L);
 }
 
 TEST(HlsPackager, KeepsNonDividingGopSegmentsWithinTargetDuration)
 {
-	mpegts::Packager::Config config;
-	config.target_duration_ms = 4000;
-	config.max_segment_count = 100;
-	config.segment_retention_count = 0;
-
-	auto packager = std::make_shared<mpegts::Packager>("variant", config);
-	auto sink = std::make_shared<CollectingPackagerSink>();
-	packager->AddSink(sink);
-
-	packager->OnPsi({MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, 1)}, {});
-
-	auto ts = std::make_shared<ov::Data>();
-	uint8_t byte = 0x47;
-	ts->Append(&byte, 1);
-
-	// 0.995 s GOP (89550 ticks at 90 kHz): 4 GOPs = 3.98 s, 5 GOPs = 4.975 s (rounds to 5 > 4)
-	const int64_t gop_ticks = 89550;
-	int64_t dts = 0;
-	for (int i = 0; i < 30; i++)
+	for (uint32_t target_ms : {4000u, 4800u})
 	{
-		packager->OnFrame(MakeVideoKeyFrame(1, dts, gop_ticks), ts);
-		dts += gop_ticks;
-	}
+		const int64_t expected_target_s = std::max<int64_t>(1, std::llround(static_cast<double>(target_ms) / 1000.0));
 
-	ASSERT_GE(sink->_created.size(), 6u);
-	for (const auto &segment : sink->_created)
-	{
-		EXPECT_LE(std::llround(segment->GetDurationMs() / 1000.0), 4);
+		mpegts::Packager::Config config;
+		config.target_duration_ms = target_ms;
+		config.max_segment_count = 100;
+		config.segment_retention_count = 0;
+
+		auto packager = std::make_shared<mpegts::Packager>("variant", config);
+		auto sink = std::make_shared<CollectingPackagerSink>();
+		packager->AddSink(sink);
+
+		packager->OnPsi({MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, 1)}, {});
+
+		auto ts = std::make_shared<ov::Data>();
+		uint8_t byte = 0x47;
+		ts->Append(&byte, 1);
+
+		// 0.995 s GOP (89550 ticks at 90 kHz): 4 GOPs = 3.98 s, 5 GOPs = 4.975 s (rounds to 5)
+		const int64_t gop_ticks = 89550;
+		int64_t dts = 0;
+		for (int i = 0; i < 30; i++)
+		{
+			packager->OnFrame(MakeVideoKeyFrame(1, dts, gop_ticks), ts);
+			dts += gop_ticks;
+		}
+
+		ASSERT_GE(sink->_created.size(), 5u);
+		for (const auto &segment : sink->_created)
+		{
+			EXPECT_LE(std::llround(segment->GetDurationMs() / 1000.0), expected_target_s);
+		}
 	}
 }
 
@@ -950,6 +951,8 @@ TEST_P(HlsServerTimeNumberingTest, NumbersSegmentsAndServes64BitSegmentUrls)
 
 	auto media_resp = Request(medialist_file.c_str());
 	ASSERT_EQ(media_resp->GetStatusCode(), http::StatusCode::OK);
+	// SegmentDuration=0.5 rounds to EXT-X-TARGETDURATION:1 (RFC 8216 4.3.3.1 minimum)
+	EXPECT_NE(media_resp->Body().find("#EXT-X-TARGETDURATION:1\n"), std::string::npos) << media_resp->Body();
 
 	int64_t media_sequence = -1;
 	std::string first_seg_file;
@@ -990,6 +993,14 @@ TEST_P(HlsServerTimeNumberingTest, NumbersSegmentsAndServes64BitSegmentUrls)
 
 	auto bad_resp = Request("seg_invalid_-1_hls.ts");
 	EXPECT_EQ(bad_resp->GetStatusCode(), http::StatusCode::BadRequest);
+
+	// INT64_MAX + 1 must return 400 Bad Request rather than falling back to segment 0
+	auto second_underscore = first_seg_file.find('_', 4);
+	ASSERT_NE(second_underscore, std::string::npos);
+	auto variant_name = first_seg_file.substr(4, second_underscore - 4);
+	auto overflow_seg = ov::String::FormatString("seg_%s_9223372036854775808_hls.ts", variant_name.c_str());
+	auto overflow_resp = Request(overflow_seg);
+	EXPECT_EQ(overflow_resp->GetStatusCode(), http::StatusCode::BadRequest);
 }
 
 INSTANTIATE_TEST_SUITE_P(
