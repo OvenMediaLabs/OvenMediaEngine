@@ -172,7 +172,11 @@ bool HlsStream::Start()
 		}
 
 		const uint32_t target_duration_ms = static_cast<uint32_t>(std::max(1.0, std::round(_ts_config.GetSegmentDuration() * 1000.0)));
-		_initial_segment_number = std::chrono::duration_cast<std::chrono::milliseconds>(start_time.time_since_epoch()).count() / static_cast<double>(target_duration_ms);
+		_initial_segment_number = std::chrono::duration_cast<std::chrono::milliseconds>(start_time.time_since_epoch()).count() / static_cast<int64_t>(target_duration_ms);
+		if (auto hls_app = std::dynamic_pointer_cast<HlsApplication>(GetApplication()); hls_app != nullptr)
+		{
+			_initial_segment_number = hls_app->ReserveInitialSegmentNumber(GetName(), _initial_segment_number);
+		}
 	}
 
 	if (_ts_config.ShouldCreateDefaultPlaylist() == true)
@@ -603,6 +607,13 @@ void HlsStream::OnSegmentCreated(const ov::String &packager_id, const std::share
 	}
 
 	segment->SetUrl(GetSegmentName(packager_id, segment->GetNumber()));
+	if (_ts_config.IsServerTimeBasedSegmentNumbering() == true)
+	{
+		if (auto hls_app = std::dynamic_pointer_cast<HlsApplication>(GetApplication()); hls_app != nullptr)
+		{
+			hls_app->RecordPublishedSegmentNumber(GetName(), segment->GetNumber());
+		}
+	}
 
 	if (playlist->GetWallclockOffset() == INT64_MIN)
 	{

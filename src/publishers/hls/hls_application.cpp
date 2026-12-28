@@ -8,6 +8,10 @@
 //==============================================================================
 
 #include "hls_application.h"
+
+#include <algorithm>
+#include <limits>
+
 #include "hls_stream.h"
 #include "hls_private.h"
 
@@ -70,4 +74,61 @@ bool HlsApplication::DeleteStream(const std::shared_ptr<info::Stream> &info)
 	logtt("HlsApplication %s/%s stream has been deleted", GetVHostAppName().CStr(), stream->GetName().CStr());
 
 	return true;
+}
+
+int64_t HlsApplication::ReserveInitialSegmentNumber(const ov::String &stream_name, int64_t candidate_number)
+{
+	std::string key(stream_name.CStr());
+	std::lock_guard<std::mutex> lock(_stream_sequence_lock);
+
+	auto it = _stream_sequence_floors.find(key);
+	if (it != _stream_sequence_floors.end())
+	{
+		int64_t chosen = std::max(candidate_number, it->second.next_min_segment_number);
+		it->second.next_min_segment_number = (chosen < std::numeric_limits<int64_t>::max()) ? (chosen + 1) : chosen;
+		_stream_sequence_lru.splice(_stream_sequence_lru.end(), _stream_sequence_lru, it->second.lru_it);
+		return chosen;
+	}
+
+	if (_stream_sequence_floors.size() >= kMaxTrackedStreamSequences)
+	{
+		_stream_sequence_floors.erase(_stream_sequence_lru.front());
+		_stream_sequence_lru.pop_front();
+	}
+
+	_stream_sequence_lru.push_back(key);
+	auto lru_it = std::prev(_stream_sequence_lru.end());
+	int64_t next_floor = (candidate_number < std::numeric_limits<int64_t>::max()) ? (candidate_number + 1) : candidate_number;
+	_stream_sequence_floors.emplace(std::move(key), StreamSequenceEntry{next_floor, lru_it});
+	return candidate_number;
+}
+
+void HlsApplication::RecordPublishedSegmentNumber(const ov::String &stream_name, int64_t segment_number)
+{
+	if (segment_number < 0)
+	{
+		return;
+	}
+
+	std::string key(stream_name.CStr());
+	int64_t next_floor = (segment_number < std::numeric_limits<int64_t>::max()) ? (segment_number + 1) : segment_number;
+	std::lock_guard<std::mutex> lock(_stream_sequence_lock);
+
+	auto it = _stream_sequence_floors.find(key);
+	if (it != _stream_sequence_floors.end())
+	{
+		it->second.next_min_segment_number = std::max(it->second.next_min_segment_number, next_floor);
+		_stream_sequence_lru.splice(_stream_sequence_lru.end(), _stream_sequence_lru, it->second.lru_it);
+		return;
+	}
+
+	if (_stream_sequence_floors.size() >= kMaxTrackedStreamSequences)
+	{
+		_stream_sequence_floors.erase(_stream_sequence_lru.front());
+		_stream_sequence_lru.pop_front();
+	}
+
+	_stream_sequence_lru.push_back(key);
+	auto lru_it = std::prev(_stream_sequence_lru.end());
+	_stream_sequence_floors.emplace(std::move(key), StreamSequenceEntry{next_floor, lru_it});
 }

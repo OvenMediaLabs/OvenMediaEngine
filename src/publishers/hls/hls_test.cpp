@@ -15,6 +15,8 @@
 #include <sstream>
 #include <string>
 
+#include <base/event/command/conclude_live.h>
+#include <base/event/media_event.h>
 #include <base/info/host.h>
 #include <base/info/media_track.h>
 #include <base/mediarouter/media_buffer.h>
@@ -1001,6 +1003,140 @@ TEST_P(HlsServerTimeNumberingTest, NumbersSegmentsAndServes64BitSegmentUrls)
 	auto overflow_seg = ov::String::FormatString("seg_%s_9223372036854775808_hls.ts", variant_name.c_str());
 	auto overflow_resp = Request(overflow_seg);
 	EXPECT_EQ(overflow_resp->GetStatusCode(), http::StatusCode::BadRequest);
+}
+
+TEST(HlsServerTimeRestart, NeverReusesSegmentUrlAcrossRestartBeforeSlotRepayment)
+{
+	ASSERT_TRUE(LoadHlsServerConfig());
+
+	cfg::vhost::VirtualHost vhost_config;
+	ASSERT_TRUE(ParseHlsVirtualHost(true, 4.0, &vhost_config));
+	auto host_info = std::make_shared<info::Host>("test-server", "test-server-id", vhost_config);
+	auto app_info = std::make_shared<HlsTestApplicationInfo>(*host_info, vhost_config.GetApplicationList()[0]);
+	auto app = std::make_shared<HlsApplication>(nullptr, *app_info);
+
+	constexpr int32_t kAudioTrackId = 1;
+	constexpr int32_t kSampleRate = 48000;
+	constexpr int64_t kFrameSamples = 1024;
+	const uint8_t kAudioSpecificConfig[] = {0x11, 0x90};
+	const uint8_t kSilentAac[] = {0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80};
+
+	auto make_audio_track = [&]() {
+		auto track = std::make_shared<MediaTrack>();
+		track->SetId(kAudioTrackId);
+		track->SetMediaType(cmn::MediaType::Audio);
+		track->SetCodecId(cmn::MediaCodecId::Aac);
+		track->SetTimeBase(1, kSampleRate);
+		track->SetSampleRate(kSampleRate);
+		track->SetChannelLayout(cmn::AudioChannel::Layout::LayoutStereo);
+		track->SetAudioSamplesPerFrame(kFrameSamples);
+		auto asc = std::make_shared<AudioSpecificConfig>();
+		EXPECT_TRUE(asc->Parse(std::make_shared<ov::Data>(kAudioSpecificConfig, sizeof(kAudioSpecificConfig))));
+		track->SetDecoderConfigurationRecord(asc);
+		return track;
+	};
+
+	auto collect_segments = [](const std::shared_ptr<HlsStream> &s, std::vector<std::string> *urls) {
+		auto [mres, mdata] = s->GetMasterPlaylistData("playlist", true);
+		ASSERT_EQ(mres, HlsStream::RequestResult::Success);
+		std::string mbody(mdata->GetDataAs<char>(), mdata->GetLength());
+		std::string variant_name;
+		std::istringstream mlines(mbody);
+		std::string line;
+		while (std::getline(mlines, line))
+		{
+			if (line.find("medialist_") == 0)
+			{
+				auto end_pos = line.find("_hls.m3u8");
+				variant_name = line.substr(10, end_pos - 10);
+				break;
+			}
+		}
+		ASSERT_FALSE(variant_name.empty());
+
+		auto [pres, pdata] = s->GetMediaPlaylistData(variant_name.c_str(), true);
+		ASSERT_EQ(pres, HlsStream::RequestResult::Success);
+		std::string pbody(pdata->GetDataAs<char>(), pdata->GetLength());
+		std::istringstream plines(pbody);
+		while (std::getline(plines, line))
+		{
+			if (line.find("seg_") == 0)
+			{
+				urls->push_back(line);
+			}
+		}
+	};
+
+	// Start on an exact 4 s slot boundary (S = 425000000): feed ~21 s so 5 full 4 s
+	// segments (S..S+4) emit, then ConcludeLive flushes the trailing 1 s as S+5
+	constexpr int64_t kAnchorMs = 1700000000000LL;
+	constexpr int64_t kBaseSlot = kAnchorMs / 4000;
+
+	info::Stream stream_info1(*app_info, StreamSourceType::Ovt);
+	stream_info1.SetName("stream");
+	stream_info1.AddTrack(make_audio_track());
+	auto input1 = std::make_shared<info::Stream>(*app_info, StreamSourceType::Ovt);
+	input1->SetPublishedTime(std::chrono::system_clock::time_point{std::chrono::milliseconds{kAnchorMs}});
+	stream_info1.LinkInputStream(input1);
+
+	auto stream1 = HlsStream::Create(app, stream_info1, 0);
+	ASSERT_TRUE(stream1->EnterStart());
+
+	// 985 AAC frames at 48 kHz = 21.013 s -> 5 segments of ~4 s + ~1 s buffered
+	for (int64_t i = 0; i < 985; i++)
+	{
+		int64_t dts = i * kFrameSamples;
+		stream1->SendAudioFrame(std::make_shared<MediaPacket>(
+			cmn::MediaType::Audio, kAudioTrackId,
+			std::make_shared<ov::Data>(kSilentAac, sizeof(kSilentAac)),
+			dts, dts, kFrameSamples, MediaPacketFlag::Key,
+			cmn::BitstreamFormat::AAC_RAW, cmn::PacketType::RAW));
+	}
+	stream1->OnEvent(MediaEvent::BuildEvent(std::make_shared<EventCommandConcludeLive>()));
+
+	std::vector<std::string> first_run_urls;
+	collect_segments(stream1, &first_run_urls);
+	ASSERT_FALSE(first_run_urls.empty());
+	// Last flushed segment published S+5 before wall-clock time reached S+6
+	EXPECT_NE(first_run_urls.back().find(std::to_string(kBaseSlot + 5)), std::string::npos) << first_run_urls.back();
+	stream1->EnterStop(pub::Stream::StopCause::StreamDeleted);
+
+	// Restart at +21.5 s (raw wall-clock slot floor(21.5 / 4) = S+5): HlsApplication's
+	// sequence high-water mark must advance the restarted stream to S+6
+	info::Stream stream_info2(*app_info, StreamSourceType::Ovt);
+	stream_info2.SetName("stream");
+	stream_info2.AddTrack(make_audio_track());
+	auto input2 = std::make_shared<info::Stream>(*app_info, StreamSourceType::Ovt);
+	input2->SetPublishedTime(std::chrono::system_clock::time_point{std::chrono::milliseconds{kAnchorMs + 21500}});
+	stream_info2.LinkInputStream(input2);
+
+	auto stream2 = HlsStream::Create(app, stream_info2, 0);
+	ASSERT_TRUE(stream2->EnterStart());
+
+	for (int64_t i = 0; i < 200; i++)
+	{
+		int64_t dts = i * kFrameSamples;
+		stream2->SendAudioFrame(std::make_shared<MediaPacket>(
+			cmn::MediaType::Audio, kAudioTrackId,
+			std::make_shared<ov::Data>(kSilentAac, sizeof(kSilentAac)),
+			dts, dts, kFrameSamples, MediaPacketFlag::Key,
+			cmn::BitstreamFormat::AAC_RAW, cmn::PacketType::RAW));
+	}
+
+	std::vector<std::string> second_run_urls;
+	collect_segments(stream2, &second_run_urls);
+	ASSERT_FALSE(second_run_urls.empty());
+	EXPECT_NE(second_run_urls.front().find(std::to_string(kBaseSlot + 6)), std::string::npos) << second_run_urls.front();
+
+	for (const auto &url2 : second_run_urls)
+	{
+		for (const auto &url1 : first_run_urls)
+		{
+			EXPECT_NE(url1, url2);
+		}
+	}
+
+	stream2->EnterStop(pub::Stream::StopCause::StreamDeleted);
 }
 
 INSTANTIATE_TEST_SUITE_P(
