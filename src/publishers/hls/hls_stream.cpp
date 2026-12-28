@@ -8,6 +8,9 @@
 //==============================================================================
 #include "hls_stream.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include <base/ovlibrary/hex.h>
 #include <config/config_manager.h>
 #include <modules/dump/dump.h>
@@ -156,6 +159,25 @@ bool HlsStream::Start()
 	_ts_config = config.GetPublishers().GetHlsPublisher();
 
 	_default_option_rewind = _ts_config.GetDefaultQueryString().GetBoolValue("_HLS_rewind", kDefaultHlsRewind);
+
+	if (_ts_config.IsServerTimeBasedSegmentNumbering() == true)
+	{
+		// Decided once so every track starts from the same number, from the time PDT
+		// is anchored to. A stream prepared before its first packet has no published
+		// time yet, so the current time stands in
+		auto start_time = GetInputStreamPublishedTime();
+		if (start_time.time_since_epoch().count() == 0)
+		{
+			start_time = std::chrono::system_clock::now();
+		}
+
+		const uint32_t target_duration_ms = static_cast<uint32_t>(std::max(1.0, std::round(_ts_config.GetSegmentDuration() * 1000.0)));
+		_initial_segment_number = std::chrono::duration_cast<std::chrono::milliseconds>(start_time.time_since_epoch()).count() / static_cast<int64_t>(target_duration_ms);
+		if (auto hls_app = std::dynamic_pointer_cast<HlsApplication>(GetApplication()); hls_app != nullptr)
+		{
+			_initial_segment_number = hls_app->ReserveInitialSegmentNumber(GetName(), _initial_segment_number);
+		}
+	}
 
 	if (_ts_config.ShouldCreateDefaultPlaylist() == true)
 	{
@@ -585,6 +607,13 @@ void HlsStream::OnSegmentCreated(const ov::String &packager_id, const std::share
 	}
 
 	segment->SetUrl(GetSegmentName(packager_id, segment->GetNumber()));
+	if (_ts_config.IsServerTimeBasedSegmentNumbering() == true)
+	{
+		if (auto hls_app = std::dynamic_pointer_cast<HlsApplication>(GetApplication()); hls_app != nullptr)
+		{
+			hls_app->RecordPublishedSegmentNumber(GetName(), segment->GetNumber());
+		}
+	}
 
 	if (playlist->GetWallclockOffset() == INT64_MIN)
 	{
@@ -950,12 +979,15 @@ bool HlsStream::CreatePackagers()
 				continue;
 			}
 
+			const uint32_t target_duration_ms = static_cast<uint32_t>(std::max(1.0, std::round(_ts_config.GetSegmentDuration() * 1000.0)));
+			const size_t target_duration_s = std::max<size_t>(1, static_cast<size_t>(std::llround(static_cast<double>(target_duration_ms) / 1000.0)));
+
 			//////////////////////////////////
 			// Create Media Playlist
 			//////////////////////////////////
 			HlsMediaPlaylist::HlsMediaPlaylistConfig media_playlist_config;
 			media_playlist_config.segment_count = _ts_config.GetSegmentCount();
-			media_playlist_config.target_duration = _ts_config.GetSegmentDuration();
+			media_playlist_config.target_duration = target_duration_s;
 			media_playlist_config.event_playlist_type = _ts_config.GetDvr().IsEnabled() && _ts_config.GetDvr().IsEventPlaylistType();
 
 			auto media_playlist_name = GetMediaPlaylistName(variant_name);
@@ -975,8 +1007,10 @@ bool HlsStream::CreatePackagers()
 			// Create Packager
 			//////////////////////////////////
 			mpegts::Packager::Config packager_config;
-			packager_config.target_duration_ms = _ts_config.GetSegmentDuration() * 1000;
+			packager_config.target_duration_ms = target_duration_ms;
 			packager_config.max_segment_count = _ts_config.GetSegmentCount();
+			packager_config.initial_segment_number = _initial_segment_number;
+			packager_config.wall_clock_slot_pacing = _ts_config.IsServerTimeBasedSegmentNumbering();
 
 			auto dvr_config = _ts_config.GetDvr();
 			if (dvr_config.IsEnabled())
@@ -1172,7 +1206,7 @@ ov::String HlsStream::GetMediaPlaylistName(const ov::String &variant_name) const
 	return ov::String::FormatString("medialist_%s_hls.m3u8", variant_name.CStr());
 }
 
-ov::String HlsStream::GetSegmentName(const ov::String &variant_name, uint32_t number) const
+ov::String HlsStream::GetSegmentName(const ov::String &variant_name, int64_t number) const
 {
 	auto storage = GetStorage(variant_name);
 	if (storage == nullptr)
@@ -1181,7 +1215,7 @@ ov::String HlsStream::GetSegmentName(const ov::String &variant_name, uint32_t nu
 	}
 
 	ov::String extension = storage->GetContainerExtension();
-	return ov::String::FormatString("seg_%s_%u_hls.%s", variant_name.CStr(), number, extension.CStr());
+	return ov::String::FormatString("seg_%s_%" PRId64 "_hls.%s", variant_name.CStr(), number, extension.CStr());
 }
 
 std::shared_ptr<mpegts::Packetizer> HlsStream::GetTSPacketizer(const ov::String &variant_name)
@@ -1283,7 +1317,7 @@ std::tuple<HlsStream::RequestResult, std::shared_ptr<const ov::Data>> HlsStream:
 	return std::make_tuple(RequestResult::Success, data);
 }
 
-std::tuple<HlsStream::RequestResult, std::shared_ptr<const ov::Data>> HlsStream::GetSegmentData(const ov::String &variant_name, uint32_t number)
+std::tuple<HlsStream::RequestResult, std::shared_ptr<const ov::Data>> HlsStream::GetSegmentData(const ov::String &variant_name, int64_t number)
 {
 	auto storage = GetStorage(variant_name);
 	if (storage == nullptr)
@@ -1376,7 +1410,7 @@ bool HlsStream::DumpMasterPlaylist(const std::shared_ptr<mdl::Dump> &dump)
 	return true;
 }
 
-void HlsStream::DumpSegmentOfAllItems(const ov::String &packager_id, const uint32_t &segment_number)
+void HlsStream::DumpSegmentOfAllItems(const ov::String &packager_id, int64_t segment_number)
 {
 	std::shared_lock<std::shared_mutex> lock(_dumps_lock);
 	for (auto &it : _dumps)
@@ -1395,7 +1429,7 @@ void HlsStream::DumpSegmentOfAllItems(const ov::String &packager_id, const uint3
 	}
 }
 
-bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::String &packager_id, const uint32_t &segment_number)
+bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::String &packager_id, int64_t segment_number)
 {
 	// Write segment data
 	auto storage = GetStorage(packager_id);  // packager_id is variant_name
@@ -1409,7 +1443,7 @@ bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::St
 	auto segment = storage->GetSegment(segment_number);
 	if (!segment)
 	{
-		logte("HlsStream(%s/%s) - Could not get segment for dumping variant %s, segment %u",
+		logte("HlsStream(%s/%s) - Could not get segment for dumping variant %s, segment %" PRId64,
 			  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(),
 			  packager_id.CStr(), segment_number);
 		return false;
@@ -1418,7 +1452,7 @@ bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::St
 	auto segment_data = segment->GetData();
 	if (!segment_data)
 	{
-		logte("HlsStream(%s/%s) - Could not get segment data for dumping variant %s, segment %u",
+		logte("HlsStream(%s/%s) - Could not get segment data for dumping variant %s, segment %" PRId64,
 			  GetApplication()->GetVHostAppName().CStr(), GetName().CStr(),
 			  packager_id.CStr(), segment_number);
 		return false;
@@ -1442,7 +1476,7 @@ bool HlsStream::DumpSegment(const std::shared_ptr<mdl::Dump> &dump, const ov::St
 	}
 
 	std::shared_ptr<ov::Data> playlist_data;
-	if (segment_number == 0)
+	if (segment_number == _initial_segment_number)
 	{
 		playlist_data = playlist->ToString(false).ToData(false);
 		if (!playlist_data)
@@ -1528,10 +1562,13 @@ bool HlsStream::AddVttPackager(const std::shared_ptr<const MediaTrack> &track)
 		_storage_map.emplace(variant_name, packager);
 	}
 
+	const uint32_t target_duration_ms = static_cast<uint32_t>(std::max(1.0, std::round(_ts_config.GetSegmentDuration() * 1000.0)));
+	const size_t target_duration_s = std::max<size_t>(1, static_cast<size_t>(std::llround(static_cast<double>(target_duration_ms) / 1000.0)));
+
 	// media playlist
 	HlsMediaPlaylist::HlsMediaPlaylistConfig media_playlist_config;
 	media_playlist_config.segment_count = _ts_config.GetSegmentCount();
-	media_playlist_config.target_duration = _ts_config.GetSegmentDuration();
+	media_playlist_config.target_duration = target_duration_s;
 	media_playlist_config.event_playlist_type = _ts_config.GetDvr().IsEventPlaylistType();
 
 	auto media_playlist_name = GetMediaPlaylistName(variant_name);

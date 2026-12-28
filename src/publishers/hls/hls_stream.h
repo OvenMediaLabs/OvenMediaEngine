@@ -64,7 +64,7 @@ public:
 	// Interface for HLS Session
 	std::tuple<RequestResult, std::shared_ptr<const ov::Data>> GetMasterPlaylistData(const ov::String &playlist_name, bool rewind);
 	std::tuple<RequestResult, std::shared_ptr<const ov::Data>> GetMediaPlaylistData(const ov::String &variant_name, bool rewind);
-	std::tuple<RequestResult, std::shared_ptr<const ov::Data>> GetSegmentData(const ov::String &variant_name, uint32_t number);
+	std::tuple<RequestResult, std::shared_ptr<const ov::Data>> GetSegmentData(const ov::String &variant_name, int64_t number);
 
 	ov::String GetStreamId() const;
 
@@ -86,7 +86,7 @@ private:
 
 	ov::String GetVariantName(const ov::String &video_variant_name, int video_index, const ov::String &audio_variant_name, int audio_index) const;
 	ov::String GetMediaPlaylistName(const ov::String &variant_name) const;
-	ov::String GetSegmentName(const ov::String &variant_name, uint32_t number) const;
+	ov::String GetSegmentName(const ov::String &variant_name, int64_t number) const;
 
 	std::shared_ptr<mpegts::Packetizer> GetTSPacketizer(const ov::String &variant_name);
 	std::shared_ptr<mpegts::Packager> GetTSPackager(const ov::String &variant_name);
@@ -116,8 +116,8 @@ private:
 	void InitializeAllDumps();
 	void DumpMasterPlaylistOfAllItems();
 	bool DumpMasterPlaylist(const std::shared_ptr<mdl::Dump>& item);
-	void DumpSegmentOfAllItems(const ov::String &packager_id, const uint32_t &segment_number);
-	bool DumpSegment(const std::shared_ptr<mdl::Dump>& dump, const ov::String& packager_id, const uint32_t& segment_number);
+	void DumpSegmentOfAllItems(const ov::String &packager_id, int64_t segment_number);
+	bool DumpSegment(const std::shared_ptr<mdl::Dump>& dump, const ov::String& packager_id, int64_t segment_number);
 	bool DumpData(const std::shared_ptr<mdl::Dump>& dump, const ov::String& file_name, const std::shared_ptr<const ov::Data>& data, bool append = false);
 	void StopDumps();
 	void StopDump(const std::shared_ptr<mdl::Dump>& dumper);
@@ -127,6 +127,7 @@ private:
 	cfg::vhost::app::pub::HlsPublisher _ts_config;
 	// default querystring value
 	bool _default_option_rewind = true;
+	int64_t _initial_segment_number = 0;
 
 	// packetizer id : Packetizer
 	std::map<ov::String, std::shared_ptr<mpegts::Packetizer>> _ts_packetizers;

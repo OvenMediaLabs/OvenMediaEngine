@@ -173,7 +173,7 @@ ov::String HlsMediaPlaylist::ToString(bool rewind) const
 	{
 		result += ov::String::FormatString("#EXT-X-PLAYLIST-TYPE:EVENT\n");
 	}
-	result += ov::String::FormatString("#EXT-X-TARGETDURATION:%zu\n", _config.target_duration);
+	result += ov::String::FormatString("#EXT-X-TARGETDURATION:%zu\n", std::max<size_t>(1, _config.target_duration));
 
 	if (_segments.empty() == true)
 	{
