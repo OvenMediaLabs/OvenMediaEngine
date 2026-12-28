@@ -528,26 +528,24 @@ TEST_F(HlsMediaPlaylistTest, ExcludedFlag)
 	EXPECT_TRUE(playlist->IsExcluded());
 }
 
-TEST_F(HlsMediaPlaylistTest, TargetDurationCoversOversizedListedSegment)
+TEST_F(HlsMediaPlaylistTest, TargetDurationRemainsConstantAcrossReloads)
 {
 	auto playlist = MakePlaylist(2);
 
-	// Normal 29.97 fps 6.006 s segment rounds to 6, keeping EXT-X-TARGETDURATION:6
 	playlist->OnSegmentCreated(MakeSegment(0, 0, 6006, 0, false, "avc1.640028"));
 	EXPECT_NE(playlist->ToString(true).IndexOf("#EXT-X-TARGETDURATION:6\n"), -1L);
 
-	// An upstream keyframe gap produces a 10.2 s segment: both live and rewind views must advertise 10
+	// RFC 8216bis 6.2.1 forbids mutating EXT-X-TARGETDURATION across playlist reloads,
+	// even if an upstream stall produced an oversized segment that later scrolls out
 	playlist->OnSegmentCreated(MakeSegment(1, 90000 * 6, 10200, 0, false, "avc1.640028"));
-	EXPECT_NE(playlist->ToString(false).IndexOf("#EXT-X-TARGETDURATION:10\n"), -1L);
-	EXPECT_NE(playlist->ToString(true).IndexOf("#EXT-X-TARGETDURATION:10\n"), -1L);
+	EXPECT_NE(playlist->ToString(false).IndexOf("#EXT-X-TARGETDURATION:6\n"), -1L);
+	EXPECT_NE(playlist->ToString(true).IndexOf("#EXT-X-TARGETDURATION:6\n"), -1L);
 
-	// Once newer normal segments push segment 1 ahead of the 2-segment live window,
-	// the live view returns to 6 while the DVR rewind view still covers segment 1 with 10
 	playlist->OnSegmentCreated(MakeSegment(2, 90000 * 16, 6000, 0, false, "avc1.640028"));
 	playlist->OnSegmentCreated(MakeSegment(3, 90000 * 22, 6000, 0, false, "avc1.640028"));
 	playlist->OnSegmentCreated(MakeSegment(4, 90000 * 28, 6000, 0, false, "avc1.640028"));
 	EXPECT_NE(playlist->ToString(false).IndexOf("#EXT-X-TARGETDURATION:6\n"), -1L);
-	EXPECT_NE(playlist->ToString(true).IndexOf("#EXT-X-TARGETDURATION:10\n"), -1L);
+	EXPECT_NE(playlist->ToString(true).IndexOf("#EXT-X-TARGETDURATION:6\n"), -1L);
 }
 
 TEST(HlsPackager, KeepsNonDividingGopSegmentsWithinTargetDuration)
@@ -581,6 +579,45 @@ TEST(HlsPackager, KeepsNonDividingGopSegmentsWithinTargetDuration)
 	{
 		EXPECT_LE(std::llround(segment->GetDurationMs() / 1000.0), 4);
 	}
+}
+
+TEST(HlsPackager, WallClockSlotPacingDoesNotOutrunClockOnNonDividingGops)
+{
+	constexpr int64_t kInitialSegmentNumber = 100000;
+
+	mpegts::Packager::Config config;
+	config.target_duration_ms = 4000;
+	config.max_segment_count = 10;
+	config.segment_retention_count = 0;
+	config.initial_segment_number = kInitialSegmentNumber;
+	config.wall_clock_slot_pacing = true;
+
+	auto packager = std::make_shared<mpegts::Packager>("variant", config);
+	auto sink = std::make_shared<CollectingPackagerSink>();
+	packager->AddSink(sink);
+
+	packager->OnPsi({MakeTrack(1, cmn::MediaType::Video, cmn::MediaCodecId::H264, 1)}, {});
+
+	auto ts = std::make_shared<ov::Data>();
+	uint8_t byte = 0x47;
+	ts->Append(&byte, 1);
+
+	// 3 s keyframes against a 4 s target for 1 hour (3600 s = 900 wall-clock slots),
+	// starting with a forced 1 s cut to verify short forced cuts also finish their slot
+	packager->OnFrame(MakeVideoKeyFrame(1, 0, 90000), ts);
+	packager->Flush();
+
+	const int64_t gop_ticks = 3 * 90000;
+	int64_t dts = 90000;
+	// 1 + 1201 * 3 = 3604 s (901 slots of 4 s), plus one closing keyframe at 3604 s
+	for (int i = 0; i <= 1201; i++)
+	{
+		packager->OnFrame(MakeVideoKeyFrame(1, dts, gop_ticks), ts);
+		dts += gop_ticks;
+	}
+
+	ASSERT_EQ(sink->_created.size(), 901u);
+	EXPECT_EQ(sink->_created.back()->GetNumber(), kInitialSegmentNumber + 900);
 }
 
 TEST(HlsPackager, StartsAtConfiguredInitialSegmentNumber)

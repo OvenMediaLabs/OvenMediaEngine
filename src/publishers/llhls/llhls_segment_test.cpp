@@ -24,6 +24,7 @@
 #include <config/config.h>
 #include <config/config_manager.h>
 #include <modules/bitstream/aac/audio_specific_config.h>
+#include <modules/bitstream/h264/h264_decoder_configuration_record.h>
 #include <modules/http/server/http1/http1_request.h>
 #include <modules/http/server/http1/http1_response.h>
 #include <modules/http/server/http_connection.h>
@@ -497,3 +498,104 @@ TEST_P(LLHlsSegmentResponse, InProgressSegmentNotFoundIsNotCacheable)
 }
 
 INSTANTIATE_TEST_SUITE_P(Numbering, LLHlsSegmentResponse, testing::Bool(), NumberingName);
+
+TEST(LLHlsPartTarget, Millisecond24FpsPartsStayWithinTargetAndAbove85PercentFloor)
+{
+	cfg::vhost::VirtualHost vhost_config;
+	ASSERT_TRUE(ParseVirtualHost(false, &vhost_config));
+	auto host_info = std::make_shared<info::Host>("test-server", "test-server-id", vhost_config);
+	auto app_info = std::make_shared<TestApplicationInfo>(*host_info, vhost_config.GetApplicationList()[0]);
+	auto app = std::make_shared<LLHlsApplication>(nullptr, *app_info);
+
+	// Real Baseline profile SPS + PPS
+	const uint8_t kBaselineSps[] = {
+		0x67, 0x42, 0xC0, 0x2A, 0x95, 0xA0, 0x1E, 0x00, 0x89, 0xF9, 0x70, 0x11,
+		0x00, 0x00, 0x03, 0x03, 0xE8, 0x00, 0x01, 0xD4, 0xC0, 0xE0, 0x00, 0x00,
+		0x13, 0x12, 0xD0, 0x00, 0x04, 0xC4, 0xB5, 0xBB, 0xCB, 0x82, 0x80};
+	const uint8_t kPps[] = {0x68, 0xCE, 0x3C, 0x80};
+
+	auto track = std::make_shared<MediaTrack>();
+	track->SetId(kTrackId);
+	track->SetMediaType(cmn::MediaType::Video);
+	track->SetCodecId(cmn::MediaCodecId::H264);
+	// RTMP millisecond timebase: 24 fps alternates 42/41/42 ms frame durations,
+	// so 5 frames span 208 or 209 ms (ideal 208.333 ms)
+	track->SetTimeBase(1, 1000);
+	track->SetFrameRateByConfig(24.0);
+	track->SetKeyFrameIntervalByConfig(24);
+	auto built_avc = std::make_shared<AVCDecoderConfigurationRecord>();
+	ASSERT_TRUE(built_avc->AddSPS(std::make_shared<ov::Data>(kBaselineSps, sizeof(kBaselineSps))));
+	ASSERT_TRUE(built_avc->AddPPS(std::make_shared<ov::Data>(kPps, sizeof(kPps))));
+	auto serialized_avc = built_avc->Serialize();
+	ASSERT_NE(serialized_avc, nullptr);
+	auto avc_config = std::make_shared<AVCDecoderConfigurationRecord>();
+	ASSERT_TRUE(avc_config->Parse(serialized_avc));
+	track->SetDecoderConfigurationRecord(avc_config);
+
+	info::Stream stream_info(*app_info, StreamSourceType::Rtmp);
+	stream_info.SetName("rtmp24");
+	stream_info.AddTrack(track);
+	stream_info.LinkInputStream(std::make_shared<info::Stream>(*app_info, StreamSourceType::Rtmp));
+
+	auto stream = LLHlsStream::Create(app, stream_info, true, 0);
+	ASSERT_TRUE(stream->EnterStart());
+
+	const uint8_t kAvccNalu[] = {0x00, 0x00, 0x00, 0x01, 0x65};
+	for (int i = 0; i < 125; i++)
+	{
+		int64_t dts_ms = std::llround(i * 1000.0 / 24.0);
+		int64_t next_dts_ms = std::llround((i + 1) * 1000.0 / 24.0);
+		int64_t dur_ms = next_dts_ms - dts_ms;
+		bool is_key = (i % 24) == 0;
+		stream->SendVideoFrame(std::make_shared<MediaPacket>(
+			cmn::MediaType::Video, kTrackId,
+			std::make_shared<ov::Data>(kAvccNalu, sizeof(kAvccNalu)),
+			dts_ms, dts_ms, dur_ms,
+			is_key ? MediaPacketFlag::Key : MediaPacketFlag::NoFlag,
+			cmn::BitstreamFormat::H264_AVCC, cmn::PacketType::NALU));
+	}
+
+	auto [result, chunklist_data] = stream->GetChunklist("", kTrackId, -1, -1, false, false, false, true);
+	ASSERT_EQ(result, LLHlsStream::RequestResult::Success);
+	std::string playlist = ToString(chunklist_data);
+
+	// 5 * (1000 / 24) = 208.333 ms rounds up to 209 ms (PART-TARGET=0.209000)
+	EXPECT_NE(playlist.find("#EXT-X-PART-INF:PART-TARGET=0.209000\n"), std::string::npos) << playlist;
+
+	struct ListedPart
+	{
+		double duration = 0.0;
+		bool independent = false;
+		bool final_of_segment = false;
+	};
+	std::vector<ListedPart> parts;
+	std::istringstream lines(playlist);
+	std::string line;
+	while (std::getline(lines, line))
+	{
+		const std::string prefix = "#EXT-X-PART:DURATION=";
+		if (line.compare(0, prefix.size(), prefix) == 0)
+		{
+			ListedPart p;
+			p.duration = std::stod(line.substr(prefix.size()));
+			p.independent = (line.find("INDEPENDENT=YES") != std::string::npos);
+			parts.push_back(p);
+		}
+		else if (line.compare(0, 8, "#EXTINF:") == 0 && parts.empty() == false)
+		{
+			parts.back().final_of_segment = true;
+		}
+	}
+
+	ASSERT_GE(parts.size(), 12u);
+	for (size_t idx = 0; idx < parts.size(); idx++)
+	{
+		EXPECT_LE(parts[idx].duration, 0.209000 + 1e-9) << "part " << idx;
+		if (parts[idx].independent == false && parts[idx].final_of_segment == false)
+		{
+			EXPECT_GE(parts[idx].duration, 0.209000 * 0.85 - 1e-9) << "part " << idx;
+		}
+	}
+
+	stream->EnterStop(pub::Stream::StopCause::StreamDeleted);
+}

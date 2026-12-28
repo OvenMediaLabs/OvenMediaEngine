@@ -441,10 +441,15 @@ namespace mpegts
 			}
 
 			// End at the current keyframe when waiting another keyframe interval
-			// would push the segment past EXT-X-TARGETDURATION's rounding limit
+			// would push the segment past EXT-X-TARGETDURATION's rounding limit.
+			// Skipped under wall-clock slot pacing, where every segment number must
+			// consume one full target_duration_ms slot on average so numbering never
+			// outruns the wall clock across stream restarts.
 			double effective_target_duration_ms = _next_target_duration_ms;
 			double recent_keyframe_interval_ms = std::max(_longest_keyframe_interval_ms, _previous_longest_keyframe_interval_ms);
-			if (media_packet->GetMediaType() == cmn::MediaType::Video && recent_keyframe_interval_ms > 0.0)
+			if (_config.wall_clock_slot_pacing == false &&
+				media_packet->GetMediaType() == cmn::MediaType::Video &&
+				recent_keyframe_interval_ms > 0.0)
 			{
 				effective_target_duration_ms = std::min(effective_target_duration_ms, _segment_limit_ms - recent_keyframe_interval_ms);
 			}
@@ -679,13 +684,17 @@ namespace mpegts
             }
         }
 
-		// A segment that came out long makes the next one shorter, but the catch
-		// up must never stretch a segment past the duration the playlist
-		// advertises: a marker cut is a short segment on purpose, and paying it
-		// back would break EXT-X-TARGETDURATION.
+		// A segment that came out long makes the next one shorter. Under default
+		// pacing, a short marker cut is not paid back so the following segment
+		// never stretches past EXT-X-TARGETDURATION; under wall-clock slot pacing
+		// every segment number consumes one slot, so the following segment finishes
+		// the slot instead of drifting ahead of the wall clock.
 		_next_target_duration_ms -= segment->GetDurationMs();
 		_next_target_duration_ms += _config.target_duration_ms;
-		_next_target_duration_ms = std::min(_next_target_duration_ms, static_cast<double>(_config.target_duration_ms));
+		if (_config.wall_clock_slot_pacing == false)
+		{
+			_next_target_duration_ms = std::min(_next_target_duration_ms, static_cast<double>(_config.target_duration_ms));
+		}
 
         AddSegment(segment);
     }

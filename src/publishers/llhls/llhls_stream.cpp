@@ -1963,33 +1963,45 @@ double LLHlsStream::ComputeOptimalPartDuration(const std::shared_ptr<const Media
 	auto part_target = _packager_config.chunk_duration_ms;
 	double optimal_part_target = part_target;
 
+	// Round up non-integer frame multiples to the ceiling millisecond so
+	// N frames (including millisecond-quantized RTMP timestamps, e.g. 5 frames
+	// at 24 fps spanning 208 or 209 ms for an ideal 208.333 ms) never exceed
+	// the fixed PART-TARGET while staying well above its 85% floor.
 	if (track->GetMediaType() == cmn::MediaType::Audio)
 	{
-		// Duration of a frame is 1024 samples / sample rate
-		if (track->GetSampleRate() == 0)
+		// Duration of a frame is samples_per_frame / sample_rate
+		if (track->GetSampleRate() == 0 || track->GetAudioSamplesPerFrame() == 0)
 		{
-			logte("LLHlsStream::ComputeOptimalPartDuration() - Audio track(%d) has invalid samplerate(0). Using default part duration.", track->GetId());
+			logte("LLHlsStream::ComputeOptimalPartDuration() - Audio track(%d) has invalid samplerate(%u) or samples_per_frame(%u). Using default part duration.",
+				  track->GetId(), track->GetSampleRate(), track->GetAudioSamplesPerFrame());
 			return part_target;
 		}
 
 		auto frame_duration = static_cast<double>(track->GetAudioSamplesPerFrame()) / static_cast<double>(track->GetSampleRate());
 		auto frame_duration_ms = frame_duration * 1000.0;
 
-		// Find the closest multiple of frame_duration_ms to part_target
-		auto optimal_frame_count = std::round(part_target / frame_duration_ms);
-		optimal_part_target = optimal_frame_count * frame_duration_ms;
+		// Find the closest non-zero multiple of frame_duration_ms to part_target
+		auto optimal_frame_count = std::max(1.0, std::round(part_target / frame_duration_ms));
+		optimal_part_target = std::ceil(optimal_frame_count * frame_duration_ms - 1e-6);
 
 		logti("LLHlsStream::ComputeOptimalPartDuration() - Audio track(%d) SampleRate(%d) frame_duration_ms(%f) optimal_frame_count(%f) part_target(%f) optimal_part_target(%f)", track->GetId(), track->GetSampleRate(), frame_duration_ms, optimal_frame_count, part_target, optimal_part_target);
 	}
 	else if (track->GetMediaType() == cmn::MediaType::Video)
 	{
+		if (track->GetFrameRate() <= 0.0 || std::isfinite(track->GetFrameRate()) == false)
+		{
+			logtw("LLHlsStream::ComputeOptimalPartDuration() - Video track(%d) has invalid framerate(%f). Using default part duration.",
+				  track->GetId(), track->GetFrameRate());
+			return part_target;
+		}
+
 		// Duration of a frame is 1 / frame rate
 		auto frame_duration = 1.0 / track->GetFrameRate();
 		auto frame_duration_ms = frame_duration * 1000.0;
 
-		// Find the closest multiple of frame_duration_ms to part_target
-		auto optimal_frame_count = std::round(part_target / frame_duration_ms);
-		optimal_part_target = optimal_frame_count * frame_duration_ms;
+		// Find the closest non-zero multiple of frame_duration_ms to part_target
+		auto optimal_frame_count = std::max(1.0, std::round(part_target / frame_duration_ms));
+		optimal_part_target = std::ceil(optimal_frame_count * frame_duration_ms - 1e-6);
 
 		logti("LLHlsStream::ComputeOptimalPartDuration() - Video track(%d) FrameRate(%f) frame_duration_ms(%f) optimal_frame_count(%f) part_target(%f) optimal_part_target(%f)", track->GetId(), track->GetFrameRate(), frame_duration_ms, optimal_frame_count, part_target, optimal_part_target);
 	}

@@ -992,6 +992,7 @@ bool HlsStream::CreatePackagers()
 			packager_config.target_duration_ms = _ts_config.GetSegmentDuration() * 1000;
 			packager_config.max_segment_count = _ts_config.GetSegmentCount();
 			packager_config.initial_segment_number = _initial_segment_number;
+			packager_config.wall_clock_slot_pacing = _ts_config.IsServerTimeBasedSegmentNumbering();
 
 			auto dvr_config = _ts_config.GetDvr();
 			if (dvr_config.IsEnabled())
