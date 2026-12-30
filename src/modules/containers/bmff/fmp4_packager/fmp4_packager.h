@@ -88,6 +88,8 @@ namespace bmff
 	private:
 		const Config &GetConfig() const;
 
+		bool AppendSingleSample(const std::shared_ptr<const MediaPacket> &next_frame);
+
 		std::shared_ptr<bmff::Samples> GetDataSamples(int64_t start_timestamp, int64_t end_timestamp);
 
 		bool StoreInitializationSection(const std::shared_ptr<ov::Data> &segment);

@@ -25,6 +25,7 @@ public:
 	bool Originality();
 	bool Home();
 	uint16_t AacFrameLength();
+	uint8_t NumberOfRawDataBlocksInFrame() const;
 
 	ov::String GetInfoString();
 

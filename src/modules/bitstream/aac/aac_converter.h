@@ -21,4 +21,5 @@ public:
 	static ov::String GetProfileString(const std::shared_ptr<ov::Data> &aac_config_data);
 
 	static std::shared_ptr<ov::Data> MakeAdtsHeader(uint8_t aac_profile, uint8_t aac_sample_rate, uint8_t aac_channels, int16_t data_length, const std::shared_ptr<ov::Data> &data = nullptr);
+	static std::shared_ptr<const ov::Data> MakeSilentRawFrame(uint8_t aac_channels);
 };
