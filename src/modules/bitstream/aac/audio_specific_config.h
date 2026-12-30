@@ -103,6 +103,10 @@ public:
 	std::shared_ptr<const ov::Data> Serialize() override;
 
 	AudioObjectType ObjectType() const;
+	AudioObjectType ExtensionObjectType() const;
+	bool HasSbr() const;
+	bool HasPs() const;
+	bool HasHeAacExtension() const;
 	AacSamplingFrequencies SamplingFrequencyIndex() const;
 	AacSamplingFrequencies ProbeAacSamplingFrequencyIndex() const;
 	uint32_t Samplerate() const;
@@ -145,4 +149,7 @@ private:
 	uint8_t _channel_configuration = 15;  // 4 bits
 
 	uint32_t _frame_length = 0;
+	AudioObjectType _extension_audio_object_type = AudioObjectType::Null;
+	bool _sbr_present = false;
+	bool _ps_present = false;
 };

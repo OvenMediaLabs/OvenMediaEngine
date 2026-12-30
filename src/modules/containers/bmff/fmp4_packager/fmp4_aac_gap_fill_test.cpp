@@ -453,3 +453,124 @@ TEST(FMP4AacGapFillTest, NonAacLcAndOversizedStallsPassThroughUntouched)
 	}
 	EXPECT_TRUE(saw_unstretched_gap);
 }
+
+TEST(FMP4AacGapFillTest, ExplicitHeAacAndPceChannelConfigZeroPassThroughUntouched)
+{
+	auto payload = AacConverter::MakeSilentRawFrame(2);
+	ASSERT_NE(payload, nullptr);
+
+	auto expect_untouched = [&](const std::shared_ptr<AudioSpecificConfig> &asc)
+	{
+		auto track = std::make_shared<MediaTrack>();
+		track->SetId(1);
+		track->SetMediaType(cmn::MediaType::Audio);
+		track->SetCodecId(cmn::MediaCodecId::Aac);
+		track->SetTimeBase(1, 90000);
+		track->SetSampleRate(48000);
+		// MediaRouterNormalize assigns LayoutStereo when channel_configuration == 0
+		track->SetChannelLayout(cmn::AudioChannel::Layout::LayoutStereo);
+		track->SetAudioSamplesPerFrame(1024);
+		track->SetDecoderConfigurationRecord(asc);
+
+		auto pipeline = MakeAacPipeline(track, 1000, 500.0);
+		int64_t dts = 0;
+		for (int i = 0; i < 55; i++)
+		{
+			int64_t dur = (i == 5) ? (1920 * 4) : 1920;
+			auto pkt = std::make_shared<MediaPacket>(
+				cmn::MediaType::Audio, 1, payload->Clone(), dts, dts, dur,
+				MediaPacketFlag::Key, cmn::BitstreamFormat::AAC_RAW, cmn::PacketType::RAW);
+			ASSERT_TRUE(pipeline.packager->AppendSample(pkt));
+			dts += dur;
+		}
+
+		auto seg0 = pipeline.storage->GetSegment(0);
+		ASSERT_NE(seg0, nullptr);
+		ASSERT_TRUE(seg0->IsCompleted());
+
+		bool saw_unstretched_gap = false;
+		for (const auto &moof : ParseAudioMoofs(*seg0->GetData()))
+		{
+			for (uint32_t dur : moof.durations)
+			{
+				if (dur == 1920u * 4u)
+				{
+					saw_unstretched_gap = true;
+				}
+			}
+		}
+		EXPECT_TRUE(saw_unstretched_gap);
+	};
+
+	// 1. Hierarchical explicit HE-AACv1: AOT=5 (Sbr), freqIdx=7 (24 kHz), ch=2, extFreqIdx=4 (48 kHz), core AOT=2 (AacLc), GASpecificConfig=000
+	{
+		ov::BitWriter bits(4);
+		bits.WriteBits(5, ov::ToUnderlyingType(AudioObjectType::Sbr));
+		bits.WriteBits(4, ov::ToUnderlyingType(AacSamplingFrequencies::_24000));
+		bits.WriteBits(4, 2);
+		bits.WriteBits(4, ov::ToUnderlyingType(AacSamplingFrequencies::_48000));
+		bits.WriteBits(5, ov::ToUnderlyingType(AudioObjectType::AacLc));
+		bits.WriteBits(3, 0);
+		auto asc = std::make_shared<AudioSpecificConfig>();
+		ASSERT_TRUE(asc->Parse(std::make_shared<ov::Data>(bits.GetData(), bits.GetDataSize())));
+		EXPECT_EQ(asc->ObjectType(), AudioObjectType::AacLc);
+		EXPECT_TRUE(asc->HasSbr());
+		EXPECT_FALSE(asc->HasPs());
+		EXPECT_TRUE(asc->HasHeAacExtension());
+		expect_untouched(asc);
+	}
+
+	// 2. Hierarchical explicit HE-AACv2: AOT=29 (Ps), freqIdx=7 (24 kHz), ch=1, extFreqIdx=4 (48 kHz), core AOT=2 (AacLc), GASpecificConfig=000
+	{
+		ov::BitWriter bits(4);
+		bits.WriteBits(5, ov::ToUnderlyingType(AudioObjectType::Ps));
+		bits.WriteBits(4, ov::ToUnderlyingType(AacSamplingFrequencies::_24000));
+		bits.WriteBits(4, 1);
+		bits.WriteBits(4, ov::ToUnderlyingType(AacSamplingFrequencies::_48000));
+		bits.WriteBits(5, ov::ToUnderlyingType(AudioObjectType::AacLc));
+		bits.WriteBits(3, 0);
+		auto asc = std::make_shared<AudioSpecificConfig>();
+		ASSERT_TRUE(asc->Parse(std::make_shared<ov::Data>(bits.GetData(), bits.GetDataSize())));
+		EXPECT_EQ(asc->ObjectType(), AudioObjectType::AacLc);
+		EXPECT_TRUE(asc->HasSbr());
+		EXPECT_TRUE(asc->HasPs());
+		EXPECT_TRUE(asc->HasHeAacExtension());
+		expect_untouched(asc);
+	}
+
+	// 3. Backward-compatible explicit HE-AACv2: AOT=2 (AacLc), freqIdx=7 (24 kHz), ch=1, GASpecificConfig=000,
+	//    syncExtensionType=0x2b7, extAOT=5 (Sbr), sbrPresent=1, extFreqIdx=4 (48 kHz), psSync=0x548, psPresent=1
+	{
+		ov::BitWriter bits(6);
+		bits.WriteBits(5, ov::ToUnderlyingType(AudioObjectType::AacLc));
+		bits.WriteBits(4, ov::ToUnderlyingType(AacSamplingFrequencies::_24000));
+		bits.WriteBits(4, 1);
+		bits.WriteBits(3, 0);
+		bits.WriteBits(11, 0x2b7);
+		bits.WriteBits(5, ov::ToUnderlyingType(AudioObjectType::Sbr));
+		bits.WriteBits(1, 1);
+		bits.WriteBits(4, ov::ToUnderlyingType(AacSamplingFrequencies::_48000));
+		bits.WriteBits(11, 0x548);
+		bits.WriteBits(1, 1);
+		auto asc = std::make_shared<AudioSpecificConfig>();
+		ASSERT_TRUE(asc->Parse(std::make_shared<ov::Data>(bits.GetData(), bits.GetDataSize())));
+		EXPECT_EQ(asc->ObjectType(), AudioObjectType::AacLc);
+		EXPECT_TRUE(asc->HasSbr());
+		EXPECT_TRUE(asc->HasPs());
+		EXPECT_TRUE(asc->HasHeAacExtension());
+		expect_untouched(asc);
+	}
+
+	// 4. Channel configuration 0 (PCE-defined channel layout) despite LayoutStereo on MediaTrack
+	{
+		auto raw_asc = std::make_shared<AudioSpecificConfig>();
+		raw_asc->SetObjectType(AudioObjectType::AacLc);
+		raw_asc->SetSamplingFrequencyIndex(AacSamplingFrequencies::_48000);
+		raw_asc->SetChannel(0);
+		auto asc = std::make_shared<AudioSpecificConfig>();
+		ASSERT_TRUE(asc->Parse(raw_asc->Serialize()));
+		EXPECT_EQ(asc->Channel(), 0u);
+		EXPECT_FALSE(asc->HasHeAacExtension());
+		expect_untouched(asc);
+	}
+}

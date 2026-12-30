@@ -216,6 +216,11 @@ bool AudioSpecificConfig::Parse(const std::shared_ptr<const ov::Data> &data)
 		return false;
 	}
 
+	_frame_length = 0;
+	_extension_audio_object_type = AudioObjectType::Null;
+	_sbr_present = false;
+	_ps_present = false;
+
 	BitReader reader(data->GetDataAs<uint8_t>(), data->GetLength());
 
 	// audioObjectType = GetAudioObjectType();
@@ -300,11 +305,12 @@ bool AudioSpecificConfig::Parse(const std::shared_ptr<const ov::Data> &data)
 
 	if ((_audio_object_type == AudioObjectType::Sbr) || (_audio_object_type == AudioObjectType::Ps))
 	{
-		// extensionAudioObjectType = AudioObjectType::Sbr;
-		// sbrPresentFlag = 1;
-		// if (audioObjectType == AudioObjectType::Ps) {
-		//     psPresentFlag = 1;
-		// }
+		_extension_audio_object_type = AudioObjectType::Sbr;
+		_sbr_present = true;
+		if (_audio_object_type == AudioObjectType::Ps)
+		{
+			_ps_present = true;
+		}
 
 		AacSamplingFrequencies extensionSamplingFrequencyIndex;
 		_RETURN_IF_FAIL(reader.ReadBits(4, extensionSamplingFrequencyIndex));
@@ -323,7 +329,7 @@ bool AudioSpecificConfig::Parse(const std::shared_ptr<const ov::Data> &data)
 	}
 	else
 	{
-		// extensionAudioObjectType = AudioObjectType::Null;
+		_extension_audio_object_type = AudioObjectType::Null;
 	}
 
 	// switch (audioObjectType) {
@@ -374,6 +380,72 @@ bool AudioSpecificConfig::Parse(const std::shared_ptr<const ov::Data> &data)
 			break;
 	}
 
+	// ISO/IEC 14496-3 Table 1.15: backward-compatible explicit SBR/PS signaling.
+	// Skip when _channel_configuration == 0 because GASpecificConfig() does not
+	// consume program_config_element().
+	if (_extension_audio_object_type != AudioObjectType::Sbr &&
+		_channel_configuration != 0 &&
+		reader.BitsRemained() >= 16)
+	{
+		uint16_t sync_extension_type = 0;
+		if (reader.ReadBits(11, sync_extension_type) && sync_extension_type == 0x2b7)
+		{
+			AudioObjectType ext_object_type = AudioObjectType::Null;
+			if (GetAudioObjectType(reader, ext_object_type))
+			{
+				_extension_audio_object_type = ext_object_type;
+				if (ext_object_type == AudioObjectType::Sbr)
+				{
+					bool sbr_present = false;
+					if (reader.ReadBit(sbr_present) && sbr_present)
+					{
+						_sbr_present = true;
+						AacSamplingFrequencies ext_freq_index = AacSamplingFrequencies::ESCAPE_VALUE;
+						if (reader.ReadBits(4, ext_freq_index))
+						{
+							if (ext_freq_index == AacSamplingFrequencies::ESCAPE_VALUE)
+							{
+								uint32_t ext_freq = 0;
+								reader.ReadBits(24, ext_freq);
+							}
+							if (reader.BitsRemained() >= 12)
+							{
+								uint16_t ps_sync = 0;
+								if (reader.ReadBits(11, ps_sync) && ps_sync == 0x548)
+								{
+									bool ps_present = false;
+									if (reader.ReadBit(ps_present) && ps_present)
+									{
+										_ps_present = true;
+									}
+								}
+							}
+						}
+					}
+				}
+				else if (ext_object_type == AudioObjectType::ErBsac)
+				{
+					bool sbr_present = false;
+					if (reader.ReadBit(sbr_present))
+					{
+						_sbr_present = sbr_present;
+						if (sbr_present)
+						{
+							AacSamplingFrequencies ext_freq_index = AacSamplingFrequencies::ESCAPE_VALUE;
+							if (reader.ReadBits(4, ext_freq_index) && ext_freq_index == AacSamplingFrequencies::ESCAPE_VALUE)
+							{
+								uint32_t ext_freq = 0;
+								reader.ReadBits(24, ext_freq);
+							}
+						}
+						uint8_t ext_channel = 0;
+						reader.ReadBits(4, ext_channel);
+					}
+				}
+			}
+		}
+	}
+
 	// Set serialized data
 	SetData(data->Clone());
 
@@ -408,6 +480,13 @@ bool AudioSpecificConfig::Equals(const std::shared_ptr<DecoderConfigurationRecor
 		return false;
 	}
 
+	if (ExtensionObjectType() != other_config->ExtensionObjectType() ||
+		HasSbr() != other_config->HasSbr() ||
+		HasPs() != other_config->HasPs())
+	{
+		return false;
+	}
+
 	return true;
 }
 
@@ -434,9 +513,32 @@ AudioObjectType AudioSpecificConfig::ObjectType() const
 	return _audio_object_type;
 }
 
+AudioObjectType AudioSpecificConfig::ExtensionObjectType() const
+{
+	return _extension_audio_object_type;
+}
+
+bool AudioSpecificConfig::HasSbr() const
+{
+	return _sbr_present;
+}
+
+bool AudioSpecificConfig::HasPs() const
+{
+	return _ps_present;
+}
+
+bool AudioSpecificConfig::HasHeAacExtension() const
+{
+	return _sbr_present || _ps_present;
+}
+
 void AudioSpecificConfig::SetObjectType(AudioObjectType object_type)
 {
 	_audio_object_type = object_type;
+	_extension_audio_object_type = AudioObjectType::Null;
+	_sbr_present = (object_type == AudioObjectType::Sbr) || (object_type == AudioObjectType::Ps);
+	_ps_present = (object_type == AudioObjectType::Ps);
 }
 
 uint32_t AudioSpecificConfig::Samplerate() const

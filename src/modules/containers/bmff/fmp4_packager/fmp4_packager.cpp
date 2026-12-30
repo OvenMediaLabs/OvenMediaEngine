@@ -349,14 +349,16 @@ namespace bmff
 			next_frame->GetDuration() > 0)
 		{
 			auto asc = track->GetDecoderConfigurationRecordAs<AudioSpecificConfig>();
-			if (asc != nullptr && asc->ObjectType() == AudioObjectType::AacLc)
+			if (asc != nullptr &&
+				asc->ObjectType() == AudioObjectType::AacLc &&
+				asc->HasHeAacExtension() == false)
 			{
 				uint32_t frame_samples = (asc->FrameLength() > 0) ? asc->FrameLength() : 1024;
-				uint32_t sample_rate = (asc->Samplerate() > 0) ? asc->Samplerate() : static_cast<uint32_t>(track->GetSampleRate());
-				uint8_t channels = (asc->Channel() > 0 && asc->Channel() < 15) ? asc->Channel() : static_cast<uint8_t>(track->GetChannel().GetCounts());
+				uint32_t sample_rate = asc->Samplerate();
+				uint8_t channels = asc->Channel();
 				double timescale = track->GetTimeBase().GetTimescale();
 
-				if (frame_samples == 1024 && sample_rate > 0 && timescale > 0.0)
+				if (frame_samples == 1024 && (channels == 1 || channels == 2) && sample_rate > 0 && timescale > 0.0)
 				{
 					double nominal_frame_ticks = (static_cast<double>(frame_samples) * timescale) / static_cast<double>(sample_rate);
 					int64_t total_duration = next_frame->GetDuration();
