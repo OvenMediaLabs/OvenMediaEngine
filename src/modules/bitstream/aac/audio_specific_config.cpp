@@ -470,12 +470,20 @@ bool AudioSpecificConfig::Equals(const std::shared_ptr<DecoderConfigurationRecor
 		return false;
 	}
 
-	if (SamplingFrequencyIndex() != other_config->SamplingFrequencyIndex())
+	if (SamplingFrequencyIndex() != other_config->SamplingFrequencyIndex() ||
+		Samplerate() != other_config->Samplerate())
 	{
 		return false;
 	}
 
 	if (Channel() != other_config->Channel())
+	{
+		return false;
+	}
+
+	const uint32_t self_frame_length = (FrameLength() > 0) ? FrameLength() : 1024;
+	const uint32_t other_frame_length = (other_config->FrameLength() > 0) ? other_config->FrameLength() : 1024;
+	if (self_frame_length != other_frame_length)
 	{
 		return false;
 	}

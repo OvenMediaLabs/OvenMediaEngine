@@ -19,6 +19,7 @@ extern "C"
 #include <libavutil/mem.h>
 }
 
+#include <modules/bitstream/aac/aac_adts.h>
 #include <modules/bitstream/aac/aac_converter.h>
 #include <modules/bitstream/aac/audio_specific_config.h>
 
@@ -420,38 +421,125 @@ TEST(FMP4AacGapFillTest, MultiPacketBurstDropKeepsPartsWithinTargetAndDecodesCle
 
 TEST(FMP4AacGapFillTest, NonAacLcAndOversizedStallsPassThroughUntouched)
 {
-	// Non-AAC-LC (e.g. ObjectType::AacLtp) must not have AAC-LC silent frames injected
-	auto ltp_track = MakeAacTrack(1, 90000, 48000, 2, AudioObjectType::AacLtp);
-	auto pipeline = MakeAacPipeline(ltp_track, 1000, 500.0);
 	auto payload = AacConverter::MakeSilentRawFrame(2);
+	ASSERT_NE(payload, nullptr);
 
-	int64_t dts = 0;
-	for (int i = 0; i < 55; i++)
+	// 1. Non-AAC-LC (e.g. ObjectType::AacLtp) must not have AAC-LC silent frames injected
 	{
-		int64_t dur = (i == 5) ? (1920 * 4) : 1920;
-		auto pkt = std::make_shared<MediaPacket>(
-			cmn::MediaType::Audio, 1, payload->Clone(), dts, dts, dur,
-			MediaPacketFlag::Key, cmn::BitstreamFormat::AAC_RAW, cmn::PacketType::RAW);
-		ASSERT_TRUE(pipeline.packager->AppendSample(pkt));
-		dts += dur;
-	}
+		auto ltp_track = MakeAacTrack(1, 90000, 48000, 2, AudioObjectType::AacLtp);
+		auto pipeline = MakeAacPipeline(ltp_track, 1000, 500.0);
 
-	auto seg0 = pipeline.storage->GetSegment(0);
-	ASSERT_NE(seg0, nullptr);
-	ASSERT_TRUE(seg0->IsCompleted());
-
-	bool saw_unstretched_gap = false;
-	for (const auto &moof : ParseAudioMoofs(*seg0->GetData()))
-	{
-		for (uint32_t dur : moof.durations)
+		int64_t dts = 0;
+		for (int i = 0; i < 55; i++)
 		{
-			if (dur == 1920u * 4u)
+			int64_t dur = (i == 5) ? (1920 * 4) : 1920;
+			auto pkt = std::make_shared<MediaPacket>(
+				cmn::MediaType::Audio, 1, payload->Clone(), dts, dts, dur,
+				MediaPacketFlag::Key, cmn::BitstreamFormat::AAC_RAW, cmn::PacketType::RAW);
+			ASSERT_TRUE(pipeline.packager->AppendSample(pkt));
+			dts += dur;
+		}
+
+		auto seg0 = pipeline.storage->GetSegment(0);
+		ASSERT_NE(seg0, nullptr);
+		ASSERT_TRUE(seg0->IsCompleted());
+
+		bool saw_unstretched_gap = false;
+		for (const auto &moof : ParseAudioMoofs(*seg0->GetData()))
+		{
+			for (uint32_t dur : moof.durations)
 			{
-				saw_unstretched_gap = true;
+				if (dur == 1920u * 4u)
+				{
+					saw_unstretched_gap = true;
+				}
 			}
 		}
+		EXPECT_TRUE(saw_unstretched_gap);
 	}
-	EXPECT_TRUE(saw_unstretched_gap);
+
+	// 2. AAC-LC stall > 10.0 s (> 900,000 ticks at 90 kHz) passes through untouched to bound work
+	{
+		auto lc_track = MakeAacTrack(1, 90000, 48000, 2, AudioObjectType::AacLc);
+		auto pipeline = MakeAacPipeline(lc_track, 2000, 500.0);
+
+		int64_t dts = 0;
+		const int64_t over_cap_ticks = 990000;  // 11.0 s > 10.0 s cap
+		for (int i = 0; i < 10; i++)
+		{
+			int64_t dur = (i == 2) ? over_cap_ticks : 1920;
+			auto pkt = std::make_shared<MediaPacket>(
+				cmn::MediaType::Audio, 1, payload->Clone(), dts, dts, dur,
+				MediaPacketFlag::Key, cmn::BitstreamFormat::AAC_RAW, cmn::PacketType::RAW);
+			ASSERT_TRUE(pipeline.packager->AppendSample(pkt));
+			dts += dur;
+		}
+		ASSERT_TRUE(pipeline.packager->Flush());
+
+		uint32_t total_samples = 0;
+		bool saw_over_cap_sample = false;
+		for (int64_t s = 0; s <= pipeline.storage->GetLastSegmentNumber(); s++)
+		{
+			auto seg = pipeline.storage->GetSegment(s);
+			if (seg != nullptr && seg->GetData() != nullptr)
+			{
+				for (const auto &moof : ParseAudioMoofs(*seg->GetData()))
+				{
+					for (uint32_t dur : moof.durations)
+					{
+						total_samples++;
+						if (dur == static_cast<uint32_t>(over_cap_ticks))
+						{
+							saw_over_cap_sample = true;
+						}
+					}
+				}
+			}
+		}
+		EXPECT_EQ(total_samples, 10u);
+		EXPECT_TRUE(saw_over_cap_sample);
+	}
+
+	// 3. AAC-LC stall right at 10.0 s (900,000 ticks at 90 kHz) is still gap-filled
+	{
+		auto lc_track = MakeAacTrack(1, 90000, 48000, 2, AudioObjectType::AacLc);
+		auto pipeline = MakeAacPipeline(lc_track, 2000, 500.0);
+
+		int64_t dts = 0;
+		const int64_t at_cap_ticks = 900000;  // 10.0 s == 10.0 s cap -> round(900000 / 1920) = 469 samples
+		auto gap_pkt = std::make_shared<MediaPacket>(
+			cmn::MediaType::Audio, 1, payload->Clone(), dts, dts, at_cap_ticks,
+			MediaPacketFlag::Key, cmn::BitstreamFormat::AAC_RAW, cmn::PacketType::RAW);
+		ASSERT_TRUE(pipeline.packager->AppendSample(gap_pkt));
+		dts += at_cap_ticks;
+
+		auto tail_pkt = std::make_shared<MediaPacket>(
+			cmn::MediaType::Audio, 1, payload->Clone(), dts, dts, 1920,
+			MediaPacketFlag::Key, cmn::BitstreamFormat::AAC_RAW, cmn::PacketType::RAW);
+		ASSERT_TRUE(pipeline.packager->AppendSample(tail_pkt));
+		ASSERT_TRUE(pipeline.packager->Flush());
+
+		uint32_t total_samples = 0;
+		uint64_t total_ticks = 0;
+		for (int64_t s = 0; s <= pipeline.storage->GetLastSegmentNumber(); s++)
+		{
+			auto seg = pipeline.storage->GetSegment(s);
+			if (seg != nullptr && seg->GetData() != nullptr)
+			{
+				for (const auto &moof : ParseAudioMoofs(*seg->GetData()))
+				{
+					for (uint32_t dur : moof.durations)
+					{
+						total_samples++;
+						total_ticks += dur;
+						EXPECT_LE(dur, 1920u);
+					}
+				}
+			}
+		}
+		EXPECT_EQ(total_samples, 470u);
+		EXPECT_EQ(total_ticks, static_cast<uint64_t>(at_cap_ticks + 1920));
+	}
 }
 
 TEST(FMP4AacGapFillTest, ExplicitHeAacAndPceChannelConfigZeroPassThroughUntouched)
@@ -573,4 +661,89 @@ TEST(FMP4AacGapFillTest, ExplicitHeAacAndPceChannelConfigZeroPassThroughUntouche
 		EXPECT_FALSE(asc->HasHeAacExtension());
 		expect_untouched(asc);
 	}
+}
+
+TEST(FMP4AacGapFillTest, FrameLengthEqualityAndMultiBlockAdtsPacketsAreHandledSafely)
+{
+	// 1. AudioSpecificConfig::Equals() must distinguish 1024-sample and 960-sample AAC-LC configs
+	auto make_asc_with_frame_len_flag = [](bool flag_960)
+	{
+		ov::BitWriter bits(2);
+		bits.WriteBits(5, ov::ToUnderlyingType(AudioObjectType::AacLc));
+		bits.WriteBits(4, ov::ToUnderlyingType(AacSamplingFrequencies::_48000));
+		bits.WriteBits(4, 2);
+		bits.WriteBits(1, flag_960 ? 1 : 0);
+		bits.WriteBits(2, 0);
+		auto asc = std::make_shared<AudioSpecificConfig>();
+		EXPECT_TRUE(asc->Parse(std::make_shared<ov::Data>(bits.GetData(), bits.GetDataSize())));
+		return asc;
+	};
+
+	auto asc_1024 = make_asc_with_frame_len_flag(false);
+	auto asc_960 = make_asc_with_frame_len_flag(true);
+	EXPECT_EQ(asc_1024->FrameLength(), 1024u);
+	EXPECT_EQ(asc_960->FrameLength(), 960u);
+	EXPECT_FALSE(asc_1024->Equals(asc_960));
+	EXPECT_TRUE(asc_1024->Equals(make_asc_with_frame_len_flag(false)));
+
+	// 2. Multi-block ADTS packets (number_of_raw_data_blocks_in_frame > 0) must not be treated as drops
+	auto track = MakeAacTrack(1, 90000, 48000, 2, AudioObjectType::AacLc);
+	auto pipeline = MakeAacPipeline(track, 1000, 500.0);
+	auto raw_block = AacConverter::MakeSilentRawFrame(2);
+	ASSERT_NE(raw_block, nullptr);
+
+	auto single_adts = AacConverter::ConvertRawToAdts(raw_block->GetDataAs<uint8_t>(), raw_block->GetLength(), *asc_1024);
+	ASSERT_NE(single_adts, nullptr);
+
+	// Construct a valid 2-block ADTS frame (7-byte header + 2 * 9-byte raw_data_blocks = 25 bytes, rdb_minus_1 = 1)
+	const uint16_t two_block_len = static_cast<uint16_t>(7 + 2 * raw_block->GetLength());
+	ov::BitWriter hdr(7);
+	hdr.WriteBits(12, 0xFFF);
+	hdr.WriteBits(1, 0);  // MPEG-4
+	hdr.WriteBits(2, 0);  // layer
+	hdr.WriteBits(1, 1);  // protection_absent = 1
+	hdr.WriteBits(2, ov::ToUnderlyingType(AudioObjectType::AacLc) - 1);
+	hdr.WriteBits(4, ov::ToUnderlyingType(AacSamplingFrequencies::_48000));
+	hdr.WriteBits(1, 0);
+	hdr.WriteBits(3, 2);  // stereo
+	hdr.WriteBits(1, 0);
+	hdr.WriteBits(1, 0);
+	hdr.WriteBits(1, 0);
+	hdr.WriteBits(1, 0);
+	hdr.WriteBits(13, two_block_len);
+	hdr.WriteBits(11, 0x7FF);
+	hdr.WriteBits(2, 1);  // number_of_raw_data_blocks_in_frame = 1 (2 blocks)
+
+	auto two_block_adts = std::make_shared<ov::Data>(hdr.GetData(), hdr.GetDataSize());
+	two_block_adts->Append(raw_block);
+	two_block_adts->Append(raw_block);
+
+	int64_t dts = 0;
+	for (int i = 0; i < 55; i++)
+	{
+		const bool is_two_block = (i == 5);
+		const int64_t dur = is_two_block ? 3840 : 1920;
+		auto pkt = std::make_shared<MediaPacket>(
+			cmn::MediaType::Audio, 1, is_two_block ? two_block_adts->Clone() : single_adts->Clone(),
+			dts, dts, dur, MediaPacketFlag::Key, cmn::BitstreamFormat::AAC_ADTS, cmn::PacketType::RAW);
+		ASSERT_TRUE(pipeline.packager->AppendSample(pkt));
+		dts += dur;
+	}
+
+	auto seg0 = pipeline.storage->GetSegment(0);
+	ASSERT_NE(seg0, nullptr);
+	ASSERT_TRUE(seg0->IsCompleted());
+
+	bool saw_two_block_duration = false;
+	for (const auto &moof : ParseAudioMoofs(*seg0->GetData()))
+	{
+		for (uint32_t dur : moof.durations)
+		{
+			if (dur == 3840u)
+			{
+				saw_two_block_duration = true;
+			}
+		}
+	}
+	EXPECT_TRUE(saw_two_block_duration);
 }

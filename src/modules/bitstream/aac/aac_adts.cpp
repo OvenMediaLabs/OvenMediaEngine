@@ -135,6 +135,11 @@ uint16_t AACAdts::AacFrameLength()
 	return _aac_frame_length;
 }
 
+uint8_t AACAdts::NumberOfRawDataBlocksInFrame() const
+{
+	return _number_of_raw_data_blocks_in_frame;
+}
+
 ov::String AACAdts::GetInfoString()
 {
 	ov::String out_str = ov::String::FormatString("\n[AACAdts]\n");

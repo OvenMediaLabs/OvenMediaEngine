@@ -14,6 +14,7 @@
 #include "fmp4_private.h"
 
 #include <modules/bitstream/nalu/nal_stream_converter.h>
+#include <modules/bitstream/aac/aac_adts.h>
 #include <modules/bitstream/aac/aac_converter.h>
 #include <modules/bitstream/aac/audio_specific_config.h>
 #include <modules/bitstream/av1/av1_parser.h>
@@ -341,9 +342,22 @@ namespace bmff
 		// players that concatenate sub-50 ms gaps) and can stretch a single sample
 		// past PART-TARGET. Pad the missing span with silent AAC-LC frames while
 		// conserving the exact tick total.
+		bool is_multi_block_adts = false;
+		if (media_packet->GetBitstreamFormat() == cmn::BitstreamFormat::AAC_ADTS &&
+			media_packet->GetData() != nullptr)
+		{
+			AACAdts adts;
+			if (AACAdts::Parse(media_packet->GetData()->GetDataAs<uint8_t>(), media_packet->GetDataLength(), adts) == false ||
+				adts.NumberOfRawDataBlocksInFrame() > 0)
+			{
+				is_multi_block_adts = true;
+			}
+		}
+
 		static constexpr double kMaxAudioGapFillSeconds = 10.0;
 		auto track = GetMediaTrack();
-		if (track != nullptr &&
+		if (is_multi_block_adts == false &&
+			track != nullptr &&
 			track->GetMediaType() == cmn::MediaType::Audio &&
 			track->GetCodecId() == cmn::MediaCodecId::Aac &&
 			next_frame->GetDuration() > 0)
