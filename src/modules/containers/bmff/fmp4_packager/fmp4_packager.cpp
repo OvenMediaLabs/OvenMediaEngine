@@ -348,7 +348,8 @@ namespace bmff
 		{
 			AACAdts adts;
 			if (AACAdts::Parse(media_packet->GetData()->GetDataAs<uint8_t>(), media_packet->GetDataLength(), adts) == false ||
-				adts.NumberOfRawDataBlocksInFrame() > 0)
+				adts.NumberOfRawDataBlocksInFrame() > 0 ||
+				static_cast<size_t>(adts.AacFrameLength()) != media_packet->GetDataLength())
 			{
 				is_multi_block_adts = true;
 			}

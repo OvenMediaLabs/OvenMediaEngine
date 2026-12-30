@@ -718,13 +718,19 @@ TEST(FMP4AacGapFillTest, FrameLengthEqualityAndMultiBlockAdtsPacketsAreHandledSa
 	two_block_adts->Append(raw_block);
 	two_block_adts->Append(raw_block);
 
+	// Also construct a buffer containing two concatenated single-block ADTS frames
+	auto concat_two_adts = single_adts->Clone();
+	concat_two_adts->Append(single_adts);
+
 	int64_t dts = 0;
 	for (int i = 0; i < 55; i++)
 	{
 		const bool is_two_block = (i == 5);
-		const int64_t dur = is_two_block ? 3840 : 1920;
+		const bool is_concat_adts = (i == 10);
+		const int64_t dur = (is_two_block || is_concat_adts) ? 3840 : 1920;
+		auto pkt_data = is_two_block ? two_block_adts->Clone() : (is_concat_adts ? concat_two_adts->Clone() : single_adts->Clone());
 		auto pkt = std::make_shared<MediaPacket>(
-			cmn::MediaType::Audio, 1, is_two_block ? two_block_adts->Clone() : single_adts->Clone(),
+			cmn::MediaType::Audio, 1, pkt_data,
 			dts, dts, dur, MediaPacketFlag::Key, cmn::BitstreamFormat::AAC_ADTS, cmn::PacketType::RAW);
 		ASSERT_TRUE(pipeline.packager->AppendSample(pkt));
 		dts += dur;
@@ -734,16 +740,16 @@ TEST(FMP4AacGapFillTest, FrameLengthEqualityAndMultiBlockAdtsPacketsAreHandledSa
 	ASSERT_NE(seg0, nullptr);
 	ASSERT_TRUE(seg0->IsCompleted());
 
-	bool saw_two_block_duration = false;
+	int two_frame_duration_count = 0;
 	for (const auto &moof : ParseAudioMoofs(*seg0->GetData()))
 	{
 		for (uint32_t dur : moof.durations)
 		{
 			if (dur == 3840u)
 			{
-				saw_two_block_duration = true;
+				two_frame_duration_count++;
 			}
 		}
 	}
-	EXPECT_TRUE(saw_two_block_duration);
+	EXPECT_EQ(two_frame_duration_count, 2);
 }
